@@ -1084,6 +1084,9 @@ ddak 앱
   인증서, `tailscale serve`가 이 포트를 가리키는지. CLI는 `TAILSCALE_BE_CLI=1`로 부른다 (맥의 Tailscale.app 실행 파일은
   TERM·SHLVL이 없으면, 곧 Dock·로그인으로 켠 ddak에서는 GUI로 켜지려 하고 JSON 대신 오류 문구를 내고 0으로 끝난다). 아니면 "Tailscale Serve로 연결" 버튼이 `tailscale serve --bg <포트>`를
   실행한다 (누를 때만). funnel이 켜져 있으면 서버를 멈추고 경고한다.
+- 이 맥의 신원(`*.ts.net` 이름, 로그인)은 켤 때와 창을 열 때 읽는다. 요청의 Host가 아는 이름이 아니거나 로그인을 모르면
+  `tailscale status --json`을 다시 읽고 검사한다 (10초에 한 번까지). ddak이 Tailscale보다 먼저 켜져도 (OS 업데이트 뒤 로그인 등)
+  창을 열지 않고 폰이 붙는다. 다시 읽은 이름이 없으면 (Tailscale 꺼짐, CLI 실패) 알던 신원을 그대로 둔다.
 - 페어링: 창의 "폰 페어링"이 6자리 코드(5분, 1회용, 새로 만들면 이전 것은 버림)와 QR(`<화면 주소>#pair=<API 주소>&code=<코드>`)을
   보인다. 폰이 코드를 기기 토큰(256비트)으로 바꾼다. 앱 데이터 `mobile/devices.json`(0600)에는 토큰의 SHA-256, 기기 이름,
   페어링한 Tailscale 로그인, 만든 때·마지막 사용만 둔다. 창의 기기 목록에서 연결을 끊으면 그 토큰은 바로 거절되고, 그 기기의

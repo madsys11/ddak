@@ -36,6 +36,8 @@ const MAX_STREAMS: usize = 8;
 const STREAM_QUEUE: usize = 64;
 // SSE가 살아 있는지 보려고 이 간격으로 주석 줄을 보낸다
 const PING: Duration = Duration::from_secs(25);
+// 신원을 모르거나 다른 이름으로 요청이 오면 Tailscale을 다시 읽는다. 이 간격에 한 번까지 (CLI를 띄우므로).
+const IDENTITY_RETRY: Duration = Duration::from_secs(10);
 const ALLOW_HEADERS: [&str; 2] = ["authorization", "content-type"];
 const TAILSCALE_CLI: [&str; 3] = ["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale"];
 
@@ -104,6 +106,8 @@ pub struct Ctx {
     pub set_mode: Box<dyn Fn(&Path, &str, &str, &str) -> Result<(), String> + Send + Sync>,
     // 프론트에 그 프로젝트(등록된 경로)를 열게 한다 ("맥에서 열기", 활성 프로젝트는 그대로)
     pub open: Box<dyn Fn(&Path) + Send + Sync>,
+    // 지금의 Tailscale 신원을 읽는다 (read_identity. 켤 때 읽은 신원이 낡았을 때 요청마다 다시 읽기)
+    pub identity: Box<dyn Fn() -> Identity + Send + Sync>,
     // 앱 데이터 mobile 폴더
     pub dir: PathBuf,
 }
@@ -117,6 +121,8 @@ struct State {
     // 실패 셈: (창이 시작된 때, 횟수)
     fails: Option<(Instant, u32)>,
     identity: Identity,
+    // 요청 때문에 신원을 다시 읽은 때 (IDENTITY_RETRY)
+    identity_read: Option<Instant>,
     server: Option<Arc<tiny_http::Server>>,
     // SSE 연결: (기기 id, 보낼 곳). 기기 연결을 끊으면 그 기기의 것도 닫는다.
     streams: Vec<(String, mpsc::SyncSender<String>)>,
@@ -268,6 +274,26 @@ impl Mobile {
 
     pub fn set_identity(&self, identity: Identity) {
         self.state.lock().unwrap().identity = identity;
+    }
+
+    // 요청의 Host가 아는 이름이 아니거나 로그인을 모를 때 Tailscale을 다시 읽는다 (IDENTITY_RETRY에 한 번까지).
+    // 신원은 켤 때와 폰 연결 창을 열 때만 읽어서, ddak이 Tailscale보다 먼저 켜지면 (OS 업데이트 뒤 로그인 등) 이름이 빈 채로
+    // 남아 모든 폰 요청을 421로 거절했다 (docs/reviews/2026-11-30-mobile-identity-retry.md). 읽은 이름이 없으면 (Tailscale이
+    // 아직 꺼짐, CLI 실패) 알던 신원을 그대로 둔다. 다시 읽었으면 지금 신원을 돌려준다.
+    fn reread_identity(&self) -> Option<Identity> {
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.identity_read.is_some_and(|t| t.elapsed() < IDENTITY_RETRY) {
+                return None;
+            }
+            st.identity_read = Some(Instant::now());
+        }
+        let fresh = (self.ctx.identity)();
+        let mut st = self.state.lock().unwrap();
+        if fresh.host.is_some() {
+            st.identity = fresh;
+        }
+        Some(st.identity.clone())
     }
 
     pub fn running(&self) -> bool {
@@ -459,7 +485,7 @@ impl Mobile {
     fn respond(&self, mut request: tiny_http::Request) {
         let header = |name: &str| request.headers().iter().find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name)).map(|h| h.value.as_str().to_string());
         let (host, origin, login, auth) = (header("Host"), header("Origin"), header("Tailscale-User-Login"), header("Authorization"));
-        let (config, identity) = {
+        let (config, mut identity) = {
             let st = self.state.lock().unwrap();
             (st.config.clone(), st.identity.clone())
         };
@@ -475,11 +501,16 @@ impl Mobile {
                 .with_header("Cache-Control: no-store".parse::<tiny_http::Header>().unwrap())
         };
 
-        // 1. Host: 이 맥의 tailnet 이름이나 루프백 (DNS 리바인딩)
-        let host_ok = host.as_deref().is_some_and(|h| {
-            identity.host.as_deref() == Some(h) || h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}")
-        });
-        if !host_ok {
+        // 1. Host: 이 맥의 tailnet 이름이나 루프백 (DNS 리바인딩). 모르는 이름이거나 로그인을 모르면 신원을 다시 읽어 본다.
+        let host_ok = |id: &Identity| {
+            host.as_deref().is_some_and(|h| id.host.as_deref() == Some(h) || h == format!("127.0.0.1:{port}") || h == format!("localhost:{port}"))
+        };
+        if !host_ok(&identity) || identity.login.is_none() {
+            if let Some(fresh) = self.reread_identity() {
+                identity = fresh;
+            }
+        }
+        if !host_ok(&identity) {
             let _ = request.respond(tiny_http::Response::empty(421));
             return;
         }
@@ -854,6 +885,17 @@ fn parse_serve(v: &Value, host: &str, port: u16) -> (String, bool) {
     (serve.to_string(), funnel)
 }
 
+// 이 맥의 Tailscale 신원만 (`tailscale status --json`). 읽지 못하면 빈 신원.
+fn read_identity() -> Identity {
+    if let Ok(fake) = std::env::var("DDAK_MOBILE_IDENTITY") {
+        let (host, login) = fake.split_once('|').unwrap_or((&fake, ""));
+        return Identity { host: Some(host.into()), login: Some(login.into()) };
+    }
+    let Ok(status) = tailscale_json(&["status", "--json"]) else { return Identity::default() };
+    let (_, host, login, _) = parse_status(&status);
+    Identity { host, login }
+}
+
 pub fn tailscale(port: u16) -> Tailscale {
     // 자체 테스트는 Tailscale 없이 정한 이름·로그인을 쓴다 ("<이름>|<로그인>")
     if let Ok(fake) = std::env::var("DDAK_MOBILE_IDENTITY") {
@@ -923,6 +965,7 @@ pub fn install(app: &tauri::AppHandle, chats: Option<Arc<Chats>>) -> MobileState
             use tauri::Emitter;
             let _ = f.emit("mobile-open", project.to_string_lossy());
         }),
+        identity: Box::new(read_identity),
         dir,
     };
     let mobile = Mobile::new(ctx);
@@ -1131,6 +1174,11 @@ mod tests {
     }
 
     fn fixture_with(name: &str, status: Box<dyn Fn(&Path) -> Vec<(String, String)> + Send + Sync>) -> Fixture {
+        fixture_full(name, status, Box::new(Identity::default), Identity { host: Some(HOST.into()), login: Some(LOGIN.into()) })
+    }
+
+    // identity: 다시 읽을 때 돌려줄 신원, start: 켤 때 읽은 신원
+    fn fixture_full(name: &str, status: Box<dyn Fn(&Path) -> Vec<(String, String)> + Send + Sync>, identity: Box<dyn Fn() -> Identity + Send + Sync>, start: Identity) -> Fixture {
         let dir = std::env::temp_dir().join(format!("ddak-mobile-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let project = dir.join("proj");
@@ -1141,13 +1189,13 @@ mod tests {
         let opened = Arc::new(Mutex::new(Vec::new()));
         let record = opened.clone();
         let open = Box::new(move |p: &Path| record.lock().unwrap().push(p.to_path_buf()));
-        let ctx = Ctx { chats, projects: Box::new(move || vec![p.clone()]), waiting: Box::new(|_| vec![]), status, prompts: Box::new(|_| vec!["p1".into()]), answer: Box::new(answer_stub), modes: Box::new(|_| vec![("dev".into(), "auto".into())]), set_mode: Box::new(mode_stub), open, dir: dir.join("mobile") };
+        let ctx = Ctx { chats, projects: Box::new(move || vec![p.clone()]), waiting: Box::new(|_| vec![]), status, prompts: Box::new(|_| vec!["p1".into()]), answer: Box::new(answer_stub), modes: Box::new(|_| vec![("dev".into(), "auto".into())]), set_mode: Box::new(mode_stub), open, identity, dir: dir.join("mobile") };
         let mobile = Mobile::new(ctx);
         {
             let mut st = mobile.state.lock().unwrap();
             st.config.port = 0;
             st.config.screen = format!("{ORIGIN}/app/");
-            st.identity = Identity { host: Some(HOST.into()), login: Some(LOGIN.into()) };
+            st.identity = start;
         }
         mobile.start().unwrap();
         let port = mobile.port().unwrap();
@@ -1168,6 +1216,41 @@ mod tests {
         let (status, body) = http(f.port, "POST", "/api/pair", &base(), &format!(r#"{{"code":"{code}","device":"phone"}}"#));
         assert_eq!(status, 200, "{body}");
         serde_json::from_str::<Value>(&body).unwrap()["token"].as_str().unwrap().to_string()
+    }
+
+    // ddak이 Tailscale보다 먼저 켜져 신원이 빈 채여도, 요청이 오면 다시 읽어 받는다. 다시 읽기는 IDENTITY_RETRY에 한 번까지,
+    // 읽은 이름이 없으면 알던 신원을 지우지 않는다.
+    #[test]
+    fn rereads_identity_when_unknown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let reads = Arc::new(AtomicUsize::new(0));
+        let up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (r, u) = (reads.clone(), up.clone());
+        let reader = Box::new(move || {
+            r.fetch_add(1, Ordering::SeqCst);
+            if u.load(Ordering::SeqCst) { Identity { host: Some(HOST.into()), login: Some(LOGIN.into()) } } else { Identity::default() }
+        });
+        let f = fixture_full("reread", Box::new(|_| vec![]), reader, Identity::default());
+        // 토큰 없이 묻는다: 401이면 Host·신원 검사는 통과한 것
+        let info = || http(f.port, "GET", "/api/info", &base(), "").0;
+        // Tailscale이 아직 꺼짐: 다시 읽어도 이름이 없어 421, 10초 안에는 다시 읽지 않음
+        assert_eq!(info(), 421);
+        assert_eq!(info(), 421);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        // Tailscale이 켜지고 10초가 지나면 다음 요청에서 읽어 받는다
+        up.store(true, Ordering::SeqCst);
+        f.mobile.state.lock().unwrap().identity_read = Instant::now().checked_sub(IDENTITY_RETRY);
+        assert_eq!(info(), 401);
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        // 아는 이름이면 다시 읽지 않는다
+        f.mobile.state.lock().unwrap().identity_read = None;
+        assert_eq!(info(), 401);
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        // 모르는 이름은 다시 읽고도 421, Tailscale을 못 읽어도 알던 신원은 남는다
+        up.store(false, Ordering::SeqCst);
+        assert_eq!(http(f.port, "GET", "/api/info", &[("Host", "evil.example"), ("Origin", ORIGIN), ("Tailscale-User-Login", LOGIN)], "").0, 421);
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+        assert_eq!(info(), 401);
     }
 
     #[test]
@@ -1370,7 +1453,7 @@ mod tests {
         f.mobile.forget(&id_a).unwrap();
         let p = f.project.clone();
         let chats = Chats::new(f.dir.join("chats"), Box::new(|_, _| {}), 0);
-        let again = Mobile::new(Ctx { chats, projects: Box::new(move || vec![p.clone()]), waiting: Box::new(|_| vec![]), status: Box::new(|_| vec![]), prompts: Box::new(|_| vec![]), answer: Box::new(answer_stub), modes: Box::new(|_| vec![]), set_mode: Box::new(mode_stub), open: Box::new(|_| {}), dir: f.dir.join("mobile") });
+        let again = Mobile::new(Ctx { chats, projects: Box::new(move || vec![p.clone()]), waiting: Box::new(|_| vec![]), status: Box::new(|_| vec![]), prompts: Box::new(|_| vec![]), answer: Box::new(answer_stub), modes: Box::new(|_| vec![]), set_mode: Box::new(mode_stub), open: Box::new(|_| {}), identity: Box::new(Identity::default), dir: f.dir.join("mobile") });
         assert!(again.device(&a, LOGIN).is_none());
         assert!(again.device(&b, LOGIN).is_some());
     }
