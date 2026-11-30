@@ -815,8 +815,20 @@ async function testChatLinksUnit() {
     parts("no link here"),
     parts("https:// 빈 주소"),
     parts(""),
+    parts("(https://a.com/x)에서 https://b.org/Foo_(bar)를"),
+    parts("(https://)"),
+    parts("https://abc한국.com/2026년/계획?q=Codex설치 와 https://a.com/x에서는"),
   ];
-  const want = ["see |[https://claude.ai/code/artifact/abc-123]|.", "[https://a.com/x]| 와 |[http://b.org/y?q=1]|)", "no link here", "https:// 빈 주소", ""];
+  const want = [
+    "see |[https://claude.ai/code/artifact/abc-123]|.",
+    "[https://a.com/x]| 와 |[http://b.org/y?q=1]|)",
+    "no link here",
+    "https:// 빈 주소",
+    "",
+    "(|[https://a.com/x]|)에서 |[https://b.org/Foo_(bar)]|를",
+    "(https://)",
+    "[https://abc한국.com/2026년/계획?q=Codex설치]| 와 |[https://a.com/x]|에서는",
+  ];
   check("채팅 링크: 웹 주소만 나누고 끝의 문장 부호는 글로", got.every((g, i) => g === want[i]), got.join(" / "));
   const el = document.createElement("div");
   const root = createRoot(el);
@@ -3539,9 +3551,29 @@ function testTerminalLinksUnit() {
     ["(report.html) and `/tmp/a b`", ["path:report.html@report.html", "path:/tmp/a@/tmp/a"]],
     ["version 2.1.310 and v1.0 then 10:41 PM", []],
     ["mailto:x@y.z and file://x", []],
+    // 괄호·조사·전각 부호·굵게가 붙은 주소 (짝 없는 ")"와 그 뒤 글자까지 열리던 버그), 짝 있는 괄호는 주소
+    ["문서(https://example.com/a)를 보세요", ["url:https://example.com/a@https://example.com/a"]],
+    ["https://example.com/a를 열어", ["url:https://example.com/a@https://example.com/a"]],
+    ["링크: https://example.com/a）。 **https://b.org/c**", ["url:https://example.com/a@https://example.com/a", "url:https://b.org/c@https://b.org/c"]],
+    ["https://en.wikipedia.org/wiki/Foo_(bar). 끝", ["url:https://en.wikipedia.org/wiki/Foo_(bar)@https://en.wikipedia.org/wiki/Foo_(bar)"]],
+    ["https://ko.wikipedia.org/wiki/서울 와 https://a.com/s?q=서울", ["url:https://ko.wikipedia.org/wiki/서울@https://ko.wikipedia.org/wiki/서울", "url:https://a.com/s?q=서울@https://a.com/s?q=서울"]],
+    // 주소 안의 한글은 조사가 아니다 (리뷰 R1): 호스트·경로·쿼리, 끝의 한글 낱말
+    ["https://abc한국.com/path https://example.com/2026년/계획 https://a.com/s?q=Codex설치&lang=ko https://a.com/2026년", [
+      "url:https://abc한국.com/path@https://abc한국.com/path",
+      "url:https://example.com/2026년/계획@https://example.com/2026년/계획",
+      "url:https://a.com/s?q=Codex설치&lang=ko@https://a.com/s?q=Codex설치&lang=ko",
+      "url:https://a.com/2026년@https://a.com/2026년",
+    ]],
+    ["https://x.com/a에서는 https://y.com입니다.", ["url:https://x.com/a@https://x.com/a", "url:https://y.com@https://y.com"]],
   ];
   const bad = cases.filter(([text, want]) => JSON.stringify(got(text)) !== JSON.stringify(want)).map(([text]) => `${text} → ${JSON.stringify(got(text))}`);
   check("터미널 링크: 글자에서 URL·경로 후보 찾기 (줄 번호·문장 부호·조사, 버전·시각은 아님)", bad.length === 0, bad.join(" | "));
+  // 조사처럼 보이지만 아닌 긴 꼬리도 금방 주소로 둔다 (리뷰 R2: 조사 정규식이 "이고"×26에 1초 넘게 걸렸다)
+  const long = "https://example.com/?q=a" + "이고".repeat(26) + "끝";
+  const t0 = performance.now();
+  const longGot = got(long);
+  const ms = performance.now() - t0;
+  check("터미널 링크: 조사 판정은 긴 꼬리에서도 빠름 (50ms 안, 주소 보존)", ms < 50 && JSON.stringify(longGot) === JSON.stringify([`url:${long}@${long}`]), `${ms.toFixed(1)}ms`);
 }
 
 // Windows에서 다른 화면 쪽 규칙 (src/platform.ts, docs/windows-plan.md): 키 표시, 경로(\ 구분자·드라이브·UNC), 문서 안 링크,

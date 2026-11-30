@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { IBufferRange, ILink, ILinkHandler, ILinkProvider, Terminal as XTerm } from "@xterm/xterm";
 import { isDocPath, requestOpenDoc } from "./docs";
 import { IS_WINDOWS, cmdKey, fileUrlPath } from "./platform";
-import { TRAIL_RE, URL_RE } from "./urls";
+import { TRAIL_RE, findUrls } from "./urls";
 
 // 터미널 링크: 화면 글자의 URL과 파일 경로를 ⌘+클릭하면 기본 앱으로 연다 (src-tauri/src/links.rs open_link). 마크다운은 문서 탭.
 // claude는 ddak 안에서 경로·URL을 OSC 8 없이 평문으로 그린다 (claude 2.1.310로 실험, 2026-10-26). 그래서 글자에서 찾는다.
@@ -28,10 +28,9 @@ const DRIVE_RE = /^[A-Za-z]:[\\/]/;
 export function findLinks(text: string, windows = IS_WINDOWS): FoundLink[] {
   const out: FoundLink[] = [];
   const urls: [number, number][] = [];
-  for (const m of text.matchAll(URL_RE)) {
-    const url = m[0].replace(TRAIL_RE, "");
-    urls.push([m.index, m.index + m[0].length]);
-    out.push({ start: m.index, end: m.index + url.length, kind: "url", target: url });
+  for (const { index, url, raw } of findUrls(text)) {
+    urls.push([index, index + raw.length]);
+    out.push({ start: index, end: index + url.length, kind: "url", target: url });
   }
   for (const m of text.matchAll(TOKEN_RE)) {
     const start = m.index;
