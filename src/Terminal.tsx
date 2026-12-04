@@ -18,6 +18,7 @@ import { linkProvider, oscLinkHandler } from "./terminalLinks";
 import { IS_WINDOWS, cmdKey, otherKey } from "./platform";
 import { alignToPixels } from "./zoom";
 import { MONO_FONT } from "./monoFont";
+import { guardAtlasUpload } from "./atlasFix";
 
 // xterm이 따로 보내지 않는 키 조합을 셸·CLI가 아는 입력으로 바꾼다.
 // - ⌘⌫ → Ctrl+U (커서 앞 지우기, zsh는 줄 전체). VS Code 터미널과 같은 값.
@@ -141,6 +142,8 @@ export function Terminal({ cwd, command, fallback, vars, fallbackVars, shiftEnte
       // 화면은 멈춘 채로 둔다. 애드온을 해제하면 기본 DOM 렌더러로 돌아가 계속 그려진다.
       webgl.onContextLoss(() => webgl.dispose());
       term.loadAddon(webgl);
+      // 글자 아틀라스 페이지가 합쳐진 뒤 다른 페이지 그림으로 그려지는 버그 보정 (한글이 깨짐. src/atlasFix.ts)
+      if (!guardAtlasUpload(term) && import.meta.env.DEV) console.warn("atlasFix: xterm WebGL 내부 이름이 바뀌어 보정을 걸지 못함");
     } catch {
       // WebGL이 안 되면 기본 DOM 렌더러를 쓴다.
     }

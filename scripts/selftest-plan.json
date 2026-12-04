@@ -98,6 +98,10 @@
     { "files": ["src/hangul.ts"], "steps": ["imeUnit", "imeTerminal", "terminal"] },
     { "files": ["src/TerminalSearch.tsx"], "steps": ["terminalSearch"] },
     {
+      "files": ["src/atlasFix.ts"],
+      "steps": ["atlasUpload", "webglLoss"]
+    },
+    {
       "files": ["src/terminalLinks.ts", "src-tauri/src/links.rs"],
       "steps": ["terminalLinksUnit", "terminalLinkWrap", "terminalLinks", "docView"]
     },

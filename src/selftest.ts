@@ -46,6 +46,7 @@ import { FILTER_KEY as CHAT_FILTER_KEY } from "./ChatPanel";
 import { PHONE_FILTER_KEY } from "./mobile/MobileApp";
 import { MONO_FONT, monoFaces } from "./monoFont";
 import { ZOOM_LEVELS } from "./prefs";
+import { glyphRendererOf, guardAtlasUpload } from "./atlasFix";
 
 const log: string[] = [];
 let failed = false;
@@ -2116,6 +2117,52 @@ const webglState = (term: Terminal) => {
   const gl = canvas?.getContext("webgl2");
   return { gl, dom: term.element!.querySelector(".xterm-rows") };
 };
+
+// 글자 아틀라스 페이지가 합쳐진 뒤 GPU 텍스처 칸이 다른 페이지 그림을 쥐고 있지 않은지 본다 (src/atlasFix.ts).
+// 한글을 여러 색으로 써서 페이지를 채우고 합치게 한 뒤, 그릴 때마다 칸마다 마지막으로 올린 페이지가 지금 그 칸의
+// 페이지인지 본다. 보정 없이는 첫 병합 직후 칸 두 개가 같은 버전 번호의 다른 페이지로 남았다
+async function testAtlasUpload(term: Terminal) {
+  check("아틀라스: 보정이 걸림 (xterm 내부 이름 그대로)", guardAtlasUpload(term));
+  const gr = glyphRendererOf(term) as any;
+  if (!gr || typeof (term as any)._core._renderService?._renderRows !== "function") {
+    check("아틀라스: WebGL 렌더러와 바로 그리기", false, `glyphRenderer=${!!gr}`);
+    return;
+  }
+  const uploaded: unknown[] = [];
+  const bind = gr._bindAtlasPageTexture.bind(gr);
+  gr._bindAtlasPageTexture = (gl: unknown, atlas: any, i: number) => {
+    uploaded[i] = atlas.pages[i].canvas;
+    bind(gl, atlas, i);
+  };
+  // 화면 갱신(rAF)을 기다리지 않고 바로 그린다. 창이 가려지면 rAF가 멈춰 글자가 그려지지 않고 병합도 일어나지 않았다
+  const rs = (term as any)._core._renderService;
+  let merges = 0;
+  let after = 0;
+  let stale = "";
+  let pages = gr._atlas.pages.length;
+  const t0 = performance.now();
+  try {
+    for (let n = 0; merges < 2 || after < 6; n++) {
+      // 페이지가 16장 차면 합쳐진다. 색·기울임이 다르면 다른 글자 그림이다
+      let s = `\x1b[2J\x1b[H\x1b[3;38;5;${16 + (n % 240)}m`;
+      for (let k = 0; k < 400; k++) s += String.fromCharCode(0xac00 + ((n * 400 + k) * 7) % 11172);
+      await new Promise<void>((res) => term.write(s + "\x1b[0m", res));
+      rs._renderRows(0, term.rows - 1);
+      const now = gr._atlas.pages;
+      if (now.length < pages) merges++;
+      else if (merges >= 2) after++;
+      pages = now.length;
+      const bad = now.map((p: any, i: number) => (uploaded[i] && uploaded[i] !== p.canvas ? i : -1)).filter((i: number) => i >= 0);
+      if (bad.length && !stale) stale = `쓰기 ${n}번째, 병합 ${merges}번, 칸 ${bad.join(",")}`;
+      if (performance.now() - t0 > 60000) break;
+    }
+  } finally {
+    delete gr._bindAtlasPageTexture;
+    term.write("\x1b[2J\x1b[H");
+  }
+  check("아틀라스: 페이지 병합이 일어남", merges >= 1, `병합 ${merges}번`);
+  check("아틀라스: 병합 뒤에도 칸마다 그 페이지를 올림", !stale, stale);
+}
 
 // WebGL 컨텍스트를 강제로 잃게 해서 기본 렌더러로 넘어가는지 본다 (리뷰 지적 2)
 async function testWebglLoss(term: Terminal) {
@@ -7034,6 +7081,7 @@ export async function runSelftest(root: string, scenario: string, only: string[]
     ["projectStatusUnit", testProjectStatusUnit],
     ["projectStatus", () => testProjectStatus(root, t())],
     ["tabsAndSplits", () => testTabsAndSplits(root, t())],
+    ["atlasUpload", () => testAtlasUpload(t())],
     ["webglLoss", () => testWebglLoss(t())],
     // 탭을 많이 열면 앞 터미널의 WebGL 컨텍스트가 밀려나므로 WebGL·배율 검사 뒤에 둔다
     ["groupClone", () => testGroupClone(root, t())],
