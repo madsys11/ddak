@@ -18,6 +18,7 @@ import { linkProvider, oscLinkHandler } from "./terminalLinks";
 import { IS_WINDOWS, cmdKey, otherKey } from "./platform";
 import { alignToPixels } from "./zoom";
 import { MONO_FONT } from "./monoFont";
+import { lastLogicalLine } from "./sessionRestart";
 import { guardAtlasUpload } from "./atlasFix";
 
 // xterm이 따로 보내지 않는 키 조합을 셸·CLI가 아는 입력으로 바꾼다.
@@ -69,7 +70,10 @@ type Props = {
   // code: 종료 코드. 시그널로 끝났거나 알 수 없으면 null
   onExit: (code: number | null) => void;
   // PTY를 만들지 못함 (오류는 터미널에도 쓴다). 이때는 onExit이 오지 않는다.
-  onSpawnError?: () => void;
+  onSpawnError?: (error: string) => void;
+  // 세션 명령이 끝났다 (셸은 남는다. 채팅에 참여한 세션만, src-tauri/src/pty.rs command_exit). lastLine: 그때 화면의 마지막
+  // 논리 줄 (src/sessionRestart.ts). 앞 출력을 다 그린 뒤에 부른다
+  onCommandExit?: (code: number | null, lastLine: string) => void;
   // PTY를 만들었다 (그 번호. 세션 다시 시작이 옛 터미널이 다 끝나기를 기다린다, Workspace.tsx)
   onPty?: (id: number) => void;
   // 채팅방에 참여할 세션: 프로젝트(원본 폴더), 참여자 이름, 창마다 고정인 키. 인자의 {chat}이 이 창의 MCP 주소로 바뀐다
@@ -100,7 +104,7 @@ export const isTerminalReply = (data: string) =>
   /^\x1b\][\s\S]*(\x07|\x1b\\)$/.test(data) ||
   /^\x1bP[\s\S]*\x1b\\$/.test(data);
 
-export function Terminal({ cwd, command, fallback, vars, fallbackVars, shiftEnter, shiftEnterFor, shellAfter, chat, focused, onFocus, onTitle, onExit, onSpawnError, onPty, onWake, onStatus, onReveal }: Props) {
+export function Terminal({ cwd, command, fallback, vars, fallbackVars, shiftEnter, shiftEnterFor, shellAfter, chat, focused, onFocus, onTitle, onExit, onSpawnError, onCommandExit, onPty, onWake, onStatus, onReveal }: Props) {
   const { theme, t } = usePrefs();
   const ref = useRef<HTMLDivElement>(null);
   const termRef = useRef<XTerm>(null);
@@ -110,8 +114,8 @@ export function Terminal({ cwd, command, fallback, vars, fallbackVars, shiftEnte
   const focusedRef = useRef(focused);
   focusedRef.current = focused;
   // 콜백·설정이 바뀔 때마다 터미널을 다시 만들지 않도록 최신 값을 ref로 본다.
-  const latest = useRef({ onFocus, onTitle, onExit, onSpawnError, onPty, onWake, onStatus, onReveal, theme, t, command, fallback, vars, fallbackVars, shiftEnter, shiftEnterFor, shellAfter, chat });
-  latest.current = { onFocus, onTitle, onExit, onSpawnError, onPty, onWake, onStatus, onReveal, theme, t, command, fallback, vars, fallbackVars, shiftEnter, shiftEnterFor, shellAfter, chat };
+  const latest = useRef({ onFocus, onTitle, onExit, onSpawnError, onCommandExit, onPty, onWake, onStatus, onReveal, theme, t, command, fallback, vars, fallbackVars, shiftEnter, shiftEnterFor, shellAfter, chat });
+  latest.current = { onFocus, onTitle, onExit, onSpawnError, onCommandExit, onPty, onWake, onStatus, onReveal, theme, t, command, fallback, vars, fallbackVars, shiftEnter, shiftEnterFor, shellAfter, chat };
 
   useEffect(() => {
     const el = ref.current!;
@@ -186,10 +190,16 @@ export function Terminal({ cwd, command, fallback, vars, fallbackVars, shiftEnte
     term.options.linkHandler = oscLinkHandler(term, linkContext);
     // 출력(바이트)과 마지막의 종료({exit})가 같은 채널로 순서대로 온다 (src-tauri/src/pty.rs pty_spawn).
     // 채널은 spawn 전에 만들어서, 생성 응답보다 먼저 끝나도 종료를 잃지 않는다.
-    const onData = new Channel<ArrayBuffer | { exit: number | null }>();
+    // 세션 명령의 종료({commandExit})도 같은 채널로 출력 뒤에 온다. 그때의 화면을 보려고 앞 출력을 다 그린 뒤에 알린다
+    const onData = new Channel<ArrayBuffer | { exit: number | null } | { commandExit: number | null }>();
     onData.onmessage = (msg) => {
       if (msg instanceof ArrayBuffer) term.write(new Uint8Array(msg));
-      else if (!disposed) latest.current.onExit(msg.exit);
+      else if ("commandExit" in msg) {
+        const code = msg.commandExit;
+        term.write("", () => {
+          if (!disposed) latest.current.onCommandExit?.(code, lastLogicalLine(term.buffer.active));
+        });
+      } else if (!disposed) latest.current.onExit(msg.exit);
     };
 
     // 채팅 깨우기 상태 ({ pty, pending }). 생성 응답(id)보다 먼저 온 것은 모아 두었다가 id를 받으면 반영한다.
@@ -259,7 +269,7 @@ export function Terminal({ cwd, command, fallback, vars, fallbackVars, shiftEnte
       },
       (e) => {
         term.write(`\r\n[${latest.current.t("terminal.spawnFailed", { error: String(e) })}]\r\n`);
-        if (!disposed) latest.current.onSpawnError?.();
+        if (!disposed) latest.current.onSpawnError?.(String(e));
       },
     );
 

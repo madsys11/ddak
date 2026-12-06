@@ -21,6 +21,7 @@ mod prompts;
 mod pty;
 mod push;
 mod repos;
+mod restarts;
 mod selftest;
 mod setup;
 mod watch;
@@ -75,6 +76,7 @@ pub fn run() {
         .manage(watch::Watches::default())
         .manage(prompts::Prompts::default())
         .manage(modes::Modes::default())
+        .manage(restarts::Restarts::default())
         .setup(|app| {
             menu::install(app.handle());
             notify::init(app.handle());
@@ -83,6 +85,7 @@ pub fn run() {
             app.manage(chats);
             app.manage(mobile);
             pty::start_waker(app.handle().clone());
+            restarts::start(app.handle().clone());
             #[cfg(windows)]
             if let Some(window) = app.get_webview_window("main") {
                 windrop::install(&window);
@@ -116,6 +119,10 @@ pub fn run() {
             modes::mode_write,
             modes::mode_result,
             modes::selftest_chat_modes,
+            restarts::restart_take,
+            restarts::restart_track,
+            restarts::restart_result,
+            restarts::selftest_restart,
             links::open_link,
             links::selftest_opened_links,
             fs::list_dir,

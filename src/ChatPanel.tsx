@@ -6,6 +6,7 @@ import { draggedPath, droppedFiles, insertAt, isFileDrag, isPathDrag, noteFileDr
 import { PANEL_SIZES, usePrefs } from "./prefs";
 import { PromptChoices, answerText, lastAnswers, type Answer, type Prompt } from "./PromptChoices";
 import { modeText, type ModeChange } from "./ModePicker";
+import { restartText, type RestartRecord } from "./sessionRestart";
 import { Resizer } from "./Resizer";
 import { ChatFilterBar } from "./ChatFilterBar";
 import { applyFilter, chipMembers, everyoneMention, groupsIn, loadFilter, saveFilter, type ChatFilter } from "./chatFilter";
@@ -17,7 +18,7 @@ import { ResetLimitsButton } from "./ResetLimitsButton";
 // src-tauri/src/chat.rs Message
 // held: 자동 깨우기 제한에 걸려 받는 사람을 깨우지 않음. via: 사용자가 폰에서 보냈으면 그 기기 이름 (mobile.rs)
 // prompt: 세션이 띄운 선택 창, answer: 그 답의 기록 (prompts.rs), mode: 권한 모드를 바꾼 기록 (modes.rs)
-export type ChatMessage = { id: number; time: number; from: string; text: string; to: string[]; held?: boolean; via?: string; prompt?: Prompt; answer?: Answer; mode?: ModeChange };
+export type ChatMessage = { id: number; time: number; from: string; text: string; to: string[]; held?: boolean; via?: string; prompt?: Prompt; answer?: Answer; mode?: ModeChange; restart?: RestartRecord };
 
 
 const USER = "user";
@@ -288,6 +289,10 @@ export function ChatPanel({ project, open, watching, onClose, onUnread, onPaused
             ) : m.mode ? (
               <div className={`chat-text chat-answer ${m.mode.result}`} data-mode-result={m.mode.result}>
                 {modeText(m.mode, t)}
+              </div>
+            ) : m.restart ? (
+              <div className={`chat-text chat-answer ${m.restart.result === "restarted" ? "sent" : "failed"}`} data-restart-result={m.restart.result}>
+                {restartText(m.restart, t)}
               </div>
             ) : (
               <div className="chat-text">

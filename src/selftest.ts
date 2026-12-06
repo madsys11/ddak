@@ -38,7 +38,7 @@ import type { Info, PushInfo } from "./mobile/api";
 import { en } from "./i18n/en";
 import { type PaneSession, commandOf, followSession, fromSaved } from "./workspaceState";
 import { screenPixelRatio, setZoomFactor } from "./zoom";
-import { NO_FILTER, applyFilter, chipMembers, everyoneMention, groupOf, groupsIn, loadFilter, saveFilter } from "./chatFilter";
+import { involved as chatInvolved, NO_FILTER, applyFilter, chipMembers, everyoneMention, groupOf, groupsIn, loadFilter, saveFilter } from "./chatFilter";
 import { ChatText } from "./ChatText";
 import { RESET_DONE_MS } from "./ResetLimitsButton";
 import { splitUrls } from "./urls";
@@ -47,6 +47,7 @@ import { PHONE_FILTER_KEY } from "./mobile/MobileApp";
 import { MONO_FONT, monoFaces } from "./monoFont";
 import { ZOOM_LEVELS } from "./prefs";
 import { glyphRendererOf, guardAtlasUpload } from "./atlasFix";
+import { CODEX_UPDATED, codexUpdated, isCodex, lastLogicalLine, restartText } from "./sessionRestart";
 
 const log: string[] = [];
 let failed = false;
@@ -1237,6 +1238,113 @@ async function testMobileChatUnit() {
     );
   } finally {
     root.unmount();
+    Object.assign(phoneApi, saved);
+    frame.remove();
+  }
+}
+
+// 세션 다시 시작의 판정과 폰 메뉴 (src/sessionRestart.ts, src/mobile/SessionMenu.tsx, docs/spec.md "세션 다시 시작").
+// 업데이트 판정은 실제 xterm 버퍼로 본다: 좁은 창에서 문구가 여러 행으로 접혀도 마지막 논리 줄로 읽는다 (리뷰 R4)
+async function testRestartUnit() {
+  const lineOf = async (cols: number, text: string, rows = 8) => {
+    const term = new Terminal({ cols, rows, allowProposedApi: true });
+    await new Promise<void>((r) => term.write(text, r));
+    const line = lastLogicalLine(term.buffer.active);
+    term.dispose();
+    return line;
+  };
+  const done = `\u{1F389} ${CODEX_UPDATED}\r\n`;
+  const narrow = await lineOf(20, `Updating Codex via \`brew upgrade\`...\r\n${done}`);
+  const exact = await lineOf(CODEX_UPDATED.length, `${CODEX_UPDATED}\r\n`);
+  const plain = await lineOf(80, `x\r\n${CODEX_UPDATED}\r\n\r\n`);
+  const scrolled = await lineOf(30, `${Array.from({ length: 40 }, (_, i) => `line ${i}`).join("\r\n")}\r\n${done}`, 5);
+  const after = await lineOf(80, `${done}To continue this session, run codex resume\r\n`);
+  const ok = (line: string) => codexUpdated("codex", 0, line);
+  check(
+    "다시 시작 판정: 마지막 논리 줄이 완료 문구면 업데이트 (20칸 세 행·46칸 경계·이모지·빈 줄 뒤·스크롤 뒤), 뒤에 다른 줄이면 아님",
+    ok(narrow) && ok(exact) && ok(plain) && ok(scrolled) && !ok(after),
+    JSON.stringify({ narrow, exact, plain, scrolled, after }),
+  );
+  check(
+    "다시 시작 판정: codex(경로·Windows 확장자 포함)이고 코드 0일 때만",
+    isCodex("/usr/local/bin/codex") && isCodex("C:\\x\\codex.cmd") && isCodex("codex.exe") && !isCodex("claude") && !isCodex("codexx") && !codexUpdated("claude", 0, CODEX_UPDATED) && !codexUpdated("codex", 1, CODEX_UPDATED) && !codexUpdated("codex", null, CODEX_UPDATED),
+  );
+  // 기록: 글과 작업그룹 필터 (그 참여자의 그룹 탭에 보인다)
+  const record = { id: 1, time: 0, from: "user", text: "", to: [], restart: { member: "g2/rev", reason: "update" as const, result: "restarted" as const } };
+  check(
+    "다시 시작 기록: 글(업데이트·실패 이유)과 작업그룹 필터에 그 참여자",
+    restartText(record.restart, phoneT) === phoneT("restart.result.updated", { member: "g2/rev" }) &&
+      restartText({ member: "a/b", reason: "phone", result: "failed", error: "no answer" }, phoneT).includes("no answer") &&
+      chatInvolved(record).includes("g2/rev") &&
+      applyFilter([record], { ...NO_FILTER, group: "g2" }).shown.length === 1,
+  );
+
+  // 폰 화면: 칩을 짧게 누르면 멘션, 길게 누르면 세션 메뉴 (맥이 다시 시작을 알 때만). 거절하면 이유, 받으면 닫힘
+  const frame = document.createElement("iframe");
+  frame.style.cssText = "position:fixed;left:-10000px;top:0;width:400px;height:400px";
+  document.body.appendChild(frame);
+  const loaded = new Promise((r) => (frame.onload = r));
+  frame.srcdoc = `<style>${mobileCss}</style><div id="root"></div>`;
+  await loaded;
+  const doc = frame.contentDocument!;
+  const saved = { ...phoneApi };
+  const restarts: string[] = [];
+  let supports = true;
+  Object.assign(phoneApi, {
+    info: async () => ({ id: "c", name: "Mac", version: "", api: PHONE_API }),
+    messages: async () => ({ name: "proj", messages: [], more: false }),
+    members: async () => ({ members: ["user", "origin/dev"], waiting: [], paused: [], open: true, ...(supports ? { restart: true } : {}) }),
+    read: async () => {},
+    restart: async (_c: unknown, _p: unknown, member: string) => {
+      restarts.push(member);
+      if (restarts.length === 1) throw new PhoneApiError(409, "ambiguous");
+    },
+  });
+  const root = createRoot(doc.getElementById("root")!);
+  const computer = { id: "c", name: "Mac", api: "http://127.0.0.1:9", token: "t" };
+  const chip = () => doc.querySelector<HTMLElement>("[data-member='origin/dev']");
+  const draft = () => doc.querySelector<HTMLTextAreaElement>(".composer textarea")?.value ?? "";
+  const pressFor = async (ms: number) => {
+    const el = chip()!;
+    el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    await sleep(ms);
+    el.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+    el.click();
+    await sleep(50);
+  };
+  try {
+    root.render(createElement(Chat, { computer, project: "p" }));
+    await waitFor("참여자 칩", chip, 3000);
+    await pressFor(50);
+    const tapped = draft() === "@origin/dev " && !doc.querySelector("[data-session-menu]");
+    await pressFor(700);
+    const menu = await waitFor("세션 메뉴", () => doc.querySelector<HTMLElement>("[data-session-menu='origin/dev']"), 2000).catch(() => null);
+    const noMention = draft() === "@origin/dev ";
+    menu?.querySelector<HTMLElement>("[data-action=session-restart]")?.click();
+    const refused = await waitFor("거절 이유", () => doc.querySelector("[data-session-menu] .prompt-error")?.textContent, 2000).catch(() => "");
+    doc.querySelector<HTMLElement>("[data-session-menu] [data-action=session-restart]")?.click();
+    const closed = await waitFor("메뉴 닫힘", () => !doc.querySelector("[data-session-menu]"), 2000).then(() => true, () => false);
+    check(
+      "폰 세션 메뉴: 짧게 누르면 멘션, 길게 누르면 메뉴(멘션 없음), 거절하면 이유를 보이고 다시 누르면 보내고 닫힘",
+      tapped && !!menu && noMention && refused === phoneT("restart.err.ambiguous") && restarts.join(",") === "origin/dev,origin/dev" && closed,
+      `${tapped} ${!!menu} ${noMention} ${refused} ${restarts} ${closed}`,
+    );
+    // 다시 시작을 모르는 맥: 길게 눌러도 멘션만
+    root.unmount();
+    supports = false;
+    const again = createRoot(doc.getElementById("root")!);
+    again.render(createElement(Chat, { computer, project: "p" }));
+    await waitFor("참여자 칩", chip, 3000);
+    await pressFor(700);
+    const oldMac = !doc.querySelector("[data-session-menu]") && draft() === "@origin/dev ";
+    again.unmount();
+    check("폰 세션 메뉴: 맥이 다시 시작을 모르면 길게 눌러도 메뉴 없이 멘션", oldMac, draft());
+  } finally {
+    try {
+      root.unmount();
+    } catch {
+      // 이미 내림
+    }
     Object.assign(phoneApi, saved);
     frame.remove();
   }
@@ -5467,6 +5575,188 @@ async function testSessionFollow(root: string, first: Terminal) {
   await waitFor("테스트 설정 복귀", () => devHooks.groups?.groups.length === 1, 3000);
 }
 
+// 세션 다시 시작 (docs/spec.md "세션 다시 시작"): codex가 업데이트를 마치고 끝나면 자동으로, 폰에서 요청하면 이어서 하기로 다시
+// 띄우고 채팅에 기록한다. 가짜 codex(이름이 codex인 sh 스크립트)가 제어 파일을 보고 완료 문구를 찍고 끝난다
+async function testSessionRestart(root: string, first: Terminal) {
+  const file = await groupsFile();
+  const dir = `${root}/rs`;
+  const [logFile, ctl, exe] = [`${dir}/log`, `${dir}/ctl`, `${dir}/codex`];
+  const script = [
+    "#!/bin/sh",
+    'echo start >> "$1"',
+    "while :; do",
+    '  if [ -f "$2" ]; then',
+    '    m=$(cat "$2"); rm -f "$2"',
+    '    case "$m" in',
+    '      update) printf "\\360\\237\\216\\211 Update ran successfully! Please restart Codex.\\n"; exit 0;;',
+    '      trailing) printf "Update ran successfully! Please restart Codex.\\nbye\\n"; exit 0;;',
+    '      fail) printf "Update ran successfully! Please restart Codex.\\n"; exit 1;;',
+    "    esac",
+    "  fi",
+    "  sleep 0.2",
+    "done",
+  ];
+  await run(first, `mkdir -p "${dir}"; rm -f "${logFile}" "${ctl}"; : > "${exe}"`);
+  for (const line of script) await run(first, `printf '%s\\n' '${line}' >> "${exe}"`);
+  await run(first, `chmod +x "${exe}"`);
+  const fake = JSON.stringify({ name: "fakecodex", command: exe, args: [logFile, ctl], resume: [logFile, ctl], readOnly: true });
+  const content = TEST_GROUPS.replace(/]}$/, `,{"id":"rs","name":"Restart","sessions":[${fake}]}]}`);
+  await run(first, `: > "${file}.part"`);
+  for (let i = 0; i < content.length; i += 500) await run(first, `printf '%s' '${content.slice(i, i + 500)}' >> "${file}.part"`);
+  await run(first, `mv "${file}.part" "${file}"`);
+  await waitFor("다시 시작 설정", () => devHooks.groups?.groups.some((g) => g.id === "rs"), 3000);
+  const before = tabCount();
+  await menu("new_tab");
+  await waitFor("셸 탭", () => tabCount() === before + 1 && visiblePanes().length === 1);
+  rightClick(activeTabEl()!);
+  await waitFor("탭 메뉴", contextMenu);
+  await pickMenu("Add Session…");
+  const dialog = () => document.querySelector<HTMLElement>(".add-session-dialog");
+  (await waitFor("세션 추가 창", () => dialog()?.querySelector<HTMLElement>('[data-session="rs/fakecodex"]'))).click();
+  await waitFor("세션 추가", () => !dialog(), 5000);
+  const member = "origin/fakecodex";
+  const paneOf = () => paneEls().find((el) => el.querySelector(".pane-label")?.firstChild?.textContent === "fakecodex");
+  const termOf = () => visiblePanes().find((p) => p.el === paneOf())?.term;
+  const starts = async () => (await run(first, `cat "${logFile}" 2>/dev/null | wc -l`)).map((l) => parseInt(l.trim(), 10)).find((n) => !isNaN(n)) ?? 0;
+  const startsReach = (n: number, ms = 10000) => waitAsync(`시작 ${n}번`, async () => (await starts()) >= n, ms).then(() => true, () => false);
+  const stays = async (n: number, ms = 2500) => {
+    await sleep(ms);
+    return (await starts()) === n;
+  };
+  const send = (mode: string) => run(first, `printf '%s' ${mode} > "${ctl}"`);
+  type Rec = { member: string; reason: string; result: string; error?: string };
+  const records = async () => (await invoke<{ restart?: Rec; via?: string }[]>("chat_messages", { project: root })).filter((m) => m.restart?.member === member).map((m) => ({ ...m.restart!, via: m.via }));
+  const recordsReach = (n: number, ms = 10000) => waitAsync(`기록 ${n}개`, async () => ((r) => r.length >= n && r)(await records()), ms).catch(async () => records());
+  const realConfirm = devHooks.confirm;
+  devHooks.confirm = async () => true;
+  try {
+    const started = await startsReach(1);
+    await waitFor("터미널 PTY", () => paneOf()?.querySelector("[data-action=pane-restart]"), 10000).catch(() => null);
+    check("다시 시작: 가짜 codex 세션이 뜨고 채팅에 참여", started && (await invoke<string[]>("chat_members", { project: root })).includes(member));
+
+    // 업데이트를 마치고 0으로 끝나면 (마지막 줄이 완료 문구) 자동으로 다시 띄우고 update로 기록
+    await send("update");
+    const restarted = await startsReach(2);
+    const [rec] = await recordsReach(1);
+    check("다시 시작 A: codex가 업데이트를 마치고 끝나면 자동으로 이어서 하기로 다시 띄우고 기록 (update, restarted)", restarted && rec?.reason === "update" && rec?.result === "restarted", `${restarted} ${JSON.stringify(rec)}`);
+
+    // 문구 뒤에 다른 줄이 있거나, 0이 아닌 코드로 끝나거나, 끝난 뒤 남은 셸에서 문구를 찍으면 다시 시작하지 않는다
+    await waitFor("새 터미널", () => paneOf()?.querySelector("[data-action=pane-restart]"), 10000).catch(() => null);
+    await send("trailing");
+    const trailingStays = await stays(2);
+    await waitFor("남은 셸", () => termOf() && screen(termOf()!).join("\n").includes("bye"), 5000).catch(() => null);
+    termOf()?.input(`echo "${CODEX_UPDATED}"\r`);
+    const echoStays = await stays(2);
+    paneOf()!.querySelector<HTMLElement>("[data-action=pane-restart]")!.click();
+    await startsReach(3);
+    await waitFor("새 터미널", () => paneOf()?.querySelector("[data-action=pane-restart]"), 10000).catch(() => null);
+    await send("fail");
+    const failStays = await stays(3);
+    // (fail은 이어서 하기로 띄운 뒤라 1로 끝나면 이어서 하기 실패 물음으로 간다: 0이 아닌 코드의 판정은 restartUnit이 본다)
+    check("다시 시작 A: 문구 뒤에 다른 줄·1로 끝남(이어서 하기 실패 물음)·남은 셸에서 찍은 문구는 다시 시작하지 않음", trailingStays && echoStays && failStays, `${trailingStays} ${echoStays} ${failStays}`);
+
+    // 폰 (restarts.rs): 이름으로 요청하면 확인 없이 다시 띄우고 phone으로 기록 (보낸 기기 이름)
+    paneOf()!.querySelector<HTMLElement>("[data-action=pane-restart]")!.click();
+    await startsReach(4);
+    await waitFor("새 터미널", () => paneOf()?.querySelector("[data-action=pane-restart]"), 10000).catch(() => null);
+    await invoke("selftest_restart", { project: root, member });
+    const phoned = await startsReach(5);
+    const phoneRec = (await recordsReach(2))[1];
+    check("다시 시작 B: 폰에서 요청하면 확인 없이 다시 띄우고 기록 (phone, restarted, 기기 이름)", phoned && phoneRec?.reason === "phone" && phoneRec?.result === "restarted" && phoneRec?.via === "selftest", `${phoned} ${JSON.stringify(phoneRec)}`);
+
+    // 옛 터미널의 종료가 restart_take 응답보다 먼저 와도 창을 닫지 않고 다시 띄운다 (리뷰 R5)
+    await waitFor("새 터미널", () => paneOf()?.querySelector("[data-action=pane-restart]"), 10000).catch(() => null);
+    devHooks.restartTake = async (request, pty) => {
+      const taken = await invoke<boolean>("restart_take", { request, pty });
+      await sleep(1500);
+      return taken;
+    };
+    await invoke("selftest_restart", { project: root, member });
+    const lateTake = await startsReach(6);
+    check("다시 시작 B: 옛 터미널의 종료가 가져가기 응답보다 먼저 와도 창이 남아 다시 뜸", lateTake && !!paneOf(), `${lateTake} ${!!paneOf()}`);
+
+    // 그 창이 이미 다시 시작 중이면 (↻ 확인을 묻는 중) busy로 기록하고 아무것도 하지 않는다
+    devHooks.restartTake = undefined;
+    await waitFor("새 터미널", () => paneOf()?.querySelector("[data-action=pane-restart]"), 10000).catch(() => null);
+    let answer: (ok: boolean) => void = () => {};
+    devHooks.confirm = () => new Promise<boolean>((r) => (answer = r));
+    paneOf()!.querySelector<HTMLElement>("[data-action=pane-restart]")!.click();
+    await sleep(100);
+    await invoke("selftest_restart", { project: root, member });
+    const busyRec = (await recordsReach(4))[3];
+    answer(false);
+    devHooks.confirm = async () => true;
+    const busyStays = await stays(6, 1000);
+    check("다시 시작 B: 그 창이 이미 다시 시작 중이면 busy로 기록하고 다시 띄우지 않음", busyRec?.result === "busy" && busyStays, `${JSON.stringify(busyRec)} ${busyStays}`);
+
+    // 가져가지 못했는데 (요청이 지남 등) 그 사이 터미널이 스스로 끝났으면 보류한 종료를 원래대로 처리한다 (창을 닫음)
+    devHooks.restartTake = async (_request, pty) => {
+      await invoke("pty_kill", { id: pty });
+      await sleep(1500);
+      return false;
+    };
+    await invoke("selftest_restart", { project: root, member });
+    const closed = await waitFor("창 닫힘", () => !paneOf(), 10000).then(() => true, () => false);
+    check("다시 시작 B: 가져가지 못했고 그 사이 터미널이 끝났으면 창을 닫음 (보류한 종료를 처리)", closed && (await stays(6, 500)));
+    devHooks.restartTake = undefined;
+
+    // 다시 시작 중에 프로젝트를 목록에서 빼면 failed로 기록하고, 같은 폴더를 다시 열어 뜬 같은 이름의 세션은 그 요청에 막히지
+    // 않는다 (리뷰 R6)
+    const other = root.replace(/\/proj$/, "/rsother");
+    await run(first, `mkdir -p "${other}"`);
+    const otherRecords = async () => (await invoke<{ restart?: Rec }[]>("chat_messages", { project: other })).filter((m) => m.restart?.member === member).map((m) => m.restart!);
+    const openOther = async () => {
+      await devHooks.addProject!(other);
+      const shell = () => document.querySelector(`.project-workspace[data-project="${CSS.escape(other)}"]`) && tabCount() >= 1 && visiblePanes().length >= 1;
+      if (!(await waitFor("두 번째 프로젝트", shell, 10000).then(() => true, () => false))) {
+        document.querySelector<HTMLElement>(`.project-workspace[data-project="${CSS.escape(other)}"] [data-action=new-group]`)?.click();
+        await waitFor("두 번째 프로젝트 탭", shell, 10000);
+      }
+      rightClick(activeTabEl()!);
+      await waitFor("탭 메뉴", contextMenu);
+      await pickMenu("Add Session…");
+      (await waitFor("세션 추가 창", () => dialog()?.querySelector<HTMLElement>('[data-session="rs/fakecodex"]'))).click();
+      await waitFor("세션 추가", () => !dialog(), 5000);
+      await waitFor("두 번째 프로젝트 세션", () => paneOf()?.querySelector("[data-action=pane-restart]"), 10000);
+    };
+    const removeOther = async () => {
+      rightClick(projectRow(other)!);
+      await waitFor("프로젝트 메뉴", contextMenu);
+      await pickMenu("Remove from List");
+      await waitFor("목록에서 빠짐", () => !projectRow(other), 5000);
+    };
+    await openOther();
+    devHooks.paneWaitClosed = () => new Promise<boolean>((r) => setTimeout(() => r(true), 3000));
+    await invoke("selftest_restart", { project: other, member });
+    await sleep(500);
+    await removeOther();
+    devHooks.paneWaitClosed = undefined;
+    const abandoned = await waitAsync("닫힌 화면의 기록", async () => ((r) => r.length >= 1 && r)(await otherRecords()), 10000).catch(async () => otherRecords());
+    await openOther();
+    await invoke("selftest_restart", { project: other, member }).catch((e) => log.push(`INFO  다시 연 프로젝트의 다시 시작 요청: ${e}`));
+    const reopened = await waitAsync("다시 연 뒤 다시 시작", async () => ((r) => r.length >= 2 && r)(await otherRecords()), 15000).catch(async () => otherRecords());
+    check(
+      "다시 시작 B: 다시 시작 중에 프로젝트를 빼면 failed로 기록하고, 다시 연 같은 이름의 세션은 막히지 않음 (리뷰 R6)",
+      abandoned[0]?.result === "failed" && reopened[1]?.result === "restarted",
+      JSON.stringify(reopened),
+    );
+    await removeOther();
+    if (projectRow(root) && !projectRow(root)!.classList.contains("active")) projectRow(root)!.click();
+  } finally {
+    devHooks.confirm = realConfirm;
+    devHooks.restartTake = undefined;
+    devHooks.paneWaitClosed = undefined;
+  }
+  await waitFor("첫 프로젝트", () => projectRow(root)?.classList.contains("active"), 5000).catch(() => null);
+  if (tabCount() > before) {
+    const tab = document.querySelectorAll<HTMLElement>(".project-workspace:not([style*='none']) .tab")[before];
+    tab?.querySelector<HTMLElement>("[title='Close Tab']")?.click();
+  }
+  await waitFor("탭 정리", () => tabCount() === before, 5000).catch(() => null);
+  await run(first, `rm -rf "${dir}"; printf '%s' '${TEST_GROUPS}' > "${file}"`);
+  await waitFor("테스트 설정 복귀", () => devHooks.groups?.groups.length === 1, 3000);
+}
+
 // 선택 창 답하기 (src-tauri/src/prompts.rs, src/PromptChoices.tsx, Terminal.tsx answerPrompt): 세션이 선택 창을 띄우면 그 이름으로
 // 채팅에 질문·선택지가 올라오고 (채팅 알림은 내지 않음), 누르면 (승인일 수 있으면 확인 뒤) 화살표로 커서를 옮겨 확인한 다음 Enter.
 // 알린 뒤 화면이 바뀌었으면 넣지 않고 "바뀜"으로 기록한다. picker.py가 claude 권한 확인 모양을 흉내 낸다 (두 번 묻고, x면 질문이 바뀜)
@@ -7053,6 +7343,7 @@ export async function runSelftest(root: string, scenario: string, only: string[]
     ["mobilePushUnit", testMobilePushUnit],
     ["mobileThemeUnit", testMobileThemeUnit],
     ["mobileChatUnit", testMobileChatUnit],
+    ["restartUnit", testRestartUnit],
     ["chatFilterUnit", testChatFilterUnit],
     ["chatLinksUnit", testChatLinksUnit],
     ["mobileChatFilterUnit", testMobileChatFilterUnit],
@@ -7088,6 +7379,7 @@ export async function runSelftest(root: string, scenario: string, only: string[]
     ["groupEnd", () => testGroupEnd(root, t())],
     ["addSession", () => testAddSession(root, t())],
     ["sessionFollow", () => testSessionFollow(root, t())],
+    ["sessionRestart", () => testSessionRestart(root, t())],
     ["gitGraph", () => testGitGraph(root, t())],
     ["tabMove", testTabMove],
     ["tabScroll", testTabScroll],

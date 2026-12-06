@@ -24,6 +24,8 @@ export const devHooks: {
   spawnDelay?: number;
   // 세션 다시 시작이 옛 터미널이 다 끝나기를 기다리는 것 (pty_wait_closed) 대신 쓴다: 늦게 끝남·끝나지 않음 (자체 테스트)
   paneWaitClosed?: (pty: number) => Promise<boolean>;
+  // 폰의 세션 다시 시작에서 restart_take 대신 쓴다: 응답을 늦게 받음 (옛 터미널의 종료 알림이 먼저 옴, 자체 테스트)
+  restartTake?: (request: number, pty: number) => Promise<boolean>;
   // 보이는 프로젝트의 지금 탭 세션을 다시 띄운다 (작업그룹 끝내기 실패 뒤와 같은 길, 자체 테스트. Workspace가 채운다)
   relaunchActiveTab?: () => void;
   // 작업그룹 준비 창이 설정을 읽을 때마다 불러서, 그 응답을 돌려준 값(ms)만큼 늦게 받은 것처럼 한다 (자체 테스트)

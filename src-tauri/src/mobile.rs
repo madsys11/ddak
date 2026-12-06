@@ -104,6 +104,8 @@ pub struct Ctx {
     pub modes: Box<dyn Fn(&Path) -> Vec<(String, String)> + Send + Sync>,
     // 참여자의 권한 모드를 바꾼다: (프로젝트, 참여자, 모드, 기기 이름) (modes.rs set_mode)
     pub set_mode: Box<dyn Fn(&Path, &str, &str, &str) -> Result<(), String> + Send + Sync>,
+    // 참여자의 세션을 다시 시작한다: (프로젝트, 참여자, 기기 이름) (restarts.rs restart)
+    pub restart: Box<dyn Fn(&Path, &str, &str) -> Result<(), String> + Send + Sync>,
     // 프론트에 그 프로젝트(등록된 경로)를 열게 한다 ("맥에서 열기", 활성 프로젝트는 그대로)
     pub open: Box<dyn Fn(&Path) + Send + Sync>,
     // 지금의 Tailscale 신원을 읽는다 (read_identity. 켤 때 읽은 신원이 낡았을 때 요청마다 다시 읽기)
@@ -719,7 +721,7 @@ impl Mobile {
                 let prompts = (self.ctx.prompts)(&project);
                 let modes: serde_json::Map<String, Value> = (self.ctx.modes)(&project).into_iter().map(|(n, m)| (n, json!(m))).collect();
                 let open = self.is_open(&project);
-                (200, json!({ "members": chats.members(&project), "waiting": (self.ctx.waiting)(&project), "status": status, "paused": chats.paused(&project), "wakeLimit": chats.wake_limit(), "resetLimits": true, "prompts": prompts, "modes": modes, "open": open }))
+                (200, json!({ "members": chats.members(&project), "waiting": (self.ctx.waiting)(&project), "status": status, "paused": chats.paused(&project), "wakeLimit": chats.wake_limit(), "resetLimits": true, "prompts": prompts, "modes": modes, "open": open, "restart": true }))
             }
             // 맥에서 연다 (프론트가 열면 set_opened로 알려 와 목록·참여자가 바뀐다)
             (Post, "open") => {
@@ -750,6 +752,14 @@ impl Mobile {
                     Err(e) => (409, json!({ "error": e })),
                 },
                 _ => (400, json!({ "error": "body" })),
+            },
+            // 참여자의 세션을 다시 시작한다 (화면의 세션 메뉴). 결과는 채팅 기록으로 온다. 맥이 이것을 아는지는 members의 restart
+            (Post, "restart") => match body.get("member").and_then(Value::as_str) {
+                Some(member) => match (self.ctx.restart)(&project, member, &device.name) {
+                    Ok(()) => (200, json!({})),
+                    Err(e) => (409, json!({ "error": e })),
+                },
+                None => (400, json!({ "error": "body" })),
             },
             // 참여자의 권한 모드를 바꾼다 (화면이 고른 뒤). 바꾼 결과는 채팅 기록으로 온다
             (Post, "mode") => match (body.get("member").and_then(Value::as_str), body.get("mode").and_then(Value::as_str)) {
@@ -937,7 +947,7 @@ pub fn install(app: &tauri::AppHandle, chats: Option<Arc<Chats>>) -> MobileState
             return MobileState(None);
         }
     };
-    let (a, b, c, d, e, f, g, h) = (app.clone(), app.clone(), app.clone(), app.clone(), app.clone(), app.clone(), app.clone(), app.clone());
+    let (a, b, c, d, e, f, g, h, k) = (app.clone(), app.clone(), app.clone(), app.clone(), app.clone(), app.clone(), app.clone(), app.clone(), app.clone());
     let members = chats.clone();
     let ctx = Ctx {
         chats: chats.clone(),
@@ -961,6 +971,7 @@ pub fn install(app: &tauri::AppHandle, chats: Option<Arc<Chats>>) -> MobileState
         answer: Box::new(move |project, prompt, option, device| crate::prompts::answer(&e, project, prompt, option, Some(device))),
         modes: Box::new(move |project| crate::modes::modes_in(&g, project)),
         set_mode: Box::new(move |project, member, mode, device| crate::modes::set_mode(&h, project, member, mode, Some(device))),
+        restart: Box::new(move |project, member, device| crate::restarts::restart(&k, project, member, Some(device))),
         open: Box::new(move |project| {
             use tauri::Emitter;
             let _ = f.emit("mobile-open", project.to_string_lossy());
@@ -1165,6 +1176,15 @@ mod tests {
 
     // 모드 바꾸기 대역: "dev"만 바꿀 수 있다. 받은 것을 남긴다
     static MODE_SETS: Mutex<Vec<(String, String, String)>> = Mutex::new(Vec::new());
+    static RESTARTS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+    fn restart_stub(_: &Path, member: &str, device: &str) -> Result<(), String> {
+        if member != "dev" {
+            return Err("none".into());
+        }
+        RESTARTS.lock().unwrap().push((member.to_string(), device.to_string()));
+        Ok(())
+    }
+
     fn mode_stub(_: &Path, member: &str, mode: &str, device: &str) -> Result<(), String> {
         if member != "dev" {
             return Err("none".into());
@@ -1189,7 +1209,7 @@ mod tests {
         let opened = Arc::new(Mutex::new(Vec::new()));
         let record = opened.clone();
         let open = Box::new(move |p: &Path| record.lock().unwrap().push(p.to_path_buf()));
-        let ctx = Ctx { chats, projects: Box::new(move || vec![p.clone()]), waiting: Box::new(|_| vec![]), status, prompts: Box::new(|_| vec!["p1".into()]), answer: Box::new(answer_stub), modes: Box::new(|_| vec![("dev".into(), "auto".into())]), set_mode: Box::new(mode_stub), open, identity, dir: dir.join("mobile") };
+        let ctx = Ctx { chats, projects: Box::new(move || vec![p.clone()]), waiting: Box::new(|_| vec![]), status, prompts: Box::new(|_| vec!["p1".into()]), answer: Box::new(answer_stub), modes: Box::new(|_| vec![("dev".into(), "auto".into())]), set_mode: Box::new(mode_stub), restart: Box::new(restart_stub), open, identity, dir: dir.join("mobile") };
         let mobile = Mobile::new(ctx);
         {
             let mut st = mobile.state.lock().unwrap();
@@ -1453,7 +1473,7 @@ mod tests {
         f.mobile.forget(&id_a).unwrap();
         let p = f.project.clone();
         let chats = Chats::new(f.dir.join("chats"), Box::new(|_, _| {}), 0);
-        let again = Mobile::new(Ctx { chats, projects: Box::new(move || vec![p.clone()]), waiting: Box::new(|_| vec![]), status: Box::new(|_| vec![]), prompts: Box::new(|_| vec![]), answer: Box::new(answer_stub), modes: Box::new(|_| vec![]), set_mode: Box::new(mode_stub), open: Box::new(|_| {}), identity: Box::new(Identity::default), dir: f.dir.join("mobile") });
+        let again = Mobile::new(Ctx { chats, projects: Box::new(move || vec![p.clone()]), waiting: Box::new(|_| vec![]), status: Box::new(|_| vec![]), prompts: Box::new(|_| vec![]), answer: Box::new(answer_stub), modes: Box::new(|_| vec![]), set_mode: Box::new(mode_stub), restart: Box::new(restart_stub), open: Box::new(|_| {}), identity: Box::new(Identity::default), dir: f.dir.join("mobile") });
         assert!(again.device(&a, LOGIN).is_none());
         assert!(again.device(&b, LOGIN).is_some());
     }
@@ -1575,6 +1595,15 @@ mod tests {
         assert_eq!(sets.len(), 1);
         assert_eq!((sets[0].0.as_str(), sets[0].1.as_str()), ("dev", "manual"));
         assert!(!sets[0].2.is_empty(), "기기 이름");
+        // 세션 다시 시작 (맥이 아는지는 members의 restart, 기기 이름이 넘어간다, 할 수 없으면 409)
+        assert_eq!(members["restart"], json!(true));
+        assert_eq!(http(f.port, "POST", &format!("/api/projects/{id}/restart"), &h, r#"{"member":"dev"}"#).0, 200);
+        assert_eq!(http(f.port, "POST", &format!("/api/projects/{id}/restart"), &h, r#"{"member":"rev"}"#).0, 409);
+        assert_eq!(http(f.port, "POST", &format!("/api/projects/{id}/restart"), &h, r#"{}"#).0, 400);
+        let restarts = RESTARTS.lock().unwrap().clone();
+        assert_eq!(restarts.len(), 1);
+        assert_eq!(restarts[0].0, "dev");
+        assert!(!restarts[0].1.is_empty(), "기기 이름");
         let (_, body) = http(f.port, "GET", "/api/projects", &h, "");
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["projects"][0]["awaiting"], 2);
     }

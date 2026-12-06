@@ -77,6 +77,26 @@ struct Session {
     mode: Option<String>,
     // 띄운 명령과 인자 (이어서 하기가 실패하면 쓸 것까지. 모드 바꾸기가 bypass를 켤 수 있는 세션인지 본다, modes.rs)
     argv: Vec<String>,
+    // 세션 명령이 끝났다는 알림을 출력 채널로 보낸다 (pty_spawn. 채팅 서버 /exit/<토큰>이 부른다, command_exit)
+    command_exit: Option<CommandExit>,
+    // 리더가 다 보냈는지 알리는 곳 (맥·리눅스. Windows는 None, command_exit)
+    drain: Option<Arc<Drain>>,
+}
+
+// 세션 명령의 종료 알림: 출력 채널에 넣는 함수와 마지막 출력 때 (ms). 출력과 순서를 맞추려고 출력이 잠시 조용해진 뒤 넣는다
+#[derive(Clone)]
+struct CommandExit {
+    send: Arc<dyn Fn(Option<i32>) + Send + Sync>,
+    last_output: Arc<AtomicU64>,
+}
+
+// 리더 스레드가 "여기까지 다 보냈다"를 알리는 곳 (맥·리눅스, 리뷰 R7). command_exit가 requested를 올리고 기다리면, 리더가 한 바퀴를
+// 돌 때 그 바퀴를 시작하며 본 요청 번호를, 읽은 조각을 다 보낸 뒤 PTY에 읽을 것이 남지 않았을 때 (has_unread) drained에 적는다. 확인과
+// 보내기를 같은 스레드가 차례로 하므로 "읽었지만 아직 보내지 않은" 틈이 없다
+#[derive(Default)]
+struct Drain {
+    requested: AtomicU64,
+    drained: AtomicU64,
 }
 
 // 알림을 쓴 뒤 보낼 Enter. at: 알림을 쓴 때, before: 그때의 사용자 입력, force: 바로 깨우기(사용자가 누름)라 기다려도 보냄,
@@ -159,6 +179,55 @@ pub struct Ptys {
     wake_seq: AtomicU64,
 }
 
+// 세션 명령의 종료 알림을 보내기 전에 기다리는 출력의 조용함과 그 한도 (command_exit)
+const EXIT_QUIET: Duration = Duration::from_millis(100);
+const EXIT_WAIT: Duration = Duration::from_secs(3);
+// 리더가 읽을 것을 기다리는 한 바퀴 (그 사이 온 다 보냈는지 요청에 답한다)
+#[cfg(unix)]
+const READ_POLL: Duration = Duration::from_millis(20);
+
+// 리더가 지금까지의 출력을 다 보냈다고 알릴 때까지 기다린다 (EXIT_WAIT까지). 감싸는 셸은 명령이 끝난 뒤에 알리므로 명령의 출력은
+// 이 요청 전에 이미 PTY에 있다. 리더가 끝났으면(PTY가 닫힘) 더 올 것이 없다
+fn wait_drained(drain: &Drain, reader_done: impl Fn() -> bool, arrived: Instant) {
+    let want = drain.requested.fetch_add(1, Ordering::SeqCst) + 1;
+    while drain.drained.load(Ordering::SeqCst) < want && !reader_done() && arrived.elapsed() < EXIT_WAIT {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+// PTY에 읽을 것이 남았는지 (poll, 기다리지 않음). FIONREAD는 맥의 PTY 마스터에서 읽을 것이 있어도 0이라 쓰지 않는다
+// (실험: 슬레이브가 쓴 "hello"가 있을 때 poll은 POLLIN, FIONREAD는 0). 닫혀 있어도 true (다음 read가 끝을 본다)
+#[cfg(unix)]
+fn has_unread(fd: std::os::fd::RawFd) -> bool {
+    readable(fd, Duration::ZERO)
+}
+
+// 읽을 것이 있을 때까지 (timeout까지) 기다린다. 읽을 것이 있거나 닫혔으면 true
+#[cfg(unix)]
+fn readable(fd: std::os::fd::RawFd, timeout: Duration) -> bool {
+    let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    let n = unsafe { libc::poll(&mut p, 1, timeout.as_millis() as libc::c_int) };
+    n != 0
+}
+
+// 출력이 조용해지기를 기다린다 (경계를 모를 때, Windows): 알림이 온 때(arrived)부터 적어도 EXIT_QUIET를 보고, 그 뒤 마지막 출력에서 EXIT_QUIET가 지날
+// 때까지 (EXIT_WAIT까지). 마지막 출력이 오래전이어도 바로 보내지 않는다: 명령이 마지막에 쓴 출력을 리더 스레드가 아직 읽지
+// 않았을 수 있다 (리뷰 R7: 마지막 출력 때만 보면, 한동안 조용하던 명령의 완료 문구보다 알림이 먼저 갔다)
+fn wait_quiet(last_output: &AtomicU64, arrived: Instant) {
+    let arrived_ms = now_ms();
+    loop {
+        let quiet_from = last_output.load(Ordering::Relaxed).max(arrived_ms);
+        if now_ms().saturating_sub(quiet_from) >= EXIT_QUIET.as_millis() as u64 || arrived.elapsed() >= EXIT_WAIT {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
 // 셸 한 단어로 감싼다: 작은따옴표 안에서는 아무것도 해석되지 않고, 작은따옴표 자체만 '\''로 끊어 넣는다.
 fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
@@ -199,7 +268,10 @@ fn strip_claude_session_vars(cmd: &mut CommandBuilder, keys: impl Iterator<Item 
 // 묻는 이유: 시작하자마자 실패한 것(이어 갈 대화 없음)과 이어 받아 쓰다가 0이 아닌 코드로 끝난 것(Ctrl-C 130 등)을
 // 구분할 수 없어서, 자동으로 새로 시작하면 쓰던 세션을 끝낸 뒤 새 세션이 뜬다 (리뷰 P2).
 // Windows는 Git Bash (docs/windows-plan.md W2). 셸 경로가 C:\…여도 sh_quote로 감싸면 bash가 그대로 받는다.
-fn shell_command(cwd: &str, command: Option<&[String]>, fallback: Option<&[String]>, shell_after: bool) -> Result<CommandBuilder, String> {
+// exit_url: 세션 명령이 끝나면 그 종료 코드를 보낼 주소 (채팅 서버 /exit/<토큰>, 채팅에 참여한 세션만). 셸이 남는 경우에만
+// 붙인다. 출력에 섞지 않고 따로 알려서, 남은 셸에서 친 것과 섞이지 않고 Windows(ConPTY)에서도 같다 (codex 업데이트 뒤 자동
+// 다시 시작, docs/spec.md "세션 다시 시작"). curl이 없으면 아무것도 하지 않는다 (오류는 버린다).
+fn shell_command(cwd: &str, command: Option<&[String]>, fallback: Option<&[String]>, shell_after: bool, exit_url: Option<&str>) -> Result<CommandBuilder, String> {
     let shell = crate::platform::user_shell()?.to_string_lossy().into_owned();
     let mut cmd = CommandBuilder::new(&shell);
     // 로그인 셸로 띄워야 GUI 앱에서도 사용자의 PATH(.zprofile 등)가 잡힌다.
@@ -214,7 +286,8 @@ fn shell_command(cwd: &str, command: Option<&[String]>, fallback: Option<&[Strin
             let ask = "printf '\\n[ddak] Could not continue the previous session (exit %s). See the message above; after fixing it, use Restart Session. Start a new conversation instead? [y/N] ' \"$code\"";
             line = format!("{line} || {{ code=$?; {ask}; read -r answer; case \"$answer\" in [yY]*) {};; esac; }}", quote(other));
         }
-        let script = if shell_after { format!("{line}; exec {} -l", sh_quote(&shell)) } else { line };
+        let notify = exit_url.map_or(String::new(), |url| format!("ddak_exit=$?; curl -s -o /dev/null --max-time 5 --data-binary \"$ddak_exit\" {} 2>/dev/null; ", sh_quote(url)));
+        let script = if shell_after { format!("{line}; {notify}exec {} -l", sh_quote(&shell)) } else { line };
         cmd.args(["-i", "-c", &script]);
     }
     cmd.cwd(cwd);
@@ -281,6 +354,7 @@ fn spawn(
     command: Option<&[String]>,
     fallback: Option<&[String]>,
     shell_after: bool,
+    exit_url: Option<&str>,
     size: PtySize,
     mut output: impl FnMut(Vec<u8>) -> bool + Send + 'static,
     exited: impl FnOnce(Option<u32>) + Send + 'static,
@@ -292,7 +366,7 @@ fn spawn(
     }
     let real = crate::platform::canonical(cwd).map_err(|e| e.to_string())?;
     let argv: Vec<String> = command.into_iter().chain(fallback).flatten().cloned().collect();
-    let (master, proc) = open_and_spawn(shell_command(cwd, command, fallback, shell_after)?, size)?;
+    let (master, proc) = open_and_spawn(shell_command(cwd, command, fallback, shell_after, exit_url)?, size)?;
     #[cfg(unix)]
     let pid = proc.child.process_id();
     let proc = Arc::new(Mutex::new(proc));
@@ -300,18 +374,40 @@ fn spawn(
     let writer = master.take_writer().map_err(|e| e.to_string())?;
 
     let (read_done, output_ended) = channel::<()>();
+    // 맥·리눅스는 읽을 것을 poll로 기다리며 한 바퀴마다 "다 보냈는지" 요청에 답한다 (Drain). Windows는 막히는 read 그대로
+    #[cfg(unix)]
+    let (drain, fd) = (Some(Arc::new(Drain::default())), master.as_raw_fd());
+    #[cfg(windows)]
+    let drain: Option<Arc<Drain>> = None;
+    let reader_drain = drain.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; 16 * 1024];
         loop {
-            match reader.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                // 바이트 그대로 보낸다. 여기서 문자열로 바꾸면 경계에 걸린 한글이 깨진다.
-                Ok(n) => {
-                    if !output(buf[..n].to_vec()) {
-                        break;
+            // 이 바퀴를 시작할 때의 요청: 그 전에 PTY에 쓰인 출력을 이 바퀴(또는 뒤 바퀴)에서 다 보낸 뒤에 답한다
+            let want = reader_drain.as_ref().map(|d| d.requested.load(Ordering::SeqCst));
+            #[cfg(unix)]
+            let ready = fd.is_none_or(|fd| readable(fd, READ_POLL));
+            #[cfg(windows)]
+            let ready = true;
+            if ready {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    // 바이트 그대로 보낸다. 여기서 문자열로 바꾸면 경계에 걸린 한글이 깨진다.
+                    Ok(n) => {
+                        if !output(buf[..n].to_vec()) {
+                            break;
+                        }
                     }
                 }
             }
+            #[cfg(unix)]
+            if let (Some(d), Some(want), Some(fd)) = (&reader_drain, want, fd) {
+                if want > d.drained.load(Ordering::SeqCst) && !has_unread(fd) {
+                    d.drained.store(want, Ordering::SeqCst);
+                }
+            }
+            #[cfg(windows)]
+            let _ = want;
         }
         let _ = read_done.send(());
     });
@@ -326,7 +422,7 @@ fn spawn(
         let _ = output_ended.recv_timeout(Duration::from_millis(500));
         exited(code);
     });
-    Ok(Session { master, writer, proc, cwd: real, leave: None, chat_token: None, input: Input::NONE, awaiting: false, awaiting_kind: String::new(), awaiting_changed: None, awaiting_changes: 0, enter: None, hook_attention: None, working: false, mode: None, argv })
+    Ok(Session { master, writer, proc, cwd: real, leave: None, chat_token: None, input: Input::NONE, awaiting: false, awaiting_kind: String::new(), awaiting_changed: None, awaiting_changes: 0, enter: None, hook_attention: None, working: false, mode: None, argv, command_exit: None, drain })
 }
 
 // 이 세션(setsid로 만든 세션, ID = 자식 PID)에 남은 프로세스. 좀비는 아무것도 못 하니 뺀다.
@@ -498,14 +594,17 @@ fn open(
     output: impl FnMut(Vec<u8>) -> bool + Send + 'static,
     exited: impl FnOnce(Option<u32>) + Send + 'static,
     joined: Option<Joined>,
+    command_exit: Option<CommandExit>,
 ) -> Result<u32, String> {
-    let (leave, chat_token): (Leave, _) = match joined {
-        Some(j) => (Some(j.leave), Some(j.token)),
-        None => (None, None),
+    let (leave, chat_token, exit_url): (Leave, _, _) = match joined {
+        Some(j) => (Some(j.leave), Some(j.token), Some(j.exit_url)),
+        None => (None, None, None),
     };
+    // 종료 알림을 받을 곳이 없으면 셸에 알림을 붙이지 않는다
+    let exit_url = exit_url.filter(|_| command_exit.is_some());
     let ending = ptys.ending.read().unwrap();
     let refuse = crate::platform::canonical(cwd).is_ok_and(|real| ending.iter().any(|d| real.starts_with(d)));
-    let spawned = if refuse { Err(format!("{cwd}: this work group is ending")) } else { spawn(cwd, command, fallback, shell_after, size, output, exited) };
+    let spawned = if refuse { Err(format!("{cwd}: this work group is ending")) } else { spawn(cwd, command, fallback, shell_after, exit_url.as_deref(), size, output, exited) };
     let mut session = match spawned {
         Ok(session) => session,
         Err(e) => {
@@ -517,6 +616,7 @@ fn open(
     };
     session.leave = leave;
     session.chat_token = chat_token;
+    session.command_exit = command_exit;
     let id = ptys.next_id.fetch_add(1, Ordering::Relaxed);
     ptys.sessions.lock().unwrap().insert(id, session);
     Ok(id)
@@ -539,6 +639,8 @@ type Leave = Option<Box<dyn FnOnce() + Send>>;
 struct Joined {
     leave: Box<dyn FnOnce() + Send>,
     token: String,
+    // 세션 명령이 끝나면 종료 코드를 보낼 주소 (채팅 서버 /exit/<토큰>, shell_command)
+    exit_url: String,
 }
 
 // 인자의 자리표시자를 한 번에 바꾼다: {이름}은 값 그대로, {이름:toml}은 TOML 문자열 리터럴(따옴표 포함, codex -c의 값).
@@ -602,7 +704,8 @@ fn join_chat(
         let project = crate::platform::canonical(&c.project).unwrap_or_else(|_| PathBuf::from(&c.project));
         let (token, url, _) = chats.join(&project, &c.name, &c.key);
         let t = token.clone();
-        (url, Joined { leave: Box::new(move || chats.leave(&t)), token })
+        let exit_url = url.replacen("/mcp/", "/exit/", 1);
+        (url, Joined { leave: Box::new(move || chats.leave(&t)), token, exit_url })
     });
     let mut vars = vars;
     vars.insert("chat".into(), joined.as_ref().map_or(String::new(), |(url, _)| url.clone()));
@@ -637,6 +740,15 @@ pub fn pty_spawn(
     fallback_vars: Option<HashMap<String, String>>,
 ) -> Result<u32, String> {
     let on_exit = on_data.clone();
+    let on_command_exit = on_data.clone();
+    let last_output = Arc::new(AtomicU64::new(0));
+    let seen = last_output.clone();
+    let command_exit = CommandExit {
+        send: Arc::new(move |code| {
+            let _ = on_command_exit.send(InvokeResponseBody::Json(serde_json::json!({ "commandExit": code }).to_string()));
+        }),
+        last_output,
+    };
     let (command, fallback, joined) = join_chat(chats.0.clone(), chat, command, fallback, vars.unwrap_or_default(), fallback_vars.unwrap_or_default());
     open(
         &ptys,
@@ -645,11 +757,15 @@ pub fn pty_spawn(
         fallback.as_deref(),
         shell_after.unwrap_or(true),
         PtySize { rows, cols, pixel_width: 0, pixel_height: 0 },
-        move |bytes| on_data.send(InvokeResponseBody::Raw(bytes)).is_ok(),
+        move |bytes| {
+            seen.store(now_ms(), Ordering::Relaxed);
+            on_data.send(InvokeResponseBody::Raw(bytes)).is_ok()
+        },
         move |code| {
             let _ = on_exit.send(InvokeResponseBody::Json(serde_json::json!({ "exit": code }).to_string()));
         },
         joined,
+        Some(command_exit),
     )
 }
 
@@ -976,6 +1092,25 @@ impl Ptys {
         self.sessions.lock().unwrap().get(&id).and_then(|s| s.chat_token.clone())
     }
 
+    // 세션 명령이 끝났다 (채팅 서버 /exit/<토큰>). 그 터미널의 출력이 EXIT_QUIET 동안 조용해지기를 (EXIT_WAIT까지) 기다린 뒤
+    // 출력 채널에 {commandExit: 코드}를 넣는다: 명령이 마지막에 찍은 출력보다 알림이 먼저 가지 않게 (리더 스레드가 아직 읽지
+    // 않은 출력이 있을 수 있다). 프론트는 그때의 화면을 본다 (Terminal.tsx).
+    // 이 함수가 끝난 뒤에 /exit에 답하므로, 감싸는 셸은 그때까지 curl에서 기다려 다음 셸을 띄우지 않는다: 다음 셸의 프롬프트가
+    // 알림보다 먼저 화면에 찍혀 마지막 줄이 되지 않는다 (채팅 서버는 요청마다 스레드라 다른 요청을 막지 않는다)
+    pub fn command_exit(&self, id: u32, code: Option<i32>) -> bool {
+        let Some(notify) = self.sessions.lock().unwrap().get(&id).and_then(|s| s.command_exit.clone()) else { return false };
+        let arrived = Instant::now();
+        let drain = self.sessions.lock().unwrap().get(&id).and_then(|s| s.drain.clone());
+        match drain {
+            // 맥·리눅스: 리더가 다 보냈다고 알릴 때까지 (리더가 끝났거나 터미널이 목록에서 빠졌으면 그만)
+            Some(drain) => wait_drained(&drain, || !self.sessions.lock().unwrap().contains_key(&id), arrived),
+            // Windows(ConPTY)는 화면을 따로 그려 보내 출력의 끝을 알 수 없다: 시간으로 추정한다 (docs/spec.md "세션 다시 시작")
+            None => wait_quiet(&notify.last_output, arrived),
+        }
+        (notify.send)(code);
+        true
+    }
+
     pub fn exists(&self, id: u32) -> bool {
         self.sessions.lock().unwrap().contains_key(&id)
     }
@@ -1055,6 +1190,11 @@ pub fn pty_resize(ptys: State<'_, Ptys>, id: u32, cols: u16, rows: u16) -> Resul
         .master
         .resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
         .map_err(|e| e.to_string())
+}
+
+// 터미널을 닫는다 (세션 다시 시작의 restart_take가 요청 검사와 같은 잠금 안에서 부른다)
+pub fn close_pty(ptys: &Ptys, id: u32) {
+    close(ptys, id);
 }
 
 #[tauri::command]
@@ -1150,6 +1290,7 @@ mod tests {
             Some(&argv),
             Some(&fallback),
             false,
+            None,
             SIZE,
             move |bytes| {
                 sink.lock().unwrap().extend(bytes);
@@ -1170,6 +1311,182 @@ mod tests {
         let code = exited.recv_timeout(Duration::from_secs(20));
         terminate(&session.proc);
         assert_eq!(code, Ok(Some(3)), "명령이 끝난 뒤에도 프로세스가 끝나지 않음");
+    }
+
+    // 리더가 다 보냈다고 알린 뒤에 종료를 알린다 (리뷰 R7). 실제 PTY와 리더 스레드로, 순서를 신호로 맞춘다 (리뷰 R8: 고정
+    // sleep이면 셸이 늦게 뜰 때 PHRASE가 나오기 전에 요청해 시험의 전제가 깨졌다):
+    // 1. 리더가 첫 조각(A)을 읽어 output 안에서 멈춘다 (보내기 전). 2. 명령이 PHRASE를 써서 PTY에 읽지 않은 바이트가 생긴다.
+    // 3. 요청을 건다 (requested가 오른 것까지 본다). 4. 리더를 풀어 준다.
+    // 그러면 리더가 PHRASE를 읽어 보낸 뒤에야 "다 보냄"을 적어야 한다. PHRASE를 보내는 데 300ms가 걸려서, 읽은 직후 적으면
+    // exit가 먼저 기록된다
+    #[cfg(unix)]
+    #[test]
+    fn exit_waits_until_reader_sent_everything() {
+        let order = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = order.clone();
+        let (got_first, first_seen) = channel::<()>();
+        let (release, released) = channel::<()>();
+        let released = Mutex::new(Some(released));
+        let argv: Vec<String> = ["/bin/sh", "-c", "printf A; sleep 0.3; printf PHRASE; sleep 30"].iter().map(|s| s.to_string()).collect();
+        let session = spawn("/", Some(&argv), None, false, None, SIZE, move |bytes| {
+            let text = String::from_utf8_lossy(&bytes).to_string();
+            if text.contains('A') {
+                if let Some(wait) = released.lock().unwrap().take() {
+                    let _ = got_first.send(());
+                    let _ = wait.recv_timeout(Duration::from_secs(20));
+                }
+            }
+            // PHRASE 조각은 보내는 데 오래 걸린다: 보내기 전에 "다 보냄"을 적으면 exit가 먼저 기록된다
+            if text.contains("PHRASE") {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            seen.lock().unwrap().push(format!("output {text}"));
+            true
+        }, |_| ()).unwrap();
+        first_seen.recv_timeout(Duration::from_secs(20)).expect("첫 조각을 읽지 않음");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let fd = session.master.as_raw_fd().unwrap();
+        while !has_unread(fd) {
+            assert!(Instant::now() < deadline, "PHRASE가 PTY에 오지 않음");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let drain = session.drain.clone().unwrap();
+        let waiter = {
+            let (drain, order) = (drain.clone(), order.clone());
+            std::thread::spawn(move || {
+                wait_drained(&drain, || false, Instant::now());
+                order.lock().unwrap().push("exit".into());
+            })
+        };
+        while drain.requested.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        release.send(()).unwrap();
+        waiter.join().unwrap();
+        terminate(&session.proc);
+        let order = order.lock().unwrap().clone();
+        let phrase = order.iter().position(|o| o.contains("PHRASE"));
+        let exit = order.iter().position(|o| o == "exit");
+        assert!(phrase.is_some() && exit.is_some() && phrase < exit, "{order:?}");
+        // 읽을 것이 없으면 다음 바퀴(READ_POLL 안팎)에 답한다
+        let sleeper: Vec<String> = ["/bin/sh", "-c", "sleep 30"].iter().map(|s| s.to_string()).collect();
+        let quiet = spawn("/", Some(&sleeper), None, false, None, SIZE, |_| true, |_| ()).unwrap();
+        let start = Instant::now();
+        wait_drained(quiet.drain.as_ref().unwrap(), || false, start);
+        terminate(&quiet.proc);
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+        // 리더가 끝났으면 기다리지 않는다
+        let start = Instant::now();
+        wait_drained(&Drain::default(), || true, start);
+        assert!(start.elapsed() < Duration::from_millis(100));
+    }
+
+    // 실제 PTY에서 읽을 것이 남았는지 안다 (맥·리눅스). 자식이 쓴 출력을 아무도 읽지 않으면 true, 읽고 나면 false
+    #[cfg(unix)]
+    #[test]
+    fn has_unread_sees_child_output() {
+        let pair = portable_pty::native_pty_system().openpty(SIZE).unwrap();
+        let fd = pair.master.as_raw_fd().unwrap();
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        assert!(!has_unread(fd));
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", "printf hello; sleep 5"]);
+        let mut child = pair.slave.spawn_command(cmd).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !has_unread(fd) {
+            assert!(Instant::now() < deadline, "자식의 출력이 보이지 않음");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut buf = [0u8; 64];
+        let n = reader.read(&mut buf).unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("hello"));
+        assert!(!has_unread(fd), "다 읽은 뒤");
+        let _ = child.kill();
+    }
+
+    // 종료 알림 전의 기다림 (리뷰 R7): 마지막 출력이 오래전(0)이어도 알림이 온 때부터 EXIT_QUIET는 보고, 그 사이 늦게 읽힌
+    // 출력이 있으면 그 뒤로 다시 EXIT_QUIET를 본다. 출력이 계속 와도 EXIT_WAIT에서 멈춘다
+    #[test]
+    fn exit_waits_for_late_output() {
+        let quiet = EXIT_QUIET.as_millis() as u64;
+        let last = AtomicU64::new(0);
+        let start = Instant::now();
+        wait_quiet(&last, Instant::now());
+        // (wait_quiet는 밀리초 시계로 재서 Instant보다 1ms 남짓 짧을 수 있다)
+        assert!(start.elapsed() + Duration::from_millis(2) >= EXIT_QUIET, "{:?}", start.elapsed());
+        // 60ms 뒤에 마지막 출력을 읽음: 그 뒤로 EXIT_QUIET
+        let last = Arc::new(AtomicU64::new(0));
+        let late = last.clone();
+        let read_at = Arc::new(AtomicU64::new(0));
+        let seen = read_at.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            let t = now_ms();
+            late.store(t, Ordering::Relaxed);
+            seen.store(t, Ordering::Relaxed);
+        });
+        wait_quiet(&last, Instant::now());
+        let done = now_ms();
+        assert!(read_at.load(Ordering::Relaxed) > 0 && done + 1 >= read_at.load(Ordering::Relaxed) + quiet, "{done} {read_at:?}");
+        // 출력이 끝없이 오면 EXIT_WAIT에서 멈춘다
+        let busy = Arc::new(AtomicU64::new(now_ms()));
+        let feed = busy.clone();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let halt = stop.clone();
+        std::thread::spawn(move || {
+            while !halt.load(Ordering::Relaxed) {
+                feed.store(now_ms(), Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let start = Instant::now();
+        wait_quiet(&busy, Instant::now());
+        stop.store(true, Ordering::Relaxed);
+        assert!(start.elapsed() >= EXIT_WAIT && start.elapsed() < EXIT_WAIT + Duration::from_millis(1500), "{:?}", start.elapsed());
+    }
+
+    // 세션 명령이 끝나면 감싸는 셸이 종료 코드를 exit 주소로 한 번 보낸다 (세션 다시 시작). 남은 셸은 그대로 돈다.
+    // 이어서 하기 실패 물음(fallback)과 함께여도 그 뒤에 보낸다
+    #[cfg(unix)]
+    #[test]
+    fn shell_reports_command_exit() {
+        use std::io::BufRead;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}/exit/tok", listener.local_addr().unwrap().port());
+        let (tx, rx) = channel::<(String, String)>();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = std::io::BufReader::new(stream);
+                let (mut first, mut len) = (String::new(), 0usize);
+                reader.read_line(&mut first).unwrap();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = vec![0u8; len];
+                reader.read_exact(&mut body).unwrap();
+                let _ = reader.get_mut().write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+                let _ = tx.send((first.trim().to_string(), String::from_utf8_lossy(&body).to_string()));
+            }
+        });
+        let argv: Vec<String> = ["/bin/sh", "-c", "exit 7"].iter().map(|s| s.to_string()).collect();
+        let session = spawn("/", Some(&argv), None, true, Some(&url), SIZE, |_| true, |_| ()).unwrap();
+        let got = rx.recv_timeout(Duration::from_secs(20));
+        terminate(&session.proc);
+        assert_eq!(got, Ok(("POST /exit/tok HTTP/1.1".to_string(), "7".to_string())));
+        // 셸을 띄우지 않는 명령(준비 스크립트)이나 주소가 없으면 보내지 않는다
+        let quiet = spawn("/", Some(&argv), None, false, Some(&url), SIZE, |_| true, |_| ()).unwrap();
+        let plain = spawn("/", Some(&argv), None, true, None, SIZE, |_| true, |_| ()).unwrap();
+        let none = rx.recv_timeout(Duration::from_secs(3));
+        terminate(&quiet.proc);
+        terminate(&plain.proc);
+        assert!(none.is_err(), "{none:?}");
     }
 
     // 복원한 세션: 이어서 하기 명령이 실패하면 물어보고, y일 때만 처음 명령을 돌린다 (리뷰 P2)
@@ -1201,7 +1518,7 @@ mod tests {
     #[test]
     fn missing_cwd_fails() {
         let argv = ["/bin/pwd".to_string()];
-        let r = spawn("/no/such/ddak-dir", Some(&argv), None, false, SIZE, |_| true, |_| {});
+        let r = spawn("/no/such/ddak-dir", Some(&argv), None, false, None, SIZE, |_| true, |_| {});
         assert!(r.is_err());
     }
 
@@ -1308,7 +1625,7 @@ mod tests {
         let script = format!("set -m; (trap '' HUP; while :; do echo t >> '{}'; sleep 0.05; done) & wait", log.display());
         let argv: Vec<String> = ["/bin/sh", "-c", &script].iter().map(|a| a.to_string()).collect();
         let other: Vec<String> = ["/bin/sh", "-c", "sleep 30"].iter().map(|a| a.to_string()).collect();
-        let open = |cwd: &Path, argv: &[String]| spawn(&cwd.to_string_lossy(), Some(argv), None, false, SIZE, |_| true, |_| ()).unwrap();
+        let open = |cwd: &Path, argv: &[String]| spawn(&cwd.to_string_lossy(), Some(argv), None, false, None, SIZE, |_| true, |_| ()).unwrap();
         let ptys = Ptys::default();
         ptys.sessions.lock().unwrap().insert(1, open(&dir, &argv));
         ptys.sessions.lock().unwrap().insert(2, open(Path::new("/"), &other));
@@ -1336,7 +1653,7 @@ mod tests {
     fn wait_closed_returns_after_the_session_ends() {
         let argv: Vec<String> = ["/bin/sh", "-c", "trap 'sleep 0.2; exit' HUP; while :; do sleep 0.05; done"].iter().map(|a| a.to_string()).collect();
         let ptys = Ptys::default();
-        ptys.sessions.lock().unwrap().insert(1, spawn("/", Some(&argv), None, false, SIZE, |_| true, |_| ()).unwrap());
+        ptys.sessions.lock().unwrap().insert(1, spawn("/", Some(&argv), None, false, None, SIZE, |_| true, |_| ()).unwrap());
         let pid = ptys.sessions.lock().unwrap()[&1].proc.lock().unwrap().child.process_id().unwrap() as i32;
         std::thread::sleep(Duration::from_millis(300));
         assert!(!wait_closed(&ptys, 1, Duration::from_millis(200)), "열린 터미널인데 끝났다고 함");
@@ -1361,7 +1678,7 @@ mod tests {
         let start = |name: &str| {
             let script = format!("set -m; (trap '' HUP; while :; do echo t >> '{}'; sleep 0.05; done) & wait", log(name).display());
             let argv: Vec<String> = ["/bin/sh", "-c", &script].iter().map(|a| a.to_string()).collect();
-            let id = open(&ptys, &dir.to_string_lossy(), Some(&argv), None, false, SIZE, |_| true, |_| (), None).unwrap();
+            let id = open(&ptys, &dir.to_string_lossy(), Some(&argv), None, false, SIZE, |_| true, |_| (), None, None).unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(20);
             while size(name) == 0 {
                 assert!(std::time::Instant::now() < deadline, "작업이 쓰지 않음");
@@ -1397,7 +1714,7 @@ mod tests {
         let dir = std::fs::canonicalize(&dir).unwrap();
         let ptys = Ptys::default();
         let argv = vec!["/bin/sh".to_string(), "-c".to_string(), "sleep 30".to_string()];
-        let try_open = |cwd: &Path| open(&ptys, &cwd.to_string_lossy(), Some(&argv), None, false, SIZE, |_| true, |_| (), None).is_ok();
+        let try_open = |cwd: &Path| open(&ptys, &cwd.to_string_lossy(), Some(&argv), None, false, SIZE, |_| true, |_| (), None, None).is_ok();
         let held = hold(&ptys, &dir);
         let (inside, sub, other) = (try_open(&dir), try_open(&dir.join("sub")), try_open(&std::env::temp_dir()));
         drop(held);
@@ -1427,7 +1744,7 @@ mod tests {
         let ptys = Ptys::default();
         let out = Arc::new(Mutex::new(Vec::new()));
         let sink = out.clone();
-        let id = open(&ptys, "/", command.as_deref(), None, false, SIZE, move |b| { sink.lock().unwrap().extend(b); true }, |_| (), leave).unwrap();
+        let id = open(&ptys, "/", command.as_deref(), None, false, SIZE, move |b| { sink.lock().unwrap().extend(b); true }, |_| (), leave, None).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         while !String::from_utf8_lossy(&out.lock().unwrap()).contains(&format!("URL={url} S")) {
             assert!(std::time::Instant::now() < deadline, "주소가 인자로 가지 않음");
@@ -1460,8 +1777,8 @@ mod tests {
         let out = Arc::new(Mutex::new(Vec::new()));
         let sink = out.clone();
         let argv: Vec<String> = ["/bin/sh", "-c", "stty -echo; while read l; do echo \"GOT:$l\"; done"].iter().map(|a| a.to_string()).collect();
-        let joined = Joined { leave: Box::new(|| ()), token: "tok".into() };
-        let id = open(&ptys, "/", Some(&argv), None, false, SIZE, move |b| { sink.lock().unwrap().extend(b); true }, |_| (), Some(joined)).unwrap();
+        let joined = Joined { leave: Box::new(|| ()), token: "tok".into(), exit_url: "http://127.0.0.1:1/exit/tok".into() };
+        let id = open(&ptys, "/", Some(&argv), None, false, SIZE, move |b| { sink.lock().unwrap().extend(b); true }, |_| (), Some(joined), None).unwrap();
         let text = || String::from_utf8_lossy(&out.lock().unwrap()).to_string();
         // 기다리는 동안 확인을 돌린다 (Enter는 알림을 쓴 뒤 WAKE_GAP이 지난 확인에서 간다)
         let wait = |what: &str| {
@@ -1536,9 +1853,9 @@ mod tests {
     fn statuses_of_chat_terminals() {
         let ptys = Ptys::default();
         let argv: Vec<String> = ["/bin/sh", "-c", "sleep 5"].iter().map(|a| a.to_string()).collect();
-        let joined = Joined { leave: Box::new(|| ()), token: "tok".into() };
-        let id = open(&ptys, "/", Some(&argv), None, false, SIZE, |_| true, |_| (), Some(joined)).unwrap();
-        let other = open(&ptys, "/", Some(&argv), None, false, SIZE, |_| true, |_| (), None).unwrap();
+        let joined = Joined { leave: Box::new(|| ()), token: "tok".into(), exit_url: "http://127.0.0.1:1/exit/tok".into() };
+        let id = open(&ptys, "/", Some(&argv), None, false, SIZE, |_| true, |_| (), Some(joined), None).unwrap();
+        let other = open(&ptys, "/", Some(&argv), None, false, SIZE, |_| true, |_| (), None, None).unwrap();
         assert!(ptys.statuses().is_empty());
         ptys.sessions.lock().unwrap().get_mut(&id).unwrap().working = true;
         ptys.sessions.lock().unwrap().get_mut(&other).unwrap().working = true;
@@ -1565,8 +1882,8 @@ mod tests {
         let out = Arc::new(Mutex::new(Vec::new()));
         let sink = out.clone();
         let argv: Vec<String> = ["/bin/sh", "-c", "stty -echo; while read l; do echo \"GOT:$l\"; done"].iter().map(|a| a.to_string()).collect();
-        let joined = Joined { leave: Box::new(|| ()), token: "tok".into() };
-        let id = open(&ptys, "/", Some(&argv), None, false, SIZE, move |b| { sink.lock().unwrap().extend(b); true }, |_| (), Some(joined)).unwrap();
+        let joined = Joined { leave: Box::new(|| ()), token: "tok".into(), exit_url: "http://127.0.0.1:1/exit/tok".into() };
+        let id = open(&ptys, "/", Some(&argv), None, false, SIZE, move |b| { sink.lock().unwrap().extend(b); true }, |_| (), Some(joined), None).unwrap();
         let text = || String::from_utf8_lossy(&out.lock().unwrap()).to_string();
         let tick = || wake_tick(&ptys, Instant::now() + WAKE_IDLE + WAKE_GAP);
         let wait = |what: &str| {
@@ -1672,7 +1989,7 @@ mod tests {
     fn keeps_awake_while_working() {
         let ptys = Ptys::default();
         let argv: Vec<String> = ["/bin/sh", "-c", "sleep 30"].iter().map(|a| a.to_string()).collect();
-        let id = open(&ptys, "/", Some(&argv), None, false, SIZE, |_| true, |_| (), None).unwrap();
+        let id = open(&ptys, "/", Some(&argv), None, false, SIZE, |_| true, |_| (), None, None).unwrap();
         let set = |w: bool| ptys.sessions.lock().unwrap().get_mut(&id).unwrap().working = w;
         let held = || ptys.awake.lock().unwrap().as_ref().map(|c| c.id());
         ptys.keep_awake();
@@ -1734,7 +2051,7 @@ mod tests {
     fn foreground_names_the_running_program() {
         let ptys = Ptys::default();
         let argv: Vec<String> = ["/bin/sh", "-c", "exec cat"].iter().map(|a| a.to_string()).collect();
-        let id = open(&ptys, "/", Some(&argv), None, false, SIZE, |_| true, |_| (), None).unwrap();
+        let id = open(&ptys, "/", Some(&argv), None, false, SIZE, |_| true, |_| (), None, None).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while foreground(&ptys, id) != ["cat"] {
             assert!(Instant::now() < deadline, "{:?}", foreground(&ptys, id));
@@ -1755,7 +2072,7 @@ mod tests {
         std::os::unix::fs::symlink("/bin/cat", &link).unwrap();
         let ptys = Ptys::default();
         let argv = vec!["/bin/sh".to_string(), "-c".to_string(), format!("exec '{}'", link.display())];
-        let id = open(&ptys, "/", Some(&argv), None, false, SIZE, |_| true, |_| (), None).unwrap();
+        let id = open(&ptys, "/", Some(&argv), None, false, SIZE, |_| true, |_| (), None, None).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while foreground(&ptys, id) != ["claude", "cat"] {
             assert!(Instant::now() < deadline, "{:?}", foreground(&ptys, id));

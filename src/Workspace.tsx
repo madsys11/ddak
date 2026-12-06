@@ -18,6 +18,7 @@ import { type ProjectStatus, countStatuses, sameStatus } from "./projectStatus";
 import { useT } from "./prefs";
 import { type Group, groupChoices, promptOf } from "./useGroups";
 import { openLink } from "./terminalLinks";
+import { codexUpdated } from "./sessionRestart";
 import { cmdKey, otherKey, relativeTo } from "./platform";
 import { type PaneSession, type Setup, type State, type Tab, commandOf, followSession, fromSaved, isViewer, toSaved } from "./workspaceState";
 
@@ -408,26 +409,81 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
     const { [pane]: _, ...rest } = all;
     return rest;
   };
-  // 세션 다시 시작: 확인을 받고, 옛 터미널을 내린 뒤 (안내로 바꾸면 Terminal이 PTY를 닫는다) 그 프로세스가 다 끝나기를 기다렸다가
-  // 같은 세션을 이어서 하기로 띄운다 (리뷰 R1: 바로 띄우면 옛 프로세스가 아직 세션을 쥐고 있었다). 끝나지 않으면 띄우지 않는다.
-  // 옛 터미널의 상태 배지·깨우기 단추는 지운다 (리뷰 R2: 새 터미널은 상태가 바뀌기 전에는 알리지 않는다). 옛 선택 창은 Rust가
-  // PTY를 닫을 때 닫는다 (prompts.rs pty_gone)
-  const restartPane = async (pane: number, name: string) => {
-    if (restartBusy.current.has(pane) || ptyNow(pane, ptyOf.current) === undefined) return;
+  // 폰의 다시 시작이 옛 터미널을 끝내는 동안 그 터미널(세대 key)의 종료 알림을 보류한다: 창 ID → { key, 받았는지 }.
+  // Rust가 먼저 끝낸 터미널의 종료가 restart_take 응답보다, 또는 응답 뒤 그 Terminal이 정리되기 전에 오면 창을 닫았다 (리뷰 R5).
+  // 새로 연 여러 창이 같은 key(term-0-0)일 수 있어 창 ID와 key를 함께 본다
+  const exitHold = useRef<Record<number, { key: string; got: boolean }>>({});
+  // 다시 띄운 터미널의 결과를 알릴 요청 번호 (창 → restarts.rs 요청). 새 터미널의 onPty·onSpawnError가 알린다
+  const pendingResult = useRef<Record<number, number>>({});
+  const report = (request: number | null | undefined, result: "restarted" | "failed" | "busy", error?: string) => {
+    if (request != null) void invoke("restart_result", { request, result, error: error ?? null }).catch(() => {});
+  };
+  // 이 프로젝트 화면이 떠 있는지. 다시 시작 중에 화면이 내려가면 (프로젝트를 목록에서 뺌) 새 터미널이 뜨지 않으므로 기다리던 결과를
+  // failed로 알린다 (리뷰 R6: 결과가 끝내 오지 않아 요청이 남았다)
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      for (const request of Object.values(pendingResult.current)) report(request, "failed", "the project was closed");
+      pendingResult.current = {};
+    };
+  }, []);
+  // 세션 다시 시작 (docs/spec.md "세션 다시 시작"): 옛 터미널을 내린 뒤 (안내로 바꾸면 Terminal이 PTY를 닫는다) 그 프로세스가
+  // 다 끝나기를 기다렸다가 같은 세션을 이어서 하기로 띄운다 (리뷰 R1: 바로 띄우면 옛 프로세스가 아직 세션을 쥐고 있었다).
+  // 끝나지 않으면 띄우지 않는다. 옛 터미널의 상태 배지·깨우기 단추는 지운다 (리뷰 R2: 새 터미널은 상태가 바뀌기 전에는 알리지
+  // 않는다). 옛 선택 창은 Rust가 PTY를 닫을 때 닫는다 (prompts.rs pty_gone).
+  // - ↻: 확인을 받는다. 기록하지 않는다.
+  // - request (폰, restarts.rs): 확인 없이. 옛 터미널은 restart_take가 요청을 검사하며 끝낸다 (리뷰 R2). 결과를 기록한다.
+  // - update (codex 업데이트를 마치고 끝남): 확인 없이. 참여자를 restart_track으로 잡아 두고 결과를 기록한다.
+  const restartPane = async (pane: number, name: string, how: { request?: number; update?: boolean } = {}) => {
+    if (restartBusy.current.has(pane) || ptyNow(pane, ptyOf.current) === undefined) {
+      report(how.request, "busy");
+      return;
+    }
     restartBusy.current.add(pane);
+    let request: number | null | undefined = how.request;
     try {
-      const ok = await devHooks.confirm(t("pane.restartConfirm", { name }), { okLabel: t("pane.restart"), cancelLabel: t("common.cancel") });
+      if (how.request === undefined && !how.update) {
+        const ok = await devHooks.confirm(t("pane.restartConfirm", { name }), { okLabel: t("pane.restart"), cancelLabel: t("common.cancel") });
+        if (!ok) return;
+      }
       const pty = ptyNow(pane, ptyOf.current);
-      if (!ok || pty === undefined) return;
+      if (pty === undefined) {
+        report(how.request, "busy");
+        return;
+      }
+      if (how.request !== undefined) {
+        if (pty === null) return;
+        // 보류는 restart_take를 부르기 전에 같은 틱에서 건다
+        exitHold.current[pane] = { key: keyOf.current[pane], got: false };
+        const take = (import.meta.env.DEV && devHooks.restartTake) || ((r: number, p: number) => invoke<boolean>("restart_take", { request: r, pty: p }));
+        const taken = await take(how.request, pty).catch(() => false);
+        if (!taken) {
+          // 가져가지 못함 (요청이 지났거나 터미널이 이미 없음): 보류한 종료가 있으면 원래대로 창을 닫는다. 요청은 Rust가 끝낸다
+          const held = exitHold.current[pane];
+          delete exitHold.current[pane];
+          if (held?.got) dispatch({ type: "closePane", pane });
+          return;
+        }
+      } else if (how.update && pty !== null) {
+        request = await invoke<number | null>("restart_track", { pty }).catch(() => null);
+      }
       setStatuses((all) => without(all, pane));
       setWaking((all) => without(all, pane));
       setRestarting((all) => ({ ...all, [pane]: "waiting" }));
       const wait = import.meta.env.DEV && devHooks.paneWaitClosed ? devHooks.paneWaitClosed : (id: number) => invoke<boolean>("pty_wait_closed", { id, timeoutMs: 8000 });
       const ended = pty === null || (await wait(pty).catch(() => false));
-      if (!ended) {
-        setRestarting((all) => ({ ...all, [pane]: "failed" }));
+      if (!mounted.current) {
+        report(request, "failed", "the project was closed");
         return;
       }
+      if (!ended) {
+        setRestarting((all) => ({ ...all, [pane]: "failed" }));
+        report(request, "failed", "the previous program did not end");
+        return;
+      }
+      if (request != null) pendingResult.current[pane] = request;
       dispatch({ type: "restartPane", pane });
       setPaneRuns((r) => ({ ...r, [pane]: (r[pane] ?? 0) + 1 }));
       setRestarting((all) => without(all, pane));
@@ -435,6 +491,19 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
       restartBusy.current.delete(pane);
     }
   };
+  const restartRef = useRef(restartPane);
+  restartRef.current = restartPane;
+  // 폰의 다시 시작 (restarts.rs): 그 터미널이 이 프로젝트 화면의 지금 터미널일 때만 처리한다. 아니면 답하지 않는다 (리뷰 R3:
+  // 열린 프로젝트마다 Workspace가 있다. 요청은 Rust의 시간 초과로 끝난다)
+  useEffect(() => {
+    const unlisten = listen<{ pty: number; request: number }>("pane-restart", ({ payload }) => {
+      const pane = Object.keys(ptyOf.current).map(Number).find((id) => ptyNow(id, ptyOf.current) === payload.pty);
+      if (pane !== undefined) void restartRef.current(pane, "", { request: payload.request });
+    });
+    return () => {
+      unlisten.then((u) => u());
+    };
+  }, []);
   // 그 탭들의 세션을 이어서 하기로 다시 띄운다 (작업그룹 끝내기가 세션을 끝낸 뒤 멈췄을 때). 끝낸 터미널의 늦은 종료는 이전 key의
   // 것이라 창을 닫지 않는다
   // 옛 터미널의 상태·깨우기도 지운다 (↻처럼. 리뷰 R5: 새 터미널은 상태가 바뀌기 전에는 알리지 않아 옛 기다림이 사이드바에 남았다)
@@ -1011,18 +1080,44 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
                     onReveal={() => dispatch({ type: "reveal", pane: id })}
                     onTitle={(title) => dispatch({ type: "title", pane: id, title })}
                     // 준비 창은 끝나도 출력을 볼 수 있게 남긴다 (닫기는 ⌘W)
-                    onExit={(code) =>
-                      session?.setup && setup
-                        ? dispatch({ type: "setupExit", tab: tab.id, run: setup.run, code })
-                        : !stopping.current.has(runKey(tab.id)) && dispatch({ type: "closePane", pane: id })
-                    }
+                    onExit={(code) => {
+                      // 폰의 다시 시작이 끝내는 중인 세대의 종료는 창을 닫지 않는다 (exitHold, 리뷰 R5)
+                      const held = exitHold.current[id];
+                      if (held && held.key === termKey) {
+                        held.got = true;
+                        return;
+                      }
+                      if (session?.setup && setup) dispatch({ type: "setupExit", tab: tab.id, run: setup.run, code });
+                      else if (!stopping.current.has(runKey(tab.id))) dispatch({ type: "closePane", pane: id });
+                    }}
+                    // codex가 업데이트를 마치고 끝나면 자동으로 다시 시작한다 (셸이 남아 채팅·폰으로는 되살릴 수 없었다)
+                    onCommandExit={(code, lastLine) => {
+                      if (session && !session.setup && codexUpdated(session.command, code, lastLine)) void restartRef.current(id, session.name, { update: true });
+                    }}
                     // 준비 창을 띄우지 못하면 준비 실패로 (세션이 계속 기다리지 않게)
-                    onPty={(pty) => setPtys((all) => ({ ...all, [id]: { key: termKey, pty } }))}
+                    onPty={(pty) => {
+                      setPtys((all) => ({ ...all, [id]: { key: termKey, pty } }));
+                      // 새 세대가 떴으면 옛 세대의 종료 보류를 지운다 (옛 Terminal은 그 전에 정리됐다. 그때까지는 언제 온 종료도 버린다)
+                      if (exitHold.current[id] && exitHold.current[id].key !== termKey) delete exitHold.current[id];
+                      // 다시 시작(폰·업데이트)으로 띄운 터미널이면 결과를 알린다
+                      const request = pendingResult.current[id];
+                      if (request !== undefined) {
+                        delete pendingResult.current[id];
+                        report(request, "restarted");
+                      }
+                    }}
                     // 세션 창은 띄우지 못해도 다시 시작할 수 있게 (기다릴 프로세스 없음)
                     onSpawnError={
                       session?.setup && setup
                         ? () => dispatch({ type: "setupExit", tab: tab.id, run: setup.run, code: null, spawnFailed: true })
-                        : () => setPtys((all) => ({ ...all, [id]: { key: termKey, pty: null } }))
+                        : (error) => {
+                            setPtys((all) => ({ ...all, [id]: { key: termKey, pty: null } }));
+                            const request = pendingResult.current[id];
+                            if (request !== undefined) {
+                              delete pendingResult.current[id];
+                              report(request, "failed", error);
+                            }
+                          }
                     }
                   />
                 )}

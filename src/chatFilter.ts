@@ -10,7 +10,7 @@ export const USER = "user";
 export type ChatFilter = { mine: boolean; group: string | null };
 export const NO_FILTER: ChatFilter = { mine: false, group: null };
 
-type Filterable = { from: string; to: string[]; answer?: { member: string }; mode?: { member: string } };
+type Filterable = { from: string; to: string[]; answer?: { member: string }; mode?: { member: string }; restart?: { member: string } };
 
 // 참여자 이름 `작업그룹/역할`의 작업그룹 (src-tauri/src/chat.rs group_of와 같다: 첫 / 앞). 없으면 null (user 등)
 export function groupOf(name: string): string | null {
@@ -18,7 +18,7 @@ export function groupOf(name: string): string | null {
   return i < 0 ? null : name.slice(0, i);
 }
 
-export const involved = (m: Filterable): string[] => [m.from, ...m.to, ...(m.answer ? [m.answer.member] : []), ...(m.mode ? [m.mode.member] : [])];
+export const involved = (m: Filterable): string[] => [m.from, ...m.to, ...(m.answer ? [m.answer.member] : []), ...(m.mode ? [m.mode.member] : []), ...(m.restart ? [m.restart.member] : [])];
 
 export const isActive = (f: ChatFilter) => f.mine || f.group !== null;
 

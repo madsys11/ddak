@@ -139,6 +139,10 @@
       "steps": ["projectStatusUnit", "projectStatus", "projects", "limitsDialog", "addSession"]
     },
     {
+      "files": ["src/sessionRestart.ts", "src/mobile/SessionMenu.tsx", "src-tauri/src/restarts.rs"],
+      "steps": ["restartUnit", "sessionRestart", "chatFilterUnit"]
+    },
+    {
       "files": ["src/ModePicker.tsx", "src-tauri/src/modes.rs"],
       "steps": ["permissionModeUnit", "addSession", "mobileChatUnit"]
     },

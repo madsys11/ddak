@@ -46,6 +46,9 @@ pub struct Message {
     // 세션의 권한 모드를 바꾼 기록 (modes.rs)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<ModeChange>,
+    // 세션을 다시 시작한 기록 (restarts.rs)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart: Option<RestartRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -91,11 +94,25 @@ pub struct ModeChange {
     pub result: String,
 }
 
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RestartRecord {
+    // 다시 시작한 세션 (참여자 이름)
+    pub member: String,
+    // phone: 폰에서 요청. update: codex 업데이트를 마쳐서 자동으로
+    pub reason: String,
+    // restarted: 다시 띄움. failed: 맥이 답하지 않거나 옛 프로세스가 끝나지 않거나 띄우지 못함 (error). busy: 그 창이 이미
+    // 다시 시작 중. unknown: 끝냈지만 다시 띄웠는지 아직 모름 (뒤에 결과가 오면 따로 기록)
+    pub result: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 // 기록 메시지에 붙는 것 (post_note)
 pub enum Record {
     Prompt(Prompt),
     Answer(Answer),
     Mode(ModeChange),
+    Restart(RestartRecord),
 }
 
 struct Member {
@@ -181,6 +198,9 @@ pub enum Change<'a> {
     // 이 참여자의 CLI가 차례를 시작함(working)·끝냄 (claude UserPromptSubmit·Stop·StopFailure 훅, /turn/<토큰>). 그 토큰의
     // 터미널에 알린다 (프론트가 화면 읽기와 합친다, docs/reviews/2026-11-04-windows-working.md)
     Turn { token: &'a str, working: bool },
+    // 이 참여자 터미널의 세션 명령이 끝남 (감싸는 셸이 /exit/<토큰>에 종료 코드를 보냄, pty.rs shell_command). 그 토큰의
+    // 터미널에 알린다 (codex 업데이트 뒤 자동 다시 시작, Terminal.tsx)
+    Exit { token: &'a str, code: Option<i32> },
 }
 
 // claude 대화 ID 모양 (UUID 8-4-4-4-12). 다른 값은 인자에 넣지 않게 받지 않는다.
@@ -448,11 +468,12 @@ impl Chats {
     // 기록을 붙인다: 받는 사람(to)을 정해서, 멘션·자동 깨우기 셈 없이 (선택 창과 그 답 prompts.rs, 모드 바꾸기 modes.rs). 받는 사람이 세션이 아니면
     // 아무도 깨우지 않는다. 알림은 on_message가 메시지를 보고 정한다
     pub fn post_note(&self, project: &Path, from: &str, text: &str, to: Vec<String>, record: Record, via: Option<&str>) -> Result<Message, String> {
-        let (mut prompt, mut answer, mut mode) = (None, None, None);
+        let (mut prompt, mut answer, mut mode, mut restart) = (None, None, None, None);
         match record {
             Record::Prompt(p) => prompt = Some(p),
             Record::Answer(a) => answer = Some(a),
             Record::Mode(m) => mode = Some(m),
+            Record::Restart(r) => restart = Some(r),
         }
         let message = {
             let mut inner = self.inner.lock().unwrap();
@@ -461,7 +482,7 @@ impl Chats {
             let floor = inner.floors.get(project).copied().unwrap_or(0);
             let room = inner.rooms.get_mut(project).unwrap();
             let id = room.iter().map(|m| m.id).max().unwrap_or(0).max(floor) + 1;
-            let message = Message { id, time: now_ms(), from: from.to_string(), text: text.to_string(), to, held: false, via: via.map(str::to_string), prompt, answer, mode };
+            let message = Message { id, time: now_ms(), from: from.to_string(), text: text.to_string(), to, held: false, via: via.map(str::to_string), prompt, answer, mode, restart };
             let line = serde_json::to_string(&message).map_err(|e| e.to_string())?;
             std::fs::create_dir_all(&self.dir).and_then(|()| append_line(&file, &line)).map_err(|e| e.to_string())?;
             room.push(message.clone());
@@ -505,7 +526,7 @@ impl Chats {
             let floor = inner.floors.get(project).copied().unwrap_or(0);
             let room = inner.rooms.get_mut(project).unwrap();
             let id = room.iter().map(|m| m.id).max().unwrap_or(0).max(floor) + 1;
-            let message = Message { id, time: now_ms(), from: from.to_string(), text: text.to_string(), to, held, via: via.map(str::to_string), prompt: None, answer: None, mode: None };
+            let message = Message { id, time: now_ms(), from: from.to_string(), text: text.to_string(), to, held, via: via.map(str::to_string), prompt: None, answer: None, mode: None, restart: None };
             let line = serde_json::to_string(&message).map_err(|e| e.to_string())?;
             std::fs::create_dir_all(&self.dir).and_then(|()| append_line(&file, &line)).map_err(|e| e.to_string())?;
             room.push(message.clone());
@@ -702,6 +723,14 @@ impl Chats {
         true
     }
 
+    // 이 참여자 터미널의 세션 명령이 끝남 (/exit/<토큰>)
+    pub fn command_exited(&self, token: &str, code: Option<i32>) -> bool {
+        let project = self.inner.lock().unwrap().members.get(token).map(|m| m.project.clone());
+        let Some(project) = project else { return false };
+        (self.on_message)(&project, Change::Exit { token, code });
+        true
+    }
+
     fn respond(&self, mut request: tiny_http::Request) {
         let reply = |code: u16, body: String| tiny_http::Response::from_string(body).with_status_code(code);
         // DNS 리바인딩: 다른 이름으로 들어온 요청은 받지 않는다 (토큰이 있어도)
@@ -720,7 +749,9 @@ impl Chats {
         let attention = url.starts_with("/attention/");
         let session = url.starts_with("/session/");
         let turn = url.starts_with("/turn/");
-        let token = ["/mcp/", "/attention/", "/session/", "/turn/"].iter().find_map(|p| url.strip_prefix(p)).map(str::to_string);
+        // /exit/<토큰>: 그 참여자 터미널의 세션 명령이 끝남 (본문은 종료 코드)
+        let exit = url.starts_with("/exit/");
+        let token = ["/mcp/", "/attention/", "/session/", "/turn/", "/exit/"].iter().find_map(|p| url.strip_prefix(p)).map(str::to_string);
         let known = token.as_ref().is_some_and(|t| self.inner.lock().unwrap().members.contains_key(t));
         if !host_ok || !known {
             let _ = request.respond(reply(if host_ok { 404 } else { 403 }, String::new()));
@@ -751,6 +782,17 @@ impl Chats {
                     204
                 }
                 None => 400,
+            };
+            let _ = request.respond(reply(code, String::new()));
+            return;
+        }
+        if exit {
+            let code = match body.trim().parse::<i32>() {
+                Ok(code) => {
+                    self.command_exited(&token, Some(code));
+                    204
+                }
+                Err(_) => 400,
             };
             let _ = request.respond(reply(code, String::new()));
             return;
@@ -959,6 +1001,12 @@ pub fn install(app: &tauri::AppHandle) -> ChatsState {
             Change::Turn { token, working } => {
                 if let Some(pty) = emitter.state::<crate::pty::Ptys>().pty_of_token(token) {
                     crate::pty::emit_turn(&emitter, pty, working);
+                }
+            }
+            Change::Exit { token, code } => {
+                let ptys = emitter.state::<crate::pty::Ptys>();
+                if let Some(pty) = ptys.pty_of_token(token) {
+                    ptys.command_exit(pty, code);
                 }
             }
         }
@@ -1331,7 +1379,7 @@ mod tests {
         let sink = log.clone();
         let chats = Chats::new(dir.clone(), Box::new(move |_, c| {
             let entry = match c {
-                Change::Message(_, []) | Change::Members | Change::Cleared | Change::Seen | Change::Attention { .. } | Change::Session { .. } | Change::Turn { .. } => return,
+                Change::Message(_, []) | Change::Members | Change::Cleared | Change::Seen | Change::Attention { .. } | Change::Session { .. } | Change::Turn { .. } | Change::Exit { .. } => return,
                 Change::Paused(g, n) => format!("paused {g} {n}"),
                 Change::Message(m, r) => format!("message {} released {r:?}", m.from),
                 Change::Limits => "limits".to_string(),
@@ -1465,7 +1513,7 @@ mod tests {
         let dir = temp("broken");
         let p = Path::new("/p/b");
         let chats = Chats::new(dir.clone(), Box::new(|_, _| ()), 0);
-        let line = |id: u64| serde_json::to_string(&Message { id, time: 0, from: USER.into(), text: format!("m{id}"), to: vec![], held: false, via: None, prompt: None, answer: None, mode: None }).unwrap();
+        let line = |id: u64| serde_json::to_string(&Message { id, time: 0, from: USER.into(), text: format!("m{id}"), to: vec![], held: false, via: None, prompt: None, answer: None, mode: None, restart: None }).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         let mut bytes = format!("{}\n", line(1)).into_bytes();
         bytes.extend(b"\xff\xfe broken\n");
@@ -1535,6 +1583,7 @@ mod tests {
                 Change::Attention { name, kind, hook, .. } => sink.lock().unwrap().push(format!("{name} {kind} {hook}")),
                 Change::Session { key, id, source } => sink.lock().unwrap().push(format!("session {key} {id} {source}")),
                 Change::Turn { token, working } => sink.lock().unwrap().push(format!("turn {token} {working}")),
+                Change::Exit { token, code } => sink.lock().unwrap().push(format!("exit {token} {code:?}")),
                 _ => {}
             }),
         )
@@ -1621,6 +1670,14 @@ mod tests {
         assert_eq!(http(chats.port, "POST", "/turn/nope", &host, &event("Stop")).0, 404);
         assert_eq!(http(chats.port, "GET", &turn, &host, "").0, 405);
         assert_eq!(http(chats.port, "POST", &turn, "evil.example:80", &event("Stop")).0, 403);
+        assert_eq!(seen_attention.lock().unwrap().len(), before, "거절한 요청은 알리지 않음");
+        // 세션 명령이 끝남 (감싸는 셸이 /exit/<토큰>에 종료 코드). 숫자가 아니면 400, 모르는 토큰 404
+        let exit = path.replacen("/mcp/", "/exit/", 1);
+        assert_eq!(http(chats.port, "POST", &exit, &host, "0\n").0, 204);
+        assert_eq!(seen_attention.lock().unwrap().last().unwrap(), &format!("exit {token} Some(0)"));
+        let before = seen_attention.lock().unwrap().len();
+        assert_eq!(http(chats.port, "POST", &exit, &host, "x").0, 400);
+        assert_eq!(http(chats.port, "POST", "/exit/nope", &host, "0").0, 404);
         assert_eq!(seen_attention.lock().unwrap().len(), before, "거절한 요청은 알리지 않음");
         chats.leave(&token);
         assert_eq!(http(chats.port, "POST", &path, &host, "{}").0, 404);

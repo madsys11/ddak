@@ -8,6 +8,8 @@ import { FONT_SCALES, applySettings, loadSettings, resolveLocale, saveSettings, 
 import { MessageView, ReadMark, readTarget } from "./sync";
 import { PromptChoices, answerText, lastAnswers } from "../PromptChoices";
 import { ModePicker, modeLabel, modeText } from "../ModePicker";
+import { restartText } from "../sessionRestart";
+import { SessionMenu, useLongPress } from "./SessionMenu";
 import { ChatFilterBar } from "../ChatFilterBar";
 import { ChatText } from "../ChatText";
 import { ResetLimitsButton } from "../ResetLimitsButton";
@@ -499,6 +501,8 @@ export function Chat({ computer, project, home = false }: { computer: Computer; 
   const [opening, setOpening] = useState(false);
   // 권한 모드를 고르는 참여자 (참여자 칩 옆 모드를 누름)
   const [picking, setPicking] = useState<string | null>(null);
+  // 세션 메뉴를 연 참여자 (칩을 길게 누름, SessionMenu)
+  const [menuOf, setMenuOf] = useState<string | null>(null);
   const list = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
   const atBottom = useRef(true);
@@ -638,6 +642,8 @@ export function Chat({ computer, project, home = false }: { computer: Computer; 
     }
   };
 
+  // 참여자 칩: 짧게 누르면 멘션, 길게 누르면 세션 메뉴 (맥이 다시 시작을 알 때만)
+  const press = useLongPress(!!members?.restart);
   const mention = (who: string) => {
     setDraft((d) => `${d}${d && !d.endsWith(" ") ? " " : ""}@${who} `);
     input.current?.focus();
@@ -734,6 +740,10 @@ export function Chat({ computer, project, home = false }: { computer: Computer; 
                   <div className={`text answer ${m.answer.result}`}>{answerText(m.answer, t)}</div>
                 ) : m.mode ? (
                   <div className={`text answer ${m.mode.result}`}>{modeText(m.mode, t)}</div>
+                ) : m.restart ? (
+                  <div className={`text answer ${m.restart.result === "restarted" ? "sent" : "failed"}`} data-restart-result={m.restart.result}>
+                    {restartText(m.restart, t)}
+                  </div>
                 ) : (
                   <div className="text">
                     <ChatText text={m.text} />
@@ -751,6 +761,7 @@ export function Chat({ computer, project, home = false }: { computer: Computer; 
           {picking && members.modes?.[picking] && (
             <ModePicker member={picking} mode={members.modes[picking]} t={t} onPick={(mode) => api.setMode(computer, project, picking, mode)} onClose={() => setPicking(null)} />
           )}
+          {menuOf && members.restart && <SessionMenu member={menuOf} t={t} onRestart={() => api.restart(computer, project, menuOf)} onClose={() => setMenuOf(null)} />}
           <div className="chips">
             {/* 모두에게는 @all을 골라야 한다 (멘션이 없으면 보내지 않는다). 그룹 탭에서는 그 그룹 세션을 모두 */}
             {everyone !== null && (
@@ -764,7 +775,7 @@ export function Chat({ computer, project, home = false }: { computer: Computer; 
               const mode = members.modes?.[m];
               return (
                 <span key={m} className="chip-pair">
-                  <button className={`chip${look}`} data-member={m} onClick={() => mention(m)}>
+                  <button className={`chip${look}`} data-member={m} {...press(() => mention(m), () => setMenuOf(m))}>
                     {m}
                     {status && STATUS[status] && <span className="chip-note">{t(STATUS[status])}</span>}
                     {members.waiting.includes(m) && <span className="chip-note">{t("chat.waiting")}</span>}

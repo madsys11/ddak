@@ -476,3 +476,9 @@ textarea:focus {
   border-color: var(--focus-border);
   font-weight: 600;
 }
+/* 참여자 칩을 길게 누르면 세션 메뉴 (src/mobile/SessionMenu.tsx): 길게 누를 때 글자 선택·브라우저 메뉴를 띄우지 않는다 */
+.chip {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
