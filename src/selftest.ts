@@ -2994,6 +2994,17 @@ function testWorkspaceStateUnit() {
       commandOf(claude(["x"])).vars?.session === "S",
     JSON.stringify({ reporting, silent, fresh }),
   );
+  // codex: {thread}는 알려 온 대화 ID(cur, 채팅 도구 호출로 옴), 없으면 --last. sid로는 이어 갈 수 없다
+  // (docs/reviews/2026-12-10-codex-resume-thread.md)
+  const codex = (cur?: string): PaneSession => ({ ...session, command: "codex", args: ["-s", "read-only"], resume: ["resume", "{thread}"], sid: "S", cur, prompt: "P", resumed: true });
+  const known = commandOf(codex("01a255ca-6ae2-7503-9abd-1dbb8b7dd495"));
+  const unknown = commandOf(codex());
+  check(
+    "대화 ID (codex): 이어서 하기의 {thread}는 알려 온 대화 ID, 모르면 --last",
+    known.vars?.thread === "01a255ca-6ae2-7503-9abd-1dbb8b7dd495" && known.command?.join(" ") === "codex resume {thread}" && unknown.vars?.thread === "--last" &&
+      unknown.vars?.session === "S",
+    JSON.stringify({ known: known.vars, unknown: unknown.vars }),
+  );
   const panes: Record<number, PaneSession> = { 2: claude(["a"]), 3: { ...claude(["a"]), sid: "T" }, 4: { ...claude(["a"]), sid: "U", setup: true } };
   const moved = followSession(panes, "T", "N");
   check(

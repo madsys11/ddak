@@ -70,9 +70,9 @@ fn default_shift_enter_for() -> HashMap<String, String> {
 // codex의 역할 지시는 config 키 developer_instructions (-c 값은 TOML이라 문자열을 따옴표로 감싼다).
 // shiftEnter "\u001b\r" (ESC CR = Option+Enter): claude의 /terminal-setup이 VS Code에 거는 값과 같다.
 // 복원: claude는 창마다 정한 세션 ID로 시작(--session-id)하고 그 ID로 이어 간다(--resume). codex는 시작할 때 세션
-// ID·이름을 정하는 방법이 없어서 (codex 0.164 --help·공식 문서) 그 폴더의 가장 최근 대화를 이어 간다 (resume --last,
-// 같은 옵션을 받는다). 같은 폴더에서 다른 codex를 쓰면 (같은 탭의 다른 창이든 ddak 밖에서 띄운 것이든) 그 대화를
-// 이어 갈 수 있다 (한계).
+// ID·이름을 정하는 방법이 없어서 (codex 0.175 --help·공식 문서), 채팅 도구를 부를 때 실어 보내는 대화 ID를 ddak이 받아
+// (chat.rs codex_thread) 그 ID로 이어 간다 (resume {thread}, 같은 옵션을 받는다). 아직 모르면 {thread}가 --last(그 폴더의
+// 가장 최근 대화)라, 같은 폴더의 다른 codex 대화를 이어 갈 수 있다 (한계, docs/reviews/2026-12-10-codex-resume-thread.md).
 // 사용자 알림: claude는 --settings로 Notification 훅(permission_prompt)을 걸어, 권한 확인(도구 승인·샌드박스 네트워크 승인)이
 // 약 6초 동안 답 없이 떠 있으면 {attention}(ddak 주소)에 알린다 (src-tauri/src/notify.rs). PermissionRequest는 네트워크 승인에서
 // 울리지 않아서 쓰지 않는다 (리뷰 R1, 공식 훅 문서). async라 확인을 막지 않고, 실패해도 조용히 넘어간다. codex는 이런 훅이 없다.
@@ -113,7 +113,7 @@ const TEMPLATE: &str = r#"{
           "role": @REVIEWER_ROLE@,
           "command": "codex",
           "args": ["-s", "read-only", "-c", "mcp_servers.ddak.url=\"{chat}\"", "-c", "mcp_servers.ddak.default_tools_approval_mode=\"approve\"", "-c", "developer_instructions={prompt:toml}", "-c", "check_for_update_on_startup=false"],
-          "resume": ["resume", "--last", "-s", "read-only", "-c", "mcp_servers.ddak.url=\"{chat}\"", "-c", "mcp_servers.ddak.default_tools_approval_mode=\"approve\"", "-c", "developer_instructions={prompt:toml}", "-c", "check_for_update_on_startup=false"],
+          "resume": ["resume", "{thread}", "-s", "read-only", "-c", "mcp_servers.ddak.url=\"{chat}\"", "-c", "mcp_servers.ddak.default_tools_approval_mode=\"approve\"", "-c", "developer_instructions={prompt:toml}", "-c", "check_for_update_on_startup=false"],
           "readOnly": true,
           "shiftEnter": "\u001b\r"
         }
@@ -137,7 +137,7 @@ const TEMPLATE: &str = r#"{
           "role": @ARTIST_ROLE@,
           "command": "codex",
           "args": ["-s", "workspace-write", "-c", "mcp_servers.ddak.url=\"{chat}\"", "-c", "mcp_servers.ddak.default_tools_approval_mode=\"approve\"", "-c", "developer_instructions={prompt:toml}", "-c", "check_for_update_on_startup=false"],
-          "resume": ["resume", "--last", "-s", "workspace-write", "-c", "mcp_servers.ddak.url=\"{chat}\"", "-c", "mcp_servers.ddak.default_tools_approval_mode=\"approve\"", "-c", "developer_instructions={prompt:toml}", "-c", "check_for_update_on_startup=false"],
+          "resume": ["resume", "{thread}", "-s", "workspace-write", "-c", "mcp_servers.ddak.url=\"{chat}\"", "-c", "mcp_servers.ddak.default_tools_approval_mode=\"approve\"", "-c", "developer_instructions={prompt:toml}", "-c", "check_for_update_on_startup=false"],
           "shiftEnter": "\u001b\r"
         }
       ]
@@ -246,14 +246,35 @@ fn claude_upgrade() -> &'static (Vec<Args>, Args) {
     })
 }
 
-// 이전 기본 claude 인자와 정확히 같으면 새 기본으로 바꾼다 (고친 것은 그대로). 바꿨으면 true.
+// 이전 기본 codex 인자 → 새 기본 codex 인자 (reviewer, artist). 이전 기본은 resume의 {thread} 자리가 --last였다.
+fn codex_upgrade() -> &'static Vec<(Args, Args)> {
+    static PAIRS: std::sync::OnceLock<Vec<(Args, Args)>> = std::sync::OnceLock::new();
+    PAIRS.get_or_init(|| {
+        let g: Groups = serde_json::from_str(&default_config()).expect("기본 설정");
+        g.groups
+            .into_iter()
+            .flat_map(|g| g.sessions)
+            .filter(|s| s.resume.as_ref().is_some_and(|r| r.iter().any(|a| a == "{thread}")))
+            .map(|s| {
+                let old = s.resume.as_ref().map(|r| r.iter().map(|a| if a == "{thread}" { "--last".to_string() } else { a.clone() }).collect());
+                ((s.args.clone(), old), (s.args, s.resume))
+            })
+            .collect()
+    })
+}
+
+// 이전 기본 claude·codex 인자와 정확히 같으면 새 기본으로 바꾼다 (고친 것은 그대로). 바꿨으면 true.
 // groups.json은 읽을 때 메모리에서만 바꾸고 파일은 쓰지 않는다 (읽기·저장이 겹치거나 백업·교체가 실패할 일이 없게).
 // 저장된 창(작업 공간)도 읽을 때 같은 규칙으로 바꾼다 (upgrade_saved, 다음 저장 때 파일에 남는다).
 fn upgrade_args(args: &mut Vec<String>, resume: &mut Option<Vec<String>>) -> bool {
     let (olds, new) = claude_upgrade();
-    if !olds.iter().any(|old| (&*args, &*resume) == (&old.0, &old.1)) {
+    let new = if olds.iter().any(|old| (&*args, &*resume) == (&old.0, &old.1)) {
+        new
+    } else if let Some((_, new)) = codex_upgrade().iter().find(|(old, _)| (&*args, &*resume) == (&old.0, &old.1)) {
+        new
+    } else {
         return false;
-    }
+    };
     (*args, *resume) = new.clone();
     true
 }
@@ -520,5 +541,42 @@ mod tests {
         assert_eq!(g.groups[0].rules.as_deref(), Some(RULES));
         assert_eq!(g.groups[1].rules.as_deref(), Some(edited.as_str()));
         assert_eq!(upgrade_saved(r#"{"tabs":[]}"#), None);
+    }
+
+    // codex(reviewer, artist)는 이어서 하기가 resume {thread} (창이 알려 온 대화 ID, 없으면 --last. chat.rs codex_thread).
+    // 이전 기본(--last)과 정확히 같은 세션·저장된 창만 바뀌고, 고친 것은 그대로 (docs/reviews/2026-12-10-codex-resume-thread.md)
+    #[test]
+    fn codex_resumes_its_own_thread() {
+        let g = parse(default_config().as_bytes()).unwrap();
+        let (reviewer, artist) = (&g.groups[0].sessions[1], &g.groups[1].sessions[1]);
+        for s in [reviewer, artist] {
+            assert_eq!(s.resume.as_ref().unwrap()[..2], ["resume", "{thread}"], "{}", s.name);
+            assert!(!s.args.iter().chain(s.resume.iter().flatten()).any(|a| a == "--last"), "{}", s.name);
+        }
+        let pairs = codex_upgrade();
+        assert_eq!(pairs.len(), 2);
+        // 이전 기본 설정 파일: reviewer·artist가 바뀌고, dev·director와 셸은 그대로
+        let old_text = default_config().replace(r#""resume", "{thread}""#, r#""resume", "--last""#);
+        assert_ne!(old_text, default_config());
+        let mut old = parse(old_text.as_bytes()).unwrap();
+        assert_eq!(old.groups[0].sessions[1].resume.as_ref().unwrap()[1], "--last");
+        upgrade(&mut old);
+        let flat = |g: &Groups| g.groups.iter().flat_map(|g| g.sessions.iter().map(|s| (s.args.clone(), s.resume.clone()))).collect::<Vec<_>>();
+        assert_eq!(flat(&old), flat(&g));
+        // 고친 codex 인자(옵션 하나를 더함)는 그대로, 이미 새 기본이면 그대로
+        let ((old_args, old_resume), new) = &pairs[0];
+        let (mut args, mut resume) = (old_args.clone(), old_resume.clone().map(|mut r| { r.push("--search".into()); r }));
+        assert!(!upgrade_args(&mut args, &mut resume));
+        assert_eq!(resume.as_ref().unwrap()[1], "--last");
+        let (mut args, mut resume) = new.clone();
+        assert!(!upgrade_args(&mut args, &mut resume));
+        // 저장된 창도 같은 규칙
+        let pane = |args: &Vec<String>, resume: &Option<Vec<String>>| {
+            serde_json::json!({ "name": "reviewer", "command": "codex", "args": args, "resume": resume, "readOnly": true, "sid": "S", "cur": "C", "prompt": "P" })
+        };
+        let saved = serde_json::json!({ "version": 1, "tabs": [], "sessions": { "2": pane(old_args, old_resume), "3": pane(&args, &resume) } }).to_string();
+        let up: serde_json::Value = serde_json::from_str(&upgrade_saved(&saved).expect("바뀜")).unwrap();
+        assert_eq!(up["sessions"]["2"], pane(&new.0, &new.1));
+        assert_eq!(up["sessions"]["3"], pane(&args, &resume));
     }
 }

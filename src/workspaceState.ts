@@ -14,8 +14,9 @@ export type DocTab = { path: string };
 export const isViewer = (t: Tab) => !!(t.git || t.doc);
 // 창에서 돌리는 세션. setup: 작업그룹 준비를 돌리는 창 (이름표는 번역 문구). sid: 창마다 정한 세션 ID (인자의 {session}).
 // 창 키이기도 하다 (채팅 이름, 대화 ID 알림이 창을 찾는 키). 바꾸지 않는다.
-// cur: CLI가 지금 쓰는 대화 ID (claude SessionStart 훅이 알림, src-tauri/src/chat.rs /session/). /clear·/background가 대화 ID를
-// 바꾸므로 이어서 하기는 이것으로 한다. 없으면 sid.
+// cur: CLI가 지금 쓰는 대화 ID (claude SessionStart 훅이 알림, src-tauri/src/chat.rs /session/. codex는 채팅 도구 호출에
+// 실은 대화 ID, chat.rs codex_thread). /clear·/background가 대화 ID를 바꾸므로 이어서 하기는 이것으로 한다. 없으면 sid
+// ({session}), codex의 {thread}는 --last.
 // prompt: 세션을 만들 때 정한 프롬프트 (인자의 {prompt}, useGroups.ts promptOf). resumed: 복원한 세션이라 이어서 하기(resume)
 // 인자로 띄운다.
 export type PaneSession = Session & { setup?: boolean; sid?: string; cur?: string; prompt?: string; resumed?: boolean };
@@ -173,7 +174,9 @@ export function commandOf(s: PaneSession | undefined): {
   fallbackVars?: Record<string, string>;
 } {
   if (!s?.command) return {};
-  const vars = { session: s.cur ?? s.sid ?? "", prompt: s.prompt ?? "" };
+  // {thread}: CLI가 알려 온 대화 ID (codex는 채팅 도구 호출로 알린다, chat.rs codex_thread), 아직 없으면 --last (그 폴더의
+  // 가장 최근 대화). codex는 ddak이 정한 sid로 이어 갈 수 없어서 {session}과 따로 둔다 (기본 설정 resume {thread})
+  const vars = { session: s.cur ?? s.sid ?? "", thread: s.cur ?? "--last", prompt: s.prompt ?? "" };
   const first = [s.command, ...s.args];
   if (!s.resumed || !s.resume) return { command: first, vars };
   const reports = s.args.some((a) => a.includes("{sessionStart}"));

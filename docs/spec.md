@@ -173,8 +173,15 @@ VS Code + Claude Code 대신 쓰는, 필요한 기능만 담은 가벼운 개인
     시작하면 claude가 "already in use"로 거절한다. 새 ID는 훅이 알려 `cur`가 된다.
   - 알려 오지 않는 창은 새 ID를 저장할 길이 없어서 같은 ID(`cur` 없으면 `sid`)로 시작한다.
   준비를 기다리던 탭의 세션은 뜬 적이 없어서 처음 인자로.
-- 한계: codex는 시작할 때 세션 ID·이름을 정할 수 없어서 기본 설정은 `resume --last`(그 폴더의 가장 최근 대화)로 이어 간다.
-  같은 폴더에서 다른 codex(ddak 밖에서 띄운 것 포함)를 쓰면 다른 대화를 이어 갈 수 있다.
+- codex는 시작할 때 세션 ID·이름을 정할 수 없다. 대신 MCP `tools/call`마다 `params._meta["x-codex-turn-metadata"]`에 대화 ID
+  (`thread_id`)를 실어 보낸다 (codex-cli 0.175). 채팅 서버가 이것을 그 창(토큰)의 대화로 받아 `cur`에 저장하고 (`chat.rs`
+  codex_thread: `thread_source`가 있으면 `user`일 때만, UUID 모양만. 창마다 마지막 ID와 다를 때만 `session-id`로 알린다,
+  source `mcp`. 요청마다 스레드가 따로라 마지막 ID 갱신과 알림은 하나의 잠금 `session_order`로 묶어 호출 차례대로 알린다.
+  claude 훅의 알림도 같은 잠금), 기본 설정은 `resume {thread}`로 이어 간다. `{thread}`는 `cur`, 없으면 `--last`(그 폴더의 가장 최근 대화).
+  같은 폴더의 codex 창 여럿이 각자 자기 대화로 돌아온다 (전에는 모두 `--last`라 한 대화를 둘이 열어 하나가 잠겼다,
+  `docs/reviews/2026-12-10-codex-resume-thread.md`).
+- 한계: codex 창이 채팅 도구를 한 번도 부르지 않았으면 대화 ID를 몰라 `--last`라, 같은 폴더의 다른 codex(ddak 밖에서 띄운 것
+  포함) 대화를 이어 갈 수 있다. 이어서 하기가 실패해 새로 시작한 codex는 새 대화가 도구를 부르기 전까지 `cur`가 앞 대화다.
 - 한계: claude를 `/background`로 보낸 뒤 그 백그라운드 세션에서 한 번도 대화하지 않았으면, `claude stop` 뒤 이어서 하기가
   "No conversation found"로 실패한다 (그 대화의 transcript가 비어 있다). 앞 대화는 `claude --resume <앞 ID>`로 손으로 열 수 있지만
   ddak 인자는 빠진다.
@@ -519,7 +526,7 @@ Tauri 2 + React(TypeScript) + Rust. Electron은 쓰지 않는다 (무거움). �
   그냥 셸에서 claude·codex를 직접 띄워도 ⇧↩이 줄바꿈이 되게 한다. 모든 창에 ESC CR을 걸면 Vim 삽입 모드가 끝나서 프로그램별로
   둔다. `shiftEnterFor`가 파일에 없으면 기본값 `{ claude, codex: ESC CR }`. 다른 입력과 같은 차례로 보낸다 (사용자 입력).
 - 인자의 자리표시자 (띄울 때 `pty.rs` fill_placeholders가 한 번에 바꾼다. 넣은 값은 다시 보지 않는다):
-  `{session}` 그 창의 대화 ID (위 "복원"), `{chat}` 그 창의 채팅방 MCP 주소, `{attention}` 그 창이 사용자를 기다린다고 알리는 주소
+  `{session}` 그 창의 대화 ID (위 "복원"), `{thread}` CLI가 알려 온 대화 ID, 없으면 `--last` (codex 이어서 하기, 위 "복원"), `{chat}` 그 창의 채팅방 MCP 주소, `{attention}` 그 창이 사용자를 기다린다고 알리는 주소
   (아래 "알림"), `{sessionStart}` 그 창의 CLI가 대화를 시작·전환할 때 새 대화 ID를 알리는 주소
   (`http://127.0.0.1:<포트>/session/<토큰>`, 채팅 서버. 본문은 claude 훅 입력 JSON, `session_id`가 UUID가 아니면 400, 맞으면 204.
   창 키와 새 ID를 프론트에 `session-id` 이벤트로 알린다), `{turn}` 그 창의 CLI가 차례를 시작·끝낼 때 알리는 주소
@@ -532,7 +539,7 @@ Tauri 2 + React(TypeScript) + Rust. Electron은 쓰지 않는다 (무거움). �
 - 기본 설정의 그룹: `dev-review`(기본), `design`, `shell`. `dev-review` = claude(`--session-id {session}`, `--append-system-prompt {prompt}`, `--settings`의 권한 확인 훅,
   대화 ID 훅과 차례 훅, 복원은 `--resume {session}`)
   + codex(`-s read-only`, `-c developer_instructions={prompt:toml}`, `-c check_for_update_on_startup=false`, readOnly, 복원은
-  `resume --last`와 같은 옵션), `shell` = 셸 하나. codex 업데이트 안내를 끄는 이유: 안내에서 업데이트하면 codex가 끝나고, 그
+  `resume {thread}`와 같은 옵션), `shell` = 셸 하나. codex 업데이트 안내를 끄는 이유: 안내에서 업데이트하면 codex가 끝나고, 그
   창에서 손으로 다시 띄우면 ddak이 준 인자(채팅 주소 등)가 빠진다. 업데이트는 ddak 밖에서 (`brew upgrade --cask codex`).
   이 옵션이 있어도 안내가 뜬 적이 있다 (2026-12-06, 원인은 확인하지 못함). 안내에서 업데이트하면 자동으로 다시 띄운다
   (아래 "세션 다시 시작").
@@ -549,6 +556,7 @@ Tauri 2 + React(TypeScript) + Rust. Electron은 쓰지 않는다 (무거움). �
     (claude 2.1.316, Windows에서 확인).
 - 이전 기본 인자 바꾸기 (`groups.rs` upgrade): 이전 기본 claude 인자(args·resume 한 쌍) — 권한 확인 훅만 있던 것, 대화 ID 훅까지
   있던 것 — 중 하나와 **정확히 같은** 세션만 새 기본 인자로 바꾼다. 사용자가 고친 것은 그대로다 (훅이 없어 화면 읽기만 쓴다).
+  codex(reviewer, artist)도 같다: 지금 기본에서 `resume {thread}`가 `resume --last`인 것과 정확히 같으면 새 기본으로 (`codex_upgrade`).
   - `groups.json`은 읽을 때 메모리에서만 바꾸고 파일은 다시 쓰지 않는다 (읽기·저장이 겹치거나 백업·교체가 실패할 일이 없게).
     그래서 파일에는 이전 인자가 보인다. 그 세션 인자를 고칠 때는 새 기본 인자(훅 포함)를 넣는다 (아니면 정확히 같지 않게
     되어 훅이 빠진다).
@@ -629,8 +637,8 @@ Tauri 2 + React(TypeScript) + Rust. Electron은 쓰지 않는다 (무거움). �
 6. 사용자가 리비전을 짚어 확정한 것만 `design/assets/`에 리비전이 든 이름으로 복사하고 (요청 ID, 리비전, 파일) 목록을 요청한
    director에게 보낸다. 확정 파일은 덮어쓰지 않는다.
 7. director는 확정 리소스로만 최종 결과물을 만들고, `design/brief.md`에 스토리·요청·상태를 적는다.
-8. 프로젝트에 다른 폴더·이름 약속이 있으면 그것을 따른다. 다시 띄운 뒤에는 채팅·brief·참여자 이름을 다시 확인한다 (artist는
-   `resume --last`라 같은 폴더의 다른 codex 대화를 이어 갈 수 있다).
+8. 프로젝트에 다른 폴더·이름 약속이 있으면 그것을 따른다. 다시 띄운 뒤에는 채팅·brief·참여자 이름을 다시 확인한다 (artist가
+   채팅 도구를 부르기 전이면 `--last`라 같은 폴더의 다른 codex 대화를 이어 갈 수 있다).
 
 - 원본 폴더에서 여는 것을 기준으로 한다. worktree 작업그룹에서는 저장소 아닌 맨 위 항목(`design/` 등)이 원본으로 링크되어
   artist가 쓰는 실제 위치가 작업 폴더 밖이 된다. codex 샌드박스가 막을 수 있다 (권한은 넓히지 않는다).

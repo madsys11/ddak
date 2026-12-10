@@ -123,6 +123,8 @@ struct Member {
     key: String,
     // 읽은 마지막 메시지 번호 (read_messages가 since 없이 부르면 그 뒤부터)
     last_read: Option<u64>,
+    // codex가 도구 호출에 실어 보낸 마지막 대화 ID (codex_thread). 바뀌었을 때만 알린다
+    thread: Option<String>,
 }
 
 // 프로젝트의 키 → 이름 (<slug>.names.json). saved: 파일을 읽었거나 없었다 (읽지 못했으면 덮어쓰지 않는다).
@@ -192,8 +194,8 @@ pub enum Change<'a> {
     // 같은 확인을 두 경로가 어느 순서로든 알리므로 하나로 친다: 상태 쪽은 pty.rs set_awaiting, 훅 쪽은 claim_hook_attention.
     // 훅은 상태를 보내지 않는 claude를 위해 남긴다
     Attention { name: &'a str, token: &'a str, kind: &'a str, hook: bool },
-    // 이 참여자의 CLI가 대화를 시작·전환함 (claude SessionStart 훅, /session/<토큰>). key: 창 키, id: 새 대화 ID,
-    // source: startup·resume·clear·compact·fork. 프론트가 그 창의 이어서 하기 ID(cur)를 옮긴다.
+    // 이 참여자의 CLI가 대화를 시작·전환함 (claude SessionStart 훅 /session/<토큰>, codex는 도구 호출의 대화 ID). key: 창 키,
+    // id: 새 대화 ID, source: startup·resume·clear·compact·fork (claude), mcp (codex). 프론트가 그 창의 이어서 하기 ID(cur)를 옮긴다.
     Session { key: &'a str, id: &'a str, source: &'a str },
     // 이 참여자의 CLI가 차례를 시작함(working)·끝냄 (claude UserPromptSubmit·Stop·StopFailure 훅, /turn/<토큰>). 그 토큰의
     // 터미널에 알린다 (프론트가 화면 읽기와 합친다, docs/reviews/2026-11-04-windows-working.md)
@@ -208,6 +210,16 @@ fn is_uuid(s: &str) -> bool {
     s.len() == 36 && s.char_indices().all(|(i, c)| if [8, 13, 18, 23].contains(&i) { c == '-' } else { c.is_ascii_hexdigit() })
 }
 
+// codex의 tools/call에 실린 대화 ID: params._meta["x-codex-turn-metadata"].thread_id (codex-cli 0.175에서 확인).
+// thread_source가 있으면 "user"일 때만 (하위 에이전트의 대화는 그 창이 이어 갈 대화가 아니다). UUID 모양만.
+fn codex_thread(params: &Value) -> Option<&str> {
+    let meta = params.get("_meta")?.get("x-codex-turn-metadata")?;
+    if meta.get("thread_source").is_some_and(|s| s.as_str() != Some("user")) {
+        return None;
+    }
+    meta.get("thread_id")?.as_str().filter(|id| is_uuid(id))
+}
+
 type OnMessage = Box<dyn Fn(&Path, Change) + Send + Sync>;
 
 pub struct Chats {
@@ -219,6 +231,10 @@ pub struct Chats {
     on_message: OnMessage,
     // 만든 때 (ms). 이보다 앞의 메시지는 읽은 것으로 친다 (unread)
     started: u64,
+    // 대화 ID 알림(Change::Session)의 차례. 요청마다 스레드가 따로라, codex의 "마지막 ID 갱신 → 알림"이 겹치면 늦은 앞 ID 알림이
+    // 프론트의 cur를 되돌리고 이후는 같은 ID라 알리지 않아 앞 대화로 이어 갔다 (리뷰 R19). 갱신과 알림을 이것 하나로 묶는다.
+    // inner보다 먼저 잡는다 (알림 안에서 inner를 잡는다)
+    session_order: Mutex<()>,
 }
 
 // 추측할 수 없는 토큰
@@ -286,7 +302,7 @@ fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
 impl Chats {
     // 서버 없이 (저장·참여만. 테스트용)
     pub(crate) fn new(dir: PathBuf, on_message: OnMessage, port: u16) -> Arc<Chats> {
-        Arc::new(Chats { inner: Mutex::new(Inner { wake_limit: DEFAULT_WAKE_LIMIT, ..Inner::default() }), dir, port, on_message, started: now_ms() })
+        Arc::new(Chats { inner: Mutex::new(Inner { wake_limit: DEFAULT_WAKE_LIMIT, ..Inner::default() }), dir, port, on_message, started: now_ms(), session_order: Mutex::new(()) })
     }
 
     // 서버를 띄운다. 포트를 못 열면 오류 (채팅 없이 세션은 뜬다: {chat}이 빈 값이 된다)
@@ -371,7 +387,7 @@ impl Chats {
                 unique
             }
         };
-        inner.members.insert(t.clone(), Member { project: project.to_path_buf(), name: assigned.clone(), key, last_read: None });
+        inner.members.insert(t.clone(), Member { project: project.to_path_buf(), name: assigned.clone(), key, last_read: None, thread: None });
         drop(inner);
         (self.on_message)(project, Change::Members);
         (t.clone(), format!("http://127.0.0.1:{}/mcp/{t}", self.port), assigned)
@@ -709,6 +725,12 @@ impl Chats {
 
     // 이 토큰의 참여자(창)의 CLI가 대화를 시작·전환함 (Change::Session). 모르는 토큰이면 false
     pub fn session_started(&self, token: &str, id: &str, source: &str) -> bool {
+        let _order = self.session_order.lock().unwrap();
+        self.notify_session(token, id, source)
+    }
+
+    // session_order를 잡은 채로 부른다
+    fn notify_session(&self, token: &str, id: &str, source: &str) -> bool {
         let who = self.inner.lock().unwrap().members.get(token).map(|m| (m.project.clone(), m.key.clone()));
         let Some((project, key)) = who else { return false };
         (self.on_message)(&project, Change::Session { key: &key, id, source });
@@ -850,13 +872,35 @@ impl Chats {
             }
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": tools() })),
-            "tools/call" => Ok(self.call(token, &params)),
+            "tools/call" => {
+                self.follow_codex_thread(token, &params);
+                Ok(self.call(token, &params))
+            }
             _ => Err((-32601, format!("method not found: {method}"))),
         };
         Some(match result {
             Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
             Err((code, message)) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }),
         })
+    }
+
+    // codex가 도구 호출에 실어 보낸 대화 ID를 그 창의 대화로 알린다 (claude SessionStart 훅과 같은 길, Change::Session).
+    // codex는 시작할 때 대화 ID를 정할 수 없어서, 이 ID로 이어 간다 (기본 설정의 resume {thread}, 프론트 commandOf).
+    // 같은 ID면 다시 알리지 않는다 (도구를 부를 때마다 온다). docs/reviews/2026-12-10-codex-resume-thread.md
+    // 갱신과 알림 사이에 다른 요청이 끼지 않게 session_order를 잡는다 (리뷰 R19)
+    fn follow_codex_thread(&self, token: &str, params: &Value) {
+        let Some(id) = codex_thread(params) else { return };
+        let _order = self.session_order.lock().unwrap();
+        let changed = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(m) = inner.members.get_mut(token) else { return };
+            let changed = m.thread.as_deref() != Some(id);
+            m.thread = Some(id.to_string());
+            changed
+        };
+        if changed {
+            self.notify_session(token, id, "mcp");
+        }
     }
 
     // 도구 실행 결과 (MCP tools/call result). 도구 오류는 isError로 알린다.
@@ -1567,6 +1611,113 @@ mod tests {
         s.read_to_string(&mut out).unwrap();
         let status = out.split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
         (status, out.split_once("\r\n\r\n").map_or(String::new(), |(_, b)| b.to_string()))
+    }
+
+    // codex 대화 따라가기: 도구 호출의 _meta["x-codex-turn-metadata"].thread_id를 그 창 키의 대화로 알린다 (source mcp).
+    // 같은 ID는 한 번만, 바뀌면 다시. 하위 에이전트(thread_source가 user 아님)·UUID 아님·메타 없음은 알리지 않는다.
+    // 도구 결과는 그대로. 창마다 따로 (같은 폴더의 codex 둘). 모양은 codex-cli 0.175가 보낸 그대로. 포트를 연다.
+    #[test]
+    fn codex_thread_follows() {
+        let dir = temp("codex-thread");
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = seen.clone();
+        let chats = Chats::start(
+            dir.clone(),
+            Box::new(move |_, c| {
+                if let Change::Session { key, id, source } = c {
+                    sink.lock().unwrap().push(format!("{key} {id} {source}"));
+                }
+            }),
+        )
+        .unwrap();
+        let project = Path::new("/p/x");
+        let host = format!("127.0.0.1:{}", chats.port);
+        let path_of = |url: &str| url.split_once(&host).unwrap().1.to_string();
+        let (_, reviewer, _) = chats.join(project, "origin/reviewer", "kr");
+        let (_, artist, _) = chats.join(project, "origin/artist", "ka");
+        let (reviewer, artist) = (path_of(&reviewer), path_of(&artist));
+        let a = "01a255c8-b749-79d3-b40c-5f53fdf8b337";
+        let b = "01a255ca-6ae2-7503-9abd-1dbb8b7dd495";
+        let call = |path: &str, meta: Value| {
+            let mut params = json!({ "name": "list_members", "arguments": {} });
+            if !meta.is_null() {
+                params["_meta"] = json!({ "callId": "exec-1", "x-codex-turn-metadata": meta });
+            }
+            let (status, text) = http(chats.port, "POST", path, &host, &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params }).to_string());
+            assert_eq!(status, 200);
+            serde_json::from_str::<Value>(&text).unwrap()["result"]["content"][0]["text"].as_str().unwrap_or("").to_string()
+        };
+        let user = |id: &str| json!({ "session_id": id, "thread_id": id, "thread_source": "user", "turn_id": "01a25cea-0386-7d62-9a42-1f4b536d56c7" });
+        assert!(call(&reviewer, user(a)).contains("origin/reviewer (you)"), "도구 결과는 그대로");
+        call(&reviewer, user(a));
+        call(&artist, user(b));
+        call(&reviewer, user(b));
+        call(&reviewer, json!({ "thread_id": a }));
+        for bad in [json!({ "thread_id": b, "thread_source": "subagent" }), json!({ "thread_id": "x; rm -rf /", "thread_source": "user" }), json!({ "session_id": b }), Value::Null] {
+            call(&artist, bad);
+        }
+        assert_eq!(*seen.lock().unwrap(), [format!("kr {a} mcp"), format!("ka {b} mcp"), format!("kr {b} mcp"), format!("kr {a} mcp")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 같은 창의 도구 호출 둘이 겹쳐도 마지막에 알린 대화 ID가 마지막 대화다 (리뷰 R19). 앞(A) 호출의 알림을 콜백에서 붙잡아
+    // 둔 동안 뒤(B) 호출을 보낸다. 묶지 않으면 B가 먼저 알려진 뒤 늦은 A 알림이 덮고, 다시 부른 B는 같은 ID라 알리지 않아 A로 남았다
+    #[test]
+    fn codex_thread_notices_stay_in_order() {
+        let dir = temp("codex-thread-order");
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = seen.clone();
+        let a = "01a255c8-b749-79d3-b40c-5f53fdf8b337";
+        let b = "01a255ca-6ae2-7503-9abd-1dbb8b7dd495";
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let gate = Mutex::new(Some((held_tx, release_rx)));
+        let chats = Chats::start(
+            dir.clone(),
+            Box::new(move |_, c| {
+                if let Change::Session { id, .. } = c {
+                    // 처음 온 A 알림만 붙잡는다
+                    if id == a {
+                        if let Some((held, release)) = gate.lock().unwrap().take() {
+                            held.send(()).unwrap();
+                            release.recv().unwrap();
+                        }
+                    }
+                    sink.lock().unwrap().push(id.to_string());
+                }
+            }),
+        )
+        .unwrap();
+        let host = format!("127.0.0.1:{}", chats.port);
+        let (_, url, _) = chats.join(Path::new("/p/x"), "origin/reviewer", "kr");
+        let path = url.split_once(&host).unwrap().1.to_string();
+        let call = {
+            let (port, host, path) = (chats.port, host.clone(), path.clone());
+            move |id: &str| {
+                let meta = json!({ "session_id": id, "thread_id": id, "thread_source": "user" });
+                let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "list_members", "arguments": {}, "_meta": { "x-codex-turn-metadata": meta } } });
+                assert_eq!(http(port, "POST", &path, &host, &body.to_string()).0, 200);
+            }
+        };
+        let first = std::thread::spawn({
+            let call = call.clone();
+            move || call(a)
+        });
+        held_rx.recv().unwrap();
+        let second = std::thread::spawn({
+            let call = call.clone();
+            move || call(b)
+        });
+        // B가 끝까지 가거나 (묶지 않았을 때) 차례를 기다리게 (묶었을 때) 둔 뒤 A를 놓는다
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        release_tx.send(()).unwrap();
+        first.join().unwrap();
+        second.join().unwrap();
+        call(b);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.last().map(String::as_str), Some(b), "{seen:?}");
+        assert_eq!(seen, [a, b], "알림은 한 번씩, 호출 차례대로");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // MCP (streamable HTTP, JSON 응답): 초기화, 알림은 202, 도구 목록·호출. 보낸 사람은 주소로 정해진다.
