@@ -48,6 +48,7 @@ import { MONO_FONT, monoFaces } from "./monoFont";
 import { ZOOM_LEVELS } from "./prefs";
 import { glyphRendererOf, guardAtlasUpload } from "./atlasFix";
 import { CODEX_UPDATED, codexUpdated, isCodex, lastLogicalLine, restartText } from "./sessionRestart";
+import { isGroupTabOf, nextInstance, opensMany } from "./useGroups";
 
 const log: string[] = [];
 let failed = false;
@@ -561,7 +562,7 @@ async function testPrefs() {
     const missing = Object.keys(en).filter((k) => !(messages as Record<string, string>)[k]);
     check(`언어: ${id} 사전에 빠진 문구 없음`, missing.length === 0, missing.join(","));
   }
-  check("언어: 기본은 영어", document.documentElement.lang === "en" && newTabTitle() === "New Tab (⌘T)", newTabTitle());
+  check("언어: 기본은 영어", document.documentElement.lang === "en" && newTabTitle() === "New Tab or Work Group", newTabTitle());
   check("테마: 기본은 다크", document.documentElement.dataset.theme === "dark");
 
   const enMenu = await waitMenu((m) => m.includes("View/"));
@@ -588,7 +589,7 @@ async function testPrefs() {
 
   await clickMenu("View", "Language", "한국어");
   await waitFor("한국어 전환", () => document.documentElement.lang === "ko");
-  check("언어: 보기 메뉴로 한국어 전환", newTabTitle() === "새 탭 (⌘T)", newTabTitle());
+  check("언어: 보기 메뉴로 한국어 전환", newTabTitle() === "새 탭·작업그룹", newTabTitle());
   const koMenu = await waitMenu((m) => m.includes("보기/언어/한국어 [x]"));
   check(
     "메뉴: 한국어로 다시 만들어지고 선택이 옮겨짐",
@@ -2333,8 +2334,8 @@ async function testProjects(root: string, first: Terminal) {
   devHooks.chatListenDelay = 1500;
   await devHooks.addProject!(other);
   const otherChat = () => document.querySelector<HTMLElement>(`.project-workspace[data-project="${CSS.escape(other)}"] .chat-panel`);
-  const otherBtn = await waitFor("두 번째 프로젝트 탭 바", () => document.querySelector<HTMLElement>(`.project-workspace[data-project="${CSS.escape(other)}"] [data-action=new-group]`));
-  otherBtn.click();
+  const otherWs = await waitFor("두 번째 프로젝트 탭 바", () => document.querySelector<HTMLElement>(`.project-workspace[data-project="${CSS.escape(other)}"]:has([data-action=create])`));
+  await openGroupFromBar(otherWs);
   devHooks.workspaceLoad = undefined;
   // 패널이 뜬 뒤 등록하기 전 (1.5초 안)에 보낸다
   await waitFor("두 번째 프로젝트 채팅 패널", otherChat, 1000);
@@ -2584,10 +2585,25 @@ const modal = () => document.querySelector<HTMLFormElement>(".modal");
 const modalInput = (name: string) => modal()!.querySelector<HTMLInputElement>(`input[name=${name}]`)!;
 const modalError = () => modal()?.querySelector(".modal-error")?.textContent ?? "";
 const contextMenu = () => document.querySelector<HTMLElement>(".context-menu");
-const menuLabels = () => [...document.querySelectorAll(".context-menu > *")].map((el) => (el.classList.contains("context-sep") ? "-" : el.textContent));
+// 메뉴 항목은 이름(.context-label)으로, 머리글은 [머리글], 구분선은 - (설명·단축키 글은 빼고)
+const menuLabels = () =>
+  [...document.querySelectorAll(".context-menu > *")].map((el) =>
+    el.classList.contains("context-sep") ? "-" : el.classList.contains("context-header") ? `[${el.textContent}]` : (el.querySelector(".context-label")?.textContent ?? el.textContent),
+  );
+// 탭 바 ＋ 메뉴에서 작업그룹을 연다 (id가 없으면 맨 앞 = 그 화면의 기본 그룹). 탭 바 단추는 ＋·⋯·채팅뿐이다
+async function openGroupFromBar(wsEl: Element, id?: string) {
+  wsEl.querySelector<HTMLElement>("[data-action=create]")!.click();
+  const sel = id ? `.context-menu [data-menu="group:${id}"]` : `.context-menu [data-menu^="group:"]`;
+  (await waitFor("＋ 메뉴의 작업그룹", () => document.querySelector<HTMLElement>(sel), 3000)).click();
+}
+// 탭 바 ⋯ 메뉴의 항목 (split-right, split-down, git)
+async function moreMenuItem(wsEl: Element, id: string) {
+  wsEl.querySelector<HTMLElement>("[data-action=more]")!.click();
+  return waitFor(`⋯ 메뉴 ${id}`, () => document.querySelector<HTMLElement>(`.context-menu [data-menu="${id}"]`), 3000);
+}
 const rightClick = (el: Element) => el.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 100, clientY: 100 }));
 async function pickMenu(label: string) {
-  const find = () => [...document.querySelectorAll<HTMLElement>(".context-item")].find((el) => el.textContent === label);
+  const find = () => [...document.querySelectorAll<HTMLElement>(".context-item")].find((el) => (el.querySelector(".context-label")?.textContent ?? el.textContent) === label);
   const item = await waitFor(`메뉴 항목 ${label}`, find, 3000).catch(() => {
     throw new Error(`메뉴 항목 없음: ${label} (${menuLabels().join(",")})`);
   });
@@ -4806,13 +4822,13 @@ async function testGroupWorktree(root: string, first: Terminal) {
 
 
   // 두 번째는 -2. 탭 바 버튼으로
-  const groupBtn = document.querySelector<HTMLElement>(".project-workspace:not([style*='none']) [data-action=new-group]")!;
+  const groupWs = document.querySelector<HTMLElement>(".project-workspace:not([style*='none'])")!;
   // 탭 바 버튼은 모두 아이콘이고 세로 가운데에 (인라인 SVG는 글자 기준선에 놓여 위로 쏠렸었다)
-  const offs = [...groupBtn.parentElement!.querySelectorAll<HTMLElement>(".tabbar-btn")].map((btn) => {
+  const offs = [...groupWs.querySelectorAll<HTMLElement>(".tabbar-btn")].map((btn) => {
     const [br, ir] = [btn.getBoundingClientRect(), btn.querySelector("svg")?.getBoundingClientRect()];
     return ir ? ir.top + ir.height / 2 - (br.top + br.height / 2) : NaN;
   });
-  check("작업그룹 추가: 탭 바 버튼 아이콘 일곱(작업그룹 열기·Git Graph·채팅 포함)이 세로 가운데", offs.length === 7 && offs.every((o) => Math.abs(o) <= 0.5), offs.map((o) => o.toFixed(1)).join(","));
+  check("작업그룹 추가: 탭 바 버튼 아이콘 셋(＋·⋯·채팅)이 세로 가운데", offs.length === 3 && offs.every((o) => Math.abs(o) <= 0.5), offs.map((o) => o.toFixed(1)).join(","));
   // 준비 스크립트에 명령을 넣으면 다음 작업그룹부터 세션 아래 setup 창에서 돌고, 세션은 준비가 성공한 뒤에 뜬다.
   // 플래그 파일로 멈춰 두거나(hold) 실패하게(fail) 한다.
   const flags = setupPath.replace(/\/[^/]+$/, "");
@@ -4823,9 +4839,9 @@ async function testGroupWorktree(root: string, first: Terminal) {
     "echo SETUP_OK",
   ];
   await run(first, `printf '%s\\n' ${script.map((l) => `'${l.replace(/'/g, "'\\''")}'`).join(" ")} >> "${setupPath}"; touch "${flags}/hold" "${flags}/fail"`);
-  groupBtn.click();
+  await openGroupFromBar(groupWs);
   await waitFor("두 번째 작업그룹", () => tabCount() === before + 2, 15000);
-  check("작업그룹 추가: 탭 바 버튼으로 두 번째는 test-2", tabTitles().at(-1) === "test-2", tabTitles().join(","));
+  check("작업그룹 추가: ＋ 메뉴로 두 번째는 test-2", tabTitles().at(-1) === "test-2", tabTitles().join(","));
   const [setup] = await waitFor("setup 창", () => visiblePanes().length === 1 && visiblePanes(), 5000);
   const wait = await waitFor("기다리는 세션 창", () => paneEls().find((el) => el.querySelector(".setup-wait")), 3000);
   check(
@@ -5192,7 +5208,7 @@ async function testGroupPick(root: string, first: Terminal) {
     check("그룹 고르기: 작업그룹이 하나면 묻지 않음", !dialog() && titles() === "Test", titles());
     await removePicked();
 
-    await write(TEST_GROUPS.replace(/]}$/, `,{"id":"duo","name":"Duo","sessions":[{"name":"a"},{"name":"b"}]}]}`));
+    await write(TEST_GROUPS.replace(/]}$/, `,{"id":"duo","name":"Duo","opens":"project","output":"o/{name}","rules":"Duo {output}","sessions":[{"name":"a"},{"name":"b"}]}]}`));
     await waitFor("그룹 둘", () => devHooks.groups?.groups.length === 2, 3000);
     // 취소하면 추가하지 않는다. 기본 그룹이 먼저이고 포커스가 있다 (Enter면 지금과 같다)
     clickAdd();
@@ -5221,17 +5237,40 @@ async function testGroupPick(root: string, first: Terminal) {
     await waitFor("고른 그룹으로 열림", () => panesIn().length === 2, 5000).catch(() => {});
     check("그룹 고르기: 고른 작업그룹으로 첫 탭 (읽는 동안 다시 골라도)", titles() === "Duo" && panesIn().map(paneLabel).join(",") === "a,b", `${titles()} ${panesIn().map(paneLabel).join(",")}`);
 
-    // 탭 바 메뉴: 설정의 그룹을 골라 원본 폴더에 연다
-    ws()!.querySelector<HTMLElement>("[data-action=open-group]")!.click();
+    // 탭 바 ＋ 메뉴: 새 탭(셸), 머리글 아래 설정의 그룹들 (기본 그룹 먼저, 여는 곳 설명). 프로젝트 폴더 그룹은 원본 폴더에
+    // <id>-<n> 이름으로 연다
+    ws()!.querySelector<HTMLElement>("[data-action=create]")!.click();
     await waitFor("그룹 메뉴", contextMenu, 3000);
-    check("그룹 열기: 메뉴는 기본 그룹 먼저", menuLabels().join(",") === "Test,Duo", menuLabels().join(","));
-    await pickMenu("Test");
+    const notes = [...document.querySelectorAll(".context-menu .context-item")].map((el) => `${el.querySelector(".context-label")?.textContent}:${el.querySelector(".context-note")?.textContent ?? ""}:${el.querySelector(".context-hint")?.textContent ?? ""}`);
+    check(
+      "그룹 열기: ＋ 메뉴는 새 탭, 머리글 아래 기본 그룹 먼저, 여는 곳과 단축키",
+      menuLabels().join(",") === "New Tab (Shell),-,[Work groups],Test,Duo" && notes.join("|") === "New Tab (Shell)::⌘T|Test:new worktree:⇧⌘T|Duo:project folder:",
+      `${menuLabels().join(",")} ${notes.join("|")}`,
+    );
+    await pickMenu("Duo");
     await waitFor("새 그룹 탭", () => tabsIn(picked) === 2, 3000).catch(() => {});
     const term = await waitFor("새 그룹 탭 터미널", () => visiblePanes()[0]?.term);
     await ready(term);
     // 같은 폴더인지는 셸이 본다 (Windows의 pwd는 /c/… 꼴이라 글자로 비교하지 않는다)
     const here = (await run(term, `[ . -ef "${picked}" ] && echo HERE-SAME || pwd`)).map((l) => l.trim());
-    check("그룹 열기: 고른 그룹이 원본 폴더에 새 탭", titles() === "Duo,Test" && here.includes("HERE-SAME"), `${titles()} ${here.join("|")}`);
+    check("그룹 열기: 프로젝트 폴더 그룹은 원본 폴더에 duo-1 이름으로 새 탭", titles() === "Duo,duo-1" && here.includes("HERE-SAME"), `${titles()} ${here.join("|")}`);
+    // 결과물 폴더 (코드 리뷰 R1): 첫 탭은 origin, 메뉴로 연 탭은 duo-1. 빈 화면에서 연 탭도 첫 탭처럼 origin
+    const duoPrompts = async () => {
+      const st = JSON.parse((await invoke<string | null>("workspace_load", { project: picked })) ?? "{}");
+      return Object.values((st.sessions ?? {}) as Record<string, PaneSession>).map((x) => x.prompt ?? "").filter((p) => p.startsWith("Duo")).sort();
+    };
+    const firstPrompts = await waitAsync("첫 탭·duo-1 프롬프트", async () => ((p) => p.length === 4 && p)(await duoPrompts()), 5000).catch(() => duoPrompts());
+    check("그룹 열기: 결과물 폴더는 첫 탭 o/origin, 메뉴로 연 탭 o/duo-1", firstPrompts.join("|") === "Duo o/duo-1|Duo o/duo-1|Duo o/origin|Duo o/origin", firstPrompts.join("|"));
+    devHooks.confirm = async () => true;
+    while (tabsIn(picked) > 0) {
+      ws()!.querySelector<HTMLElement>(".tab .tab-close")!.click();
+      await sleep(300);
+    }
+    devHooks.confirm = realConfirm;
+    (await waitFor("빈 화면의 Duo", () => ws()?.querySelector<HTMLElement>(".workspace-empty [data-group=duo]"), 3000)).click();
+    await waitFor("빈 화면에서 연 탭", () => tabsIn(picked) === 1, 3000).catch(() => {});
+    const emptyPrompts = await waitAsync("빈 화면 프롬프트", async () => ((p) => p.length === 2 && p)(await duoPrompts()), 5000).catch(() => duoPrompts());
+    check("그룹 열기: 빈 화면에서 연 그룹도 결과물 폴더를 채움 (o/origin)", emptyPrompts.join("|") === "Duo o/origin|Duo o/origin", emptyPrompts.join("|"));
 
     // 지운 뒤 다시 넣으면 이전 선택을 쓰지 않는다 (그룹을 주지 않으면 기본 그룹)
     await removePicked();
@@ -5244,6 +5283,137 @@ async function testGroupPick(root: string, first: Terminal) {
     devHooks.workspaceLoad = undefined;
     devHooks.confirm = realConfirm;
     await write(TEST_GROUPS);
+    await waitFor("테스트 설정 복귀", () => devHooks.groups?.groups.length === 1, 3000);
+  }
+}
+
+// 작업그룹 종류 (docs/spec.md "작업그룹 종류"): ＋ 메뉴로 고른 그룹을 그 여는 곳에 연다. 프로젝트 폴더 그룹은 <id>-<n> 이름으로
+// 원본 폴더에 열고, 그 이름이 채팅 그룹과 결과물 폴더({output}의 {name})가 된다. 결과물 폴더를 나누지 않는 글 있는 그룹은
+// 하나만 연다 (리뷰 R1·R8). opensMany 판정은 단위로 본다
+async function testGroupKinds(root: string, first: Terminal) {
+  // (명령이 있어야 채팅에 들어간다: 그냥 셸 대신 sh)
+  const sess = (extra = "") => `{"name":"s","command":"sh"${extra}}`;
+  const g = (id: string, rest: string) => `{"id":"${id}","name":"${id.toUpperCase()}"${rest},"sessions":[${sess()}]}`;
+  const unit = [
+    opensMany({ id: "w", name: "W", sessions: [{ name: "s", command: "", args: [], resume: null, readOnly: false, shiftEnter: null, role: "x" }] }),
+    opensMany({ id: "p", name: "P", opens: "project", sessions: [{ name: "s", command: "", args: [], resume: null, readOnly: false, shiftEnter: null }] }),
+    opensMany({ id: "d", name: "D", opens: "project", output: "o/{name}", rules: "r {output}", sessions: [] }),
+    !opensMany({ id: "d", name: "D", opens: "project", rules: "r {output}", sessions: [] }),
+    !opensMany({ id: "d", name: "D", opens: "project", output: "o/fixed", rules: "r {output}", sessions: [] }),
+    !opensMany({ id: "d", name: "D", opens: "project", output: "o/{name}", rules: "r", sessions: [] }),
+  ];
+  check("작업그룹 종류: 둘째 열기 판정 (worktree·글 없음·결과물 폴더 나눔은 됨, 없음·고정·{output} 없음은 안 됨)", unit.every(Boolean), unit.join(","));
+  const prompt = promptOf({ id: "d", name: "D", output: "out/{name}", rules: "R {output}/brief.md", sessions: [] }, { name: "s", command: "", args: [], resume: null, readOnly: false, shiftEnter: null, role: "role {output}" }, 2, "d-2");
+  check("작업그룹 종류: 프롬프트의 {output}은 그 탭의 결과물 폴더", prompt === "role out/d-2\n\nR out/d-2/brief.md", prompt);
+  // 이름 번호는 열린 worktree 이름도 피한다 (코드 리뷰 R4)
+  const names = [nextInstance("d", []), nextInstance("d", [{ instance: "d-1" }]), nextInstance("d", [{ worktree: "d-1" }, { instance: "d-2" }])];
+  check("작업그룹 종류: 이름 번호는 열린 탭 이름과 worktree 이름을 피함", names.join(",") === "d-1,d-2,d-3", names.join(","));
+  // groupId가 없는 예전 탭은 그룹 이름으로 같은 그룹을 알아본다 (코드 리뷰 R2). 저장 파일에서 되살린 탭도 그렇다
+  const onceG = { id: "once", name: "ONCE", opens: "project" as const, rules: "x", sessions: [] };
+  const restored = fromSaved(JSON.stringify({ version: 1, active: 1, tabs: [{ id: 1, layout: { pane: 2 }, focus: 2, cwd: "/r", group: "ONCE" }], sessions: {} }), "/r");
+  const oldTab = restored?.tabs[0];
+  check(
+    "작업그룹 종류: groupId 없는 예전 탭도 그룹 이름으로 같은 그룹 (다른 폴더·다른 id는 아님)",
+    !!oldTab && !oldTab.groupId && isGroupTabOf(oldTab, onceG, "/r") && !isGroupTabOf({ ...oldTab, cwd: "/w" }, onceG, "/r") && !isGroupTabOf({ ...oldTab, groupId: "des" }, onceG, "/r"),
+    JSON.stringify(oldTab),
+  );
+  // 메뉴 단축키 글도 Windows 표기로 (코드 리뷰 R5)
+  check("작업그룹 종류: 메뉴 단축키 글의 Windows 표기", [keyLabels("⌘T", true), keyLabels("⇧⌘T", true), keyLabels("⌘D", true), keyLabels("⇧⌘D", true)].join(",") === "Ctrl+T,Ctrl+Shift+T,Ctrl+D,Ctrl+Shift+D");
+
+  const file = await groupsFile();
+  const content = `{"default":"test","groups":[${[
+    g("test", ""),
+    g("des", `,"opens":"project","output":"out/{name}","rules":"Rules {output}"`),
+    g("once", `,"opens":"project","rules":"Rules without output"`),
+    g("plain", `,"opens":"project"`),
+  ].join(",")}]}`;
+  await run(first, `: > "${file}.part"`);
+  for (let i = 0; i < content.length; i += 500) await run(first, `printf '%s' '${content.slice(i, i + 500)}' >> "${file}.part"`);
+  await run(first, `mv "${file}.part" "${file}"`);
+  await waitFor("종류 설정", () => devHooks.groups?.groups.length === 4, 3000);
+  const ws = () => document.querySelector<HTMLElement>(`.project-workspace[data-project="${CSS.escape(root)}"]`)!;
+  const titles = () => [...ws().querySelectorAll(".tab .tab-title")].map((el) => el.textContent ?? "");
+  const before = titles().length;
+  try {
+    for (const id of ["des", "des", "once", "plain", "plain"]) {
+      const n = titles().length;
+      await openGroupFromBar(ws(), id);
+      await waitFor(`${id} 탭`, () => titles().length === n + 1, 5000);
+    }
+    const opened = titles().slice(before);
+    check("작업그룹 종류: 프로젝트 폴더 그룹은 비어 있는 가장 작은 번호로", opened.join(",") === "des-1,des-2,once-1,plain-1,plain-2", opened.join(","));
+    // 결과물 폴더를 나누지 않는 글 있는 그룹(once)은 하나만: 메뉴에서 흐리고 이유, 눌러도 열리지 않음
+    ws().querySelector<HTMLElement>("[data-action=create]")!.click();
+    const once = await waitFor("once 항목", () => document.querySelector<HTMLElement>('.context-menu [data-menu="group:once"]'), 3000);
+    const dim = once.classList.contains("disabled") && once.title === "This group does not split its output folder, so only one can be open";
+    const desOk = !document.querySelector('.context-menu [data-menu="group:des"]')?.classList.contains("disabled");
+    once.click();
+    await sleep(300);
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    check("작업그룹 종류: 결과물 폴더를 나누지 않는 그룹은 둘째가 흐리고 눌러도 열리지 않음", dim && desOk && titles().length === before + 5, `${dim} ${once.title} ${desOk} ${titles().length}`);
+    // 결과물 폴더와 채팅 이름: 저장된 창의 프롬프트와 참여자
+    const saved = await waitAsync("저장", async () => {
+      const st = JSON.parse((await invoke<string | null>("workspace_load", { project: root })) ?? "{}");
+      return Object.values(st.sessions ?? {}).some((x) => (x as PaneSession).prompt?.includes("out/des-2")) && st;
+    }, 5000).catch(() => null);
+    const prompts = Object.values((saved?.sessions ?? {}) as Record<string, PaneSession>).map((x) => x.prompt ?? "").filter((p) => p.startsWith("Rules out/"));
+    check("작업그룹 종류: 탭마다 결과물 폴더가 다름 ({output} → out/des-1, out/des-2)", prompts.sort().join("|") === "Rules out/des-1|Rules out/des-2", prompts.join("|"));
+    const members = await waitAsync("참여자", async () => ((m) => m.includes("des-2/s") && m)(await invoke<string[]>("chat_members", { project: root })), 5000).catch(() => [] as string[]);
+    check("작업그룹 종류: 채팅 그룹 이름은 탭 이름 (des-1/s, des-2/s)", members.includes("des-1/s") && members.includes("des-2/s"), members.join(","));
+    // 세션 추가도 그 탭의 결과물 폴더로 채운다 (코드 리뷰 R1): des-1 탭에 des의 세션을 더한다
+    const des1 = [...ws().querySelectorAll<HTMLElement>(".tab")].find((el) => el.querySelector(".tab-title")?.textContent === "des-1")!;
+    des1.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    rightClick(des1);
+    await waitFor("탭 메뉴", contextMenu);
+    await pickMenu("Add Session…");
+    (await waitFor("세션 추가 창", () => document.querySelector<HTMLElement>('.add-session-dialog [data-session="des/s"]'), 3000)).click();
+    // 쓰는 세션이 이미 있어 경고가 뜬다: 그래도 더한다
+    (await waitFor("경고", () => document.querySelector<HTMLElement>(".add-session-dialog [data-action=add-anyway]"), 3000).catch(() => null))?.click();
+    await waitFor("세션 추가", () => !document.querySelector(".add-session-dialog"), 5000).catch(() => {});
+    const added = await waitAsync("더한 세션 저장", async () => {
+      const st = JSON.parse((await invoke<string | null>("workspace_load", { project: root })) ?? "{}");
+      return ((ps) => ps.length === 3 && ps)(Object.values((st.sessions ?? {}) as Record<string, PaneSession>).map((x) => x.prompt ?? "").filter((p) => p.startsWith("Rules out/")));
+    }, 5000).catch(() => [] as string[]);
+    check("작업그룹 종류: 세션 추가도 그 탭의 결과물 폴더 (des-1에 더하면 out/des-1)", added.sort().join("|") === "Rules out/des-1|Rules out/des-1|Rules out/des-2", added.join("|"));
+    // 메뉴 키보드 (코드 리뷰 R6): 열면 첫 항목에 포커스, ↓로 다음, Esc면 닫고 앞 포커스로
+    const term = visiblePanes()[0]?.term;
+    term?.focus();
+    const prev = document.activeElement;
+    ws().querySelector<HTMLElement>("[data-action=create]")!.click();
+    const first = await waitFor("메뉴 첫 항목 포커스", () => document.activeElement?.getAttribute("data-menu") === "new-tab" && document.activeElement, 3000).then(() => true, () => false);
+    const firstItem = contextMenu()?.querySelector("[data-menu]")?.getAttribute("data-menu") ?? "none";
+    document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    const second = document.activeElement?.getAttribute("data-menu");
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    const back = await waitFor("포커스 복귀", () => !contextMenu() && document.activeElement === prev, 2000).then(() => true, () => false);
+    check("작업그룹 종류: 메뉴를 키보드로 (첫 항목 포커스, ↓로 다음 항목, Esc면 앞 포커스로)", first && second === "group:test" && back, `${first} ${second} ${back} ${document.activeElement?.className} menu=${firstItem} shown=${ws().offsetParent !== null}`);
+    // worktree를 만드는 동안은 프로젝트 폴더 그룹을 열지 않는다 (재리뷰 R4: 그 이름을 아직 몰라 같은 이름을 고를 수 있었다)
+    let finish: (v: unknown) => void = () => {};
+    devHooks.groupCreate = () => new Promise((_, reject) => (finish = () => reject({ code: "io", detail: "selftest" })));
+    const n = titles().length;
+    await openGroupFromBar(ws(), "test");
+    ws().querySelector<HTMLElement>("[data-action=create]")!.click();
+    const desItem = await waitFor("des 항목", () => document.querySelector<HTMLElement>('.context-menu [data-menu="group:des"]'), 3000);
+    const waiting = desItem.classList.contains("disabled") && desItem.title === "A new worktree is being created. Try again when it is done";
+    desItem.click();
+    await sleep(300);
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    const none = titles().length === n;
+    finish(null);
+    devHooks.groupCreate = undefined;
+    await waitFor("만들기 실패 오류", () => ws().querySelector(".workspace-error[data-error=group]"), 3000).catch(() => null);
+    ws().querySelector<HTMLElement>(".workspace-error[data-error=group] .workspace-error-close")?.click();
+    ws().querySelector<HTMLElement>("[data-action=create]")!.click();
+    const after = await waitFor("des 항목", () => document.querySelector<HTMLElement>('.context-menu [data-menu="group:des"]'), 3000);
+    const enabled = !after.classList.contains("disabled");
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    check("작업그룹 종류: worktree를 만드는 동안 프로젝트 폴더 그룹은 흐리고 열리지 않으며, 끝나면 다시 열 수 있음", waiting && none && enabled, `${waiting} ${desItem.title} ${none} ${enabled}`);
+  } finally {
+    while (titles().length > before) {
+      ws().querySelectorAll<HTMLElement>(".tab")[titles().length - 1]?.querySelector<HTMLElement>(".tab-close")?.click();
+      await sleep(200);
+    }
+    await run(first, `printf '%s' '${TEST_GROUPS}' > "${file}"`);
     await waitFor("테스트 설정 복귀", () => devHooks.groups?.groups.length === 1, 3000);
   }
 }
@@ -5443,13 +5613,13 @@ async function testGroupErrorClear(root: string, first: Terminal) {
   const open = async (proj: string) => {
     await run(first, `mkdir -p '${proj}'`);
     await devHooks.addProject!(proj);
-    const btn = await waitFor(`${proj} 탭 바`, () => ws(proj)?.querySelector<HTMLElement>("[data-action=new-group]"));
+    const wsEl = await waitFor(`${proj} 탭 바`, () => ws(proj)?.querySelector("[data-action=create]") && ws(proj));
     await waitFor(`${proj} 첫 탭`, () => tabsIn(proj) === 1, 15000);
-    return btn;
+    return { click: () => openGroupFromBar(wsEl!) };
   };
   // A·B 모두 저장소가 없어 같은 문구로 실패한다
   const newA = await open(projA);
-  newA.click();
+  await newA.click();
   const errA = await waitFor("A 실패 오류", () => groupErr(projA), 15000).catch(() => "");
   const bar = ws(projA)?.querySelector(".tabbar");
   const below = !!bar && !!groupErrEl(projA) && bar.nextElementSibling === groupErrEl(projA)!.parentElement && bar.getBoundingClientRect().bottom <= groupErrEl(projA)!.getBoundingClientRect().top + 0.5;
@@ -5463,12 +5633,12 @@ async function testGroupErrorClear(root: string, first: Terminal) {
   const missing = root.replace(/\/proj$/, "/group-error-nope");
   await devHooks.addProject!(missing);
   const other = await waitFor("사이드바 오류", () => sidebarErrors().find((e) => e.includes(missing)), 5000).catch(() => "");
-  newB.click();
+  await newB.click();
   await waitFor("B 실패 오류", () => groupErr(projB) === errA, 15000).catch(() => null);
   // A를 고쳐 성공하면 A의 오류만 사라지고, B가 띄운 같은 문구의 오류와 사이드바 오류는 남는다
   await commit(`${projA}/r`);
   projectRow(projA)?.click();
-  newA.click();
+  await newA.click();
   await waitFor("A 성공", () => tabsIn(projA) === 2 && !groupErrEl(projA), 15000).catch(() => null);
   check(
     "작업그룹 오류: 다음 만들기가 성공하면 사라지고, 다른 프로젝트의 같은 문구 오류와 사이드바 오류는 남음",
@@ -5479,7 +5649,7 @@ async function testGroupErrorClear(root: string, first: Terminal) {
   projectRow(projB)?.click();
   groupErrEl(projB)?.querySelector<HTMLElement>(".workspace-error-close")?.click();
   const closed = await waitFor("닫기", () => !groupErrEl(projB) && !ws(projB)?.querySelector(".workspace-errors"), 2000).then(() => true, () => false);
-  newB.click();
+  await newB.click();
   const again = await waitFor("다시 실패", () => groupErr(projB) === errA, 15000).then(() => true, () => false);
   check("작업그룹 오류: ×로 닫고, 다시 실패하면 다시 보임", closed && again, `${closed} ${again}`);
 
@@ -5720,7 +5890,7 @@ async function testSessionRestart(root: string, first: Terminal) {
       await devHooks.addProject!(other);
       const shell = () => document.querySelector(`.project-workspace[data-project="${CSS.escape(other)}"]`) && tabCount() >= 1 && visiblePanes().length >= 1;
       if (!(await waitFor("두 번째 프로젝트", shell, 10000).then(() => true, () => false))) {
-        document.querySelector<HTMLElement>(`.project-workspace[data-project="${CSS.escape(other)}"] [data-action=new-group]`)?.click();
+        await openGroupFromBar(document.querySelector(`.project-workspace[data-project="${CSS.escape(other)}"]`)!);
         await waitFor("두 번째 프로젝트 탭", shell, 10000);
       }
       rightClick(activeTabEl()!);
@@ -5937,6 +6107,8 @@ time.sleep(60)`;
   devHooks.paneWaitClosed = () => new Promise<boolean>((r) => (finishWait = r));
   pickerEl.querySelector<HTMLElement>("[data-action=pane-restart]")?.click();
   await waitFor("기다리는 안내", () => pickerEl.querySelector("[data-restarting=waiting]"), 3000).catch(() => null);
+  // 사이드바 줄은 창 상태가 바뀐 다음 그리기에 따라온다 (Workspace onSummary → App). 남아 있으면 아래 검사가 실패한다
+  await waitFor("사이드바 기다림 지움", () => projectRow(root)?.dataset.status !== "awaiting", 2000).catch(() => null);
   const whileWaiting = {
     notice: !!pickerEl.querySelector("[data-restarting=waiting]"),
     noTerminal: !pickerEl.querySelector(".xterm"),
@@ -6664,7 +6836,7 @@ async function testChatPanel(root: string, openAdd: (how: "menu" | "tab") => Pro
 // 이름·세션)을 커밋에 붙이고, 참조가 바뀌면 다시 읽고, 커밋을 누르면 메시지와 바뀐 파일을 보인다. 채팅과 함께 쓴다.
 async function testGitGraph(root: string, first: Terminal) {
   const ws = () => document.querySelector<HTMLElement>(".project-workspace:not([style*='none'])")!;
-  const gitBtn = () => ws().querySelector<HTMLElement>("[data-action=git]")!;
+  const gitBtn = () => ({ click: async () => (await moreMenuItem(ws(), "git")).click() });
   const view = () => ws().querySelector<HTMLElement>(".tab-body:not([style*='none']) .git-graph");
   const rows = () => [...(view()?.querySelectorAll<HTMLElement>(".git-row") ?? [])];
   const row = (subject: string) => rows().find((r) => r.querySelector(".git-subject")?.lastChild?.textContent === subject);
@@ -6673,7 +6845,7 @@ async function testGitGraph(root: string, first: Terminal) {
   // 그래프 첫 읽기만 실패시킨다: 다음 확인(3초) 때 다시 읽어야 한다 (리뷰 P2)
   let graphCalls = 0;
   devHooks.gitGraphFail = () => graphCalls++ === 0;
-  gitBtn().click();
+  await gitBtn().click();
   await waitFor("Git Graph 탭", () => view() && tabCount() === before + 1, 5000);
   const retried = await waitFor("실패 뒤 다시 읽기", () => rows().length > 0 && !view()!.querySelector(".git-error"), 8000).then(() => true, () => false);
   devHooks.gitGraphFail = undefined;
@@ -6685,12 +6857,15 @@ async function testGitGraph(root: string, first: Terminal) {
   const cleared = await waitFor("오류 지움", () => !view()!.querySelector(".git-error") && printCalls >= 2, 5000).then(() => true, () => false);
   devHooks.gitFingerprintFail = undefined;
   check("Git Graph: 지문 조회 오류는 다음 조회가 성공하면 지움", shown && cleared && rows().length > 0, `${shown} ${cleared} ${printCalls}`);
-  gitBtn().click();
+  await gitBtn().click();
   await clickMenu("View", "Git Graph");
   await sleep(300);
-  const splitOff = [...ws().querySelectorAll<HTMLButtonElement>(".tabbar-btn")].filter((b) => b.disabled).length === 2;
+  const splitItems = [await moreMenuItem(ws(), "split-right"), await moreMenuItem(ws(), "split-down")];
+  const splitOff = splitItems.every((el) => el.classList.contains("disabled"));
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  await waitFor("메뉴 닫힘", () => !contextMenu(), 2000).catch(() => {});
   check(
-    "Git Graph: 탭 바 버튼·보기 메뉴로 열고, 프로젝트마다 하나 (다시 누르면 그 탭), 분할은 끔",
+    "Git Graph: ⋯ 메뉴·보기 메뉴로 열고, 프로젝트마다 하나 (다시 누르면 그 탭), 분할은 흐림",
     tabCount() === before + 1 && activeTabEl()?.querySelector(".tab-title")?.textContent === "Git Graph" && splitOff,
     `${tabCount()} ${activeTabEl()?.textContent} ${splitOff}`,
   );
@@ -6750,7 +6925,7 @@ async function testGitGraph(root: string, first: Terminal) {
   await waitFor("새 작업그룹", () => tabCount() === tabsBefore + 1 && !view(), 60000);
   const groupTab = activeTabEl()!;
   const groupName = groupTab.querySelector(".tab-title")!.textContent!;
-  gitBtn().click();
+  await gitBtn().click();
   const tagged = await waitFor("작업그룹 표시", () => rows().find((r) => chips(r, "group").includes(`${groupName} · shell`)), 8000).catch(() => undefined);
   check("Git Graph: 새 worktree 작업그룹의 탭 이름·세션을 그 worktree의 커밋에 표시", tagged === row("graph-live") && chips(tagged, "branch").includes(`ddak/${groupName}`), `${groupName} ${chips(tagged, "group")} ${chips(tagged, "branch")}`);
   // 작업그룹의 마지막 탭이라 ×를 누르면 끝내기 창이 뜬다: 탭만 닫는다
@@ -6989,7 +7164,7 @@ async function testTabScroll() {
   const active = () => tabs.querySelector(".tab.active")!;
   check("탭 스크롤: 탭 영역이 넘침", tabs.scrollWidth > tabs.clientWidth, `${tabs.scrollWidth} > ${tabs.clientWidth}`);
   check("탭 스크롤: 탭 바 전체는 스크롤되지 않음", bar.scrollWidth <= bar.clientWidth, `${bar.scrollWidth} ${bar.clientWidth}`);
-  check("탭 스크롤: 버튼 넷이 모두 보임", [...bar.querySelectorAll(".tabbar-btn")].every((b) => inside(b, bar)));
+  check("탭 스크롤: 버튼 셋(＋·⋯·채팅)이 모두 보임", [...bar.querySelectorAll(".tabbar-btn")].every((b) => inside(b, bar)));
   const diag = async () => {
     const el = active() as HTMLElement;
     return `scroll=${tabs.scrollLeft} active=${activeTabIndex()} left=${el.offsetLeft} w=${el.offsetWidth} box=${tabs.clientWidth}/${tabs.scrollWidth} ${await frameInfo()}`;
@@ -7048,14 +7223,15 @@ async function testLastExit(first: Terminal) {
     buttons.join("|"),
   );
   const btns = [...ws.querySelectorAll<HTMLButtonElement>(".tabbar-btn")];
-  // 순서: 터미널, 작업그룹, 작업그룹 열기, 분할 둘, Git Graph, 구분선, 채팅
-  const order = [...ws.querySelectorAll<HTMLElement>(".tabbar-btn, .tabbar-sep")]
-    .map((b) => (b.classList.contains("tabbar-sep") ? "|" : (b.dataset.action ?? ((b as HTMLButtonElement).disabled ? "split" : "terminal"))))
-    .join();
+  // 순서: ＋(만들기), ⋯(분할·Git Graph), 구분선, 채팅
+  const order = [...ws.querySelectorAll<HTMLElement>(".tabbar-btn, .tabbar-sep")].map((b) => (b.classList.contains("tabbar-sep") ? "|" : b.dataset.action)).join();
+  const emptySplit = [await moreMenuItem(ws, "split-right"), await moreMenuItem(ws, "split-down")].every((el) => el.classList.contains("disabled"));
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  await waitFor("메뉴 닫힘", () => !contextMenu(), 2000).catch(() => {});
   check(
-    "닫기: 빈 화면에도 탭 바 (분할 버튼만 비활성), 순서는 만드는 버튼 왼쪽·보는 버튼 오른쪽 끝",
-    btns.length === 7 && btns.map((b) => b.disabled).join() === "false,false,false,true,true,false,false" && order === "terminal,new-group,open-group,split,split,git,|,chat",
-    `${btns.map((b) => b.disabled).join()} ${order}`,
+    "닫기: 빈 화면에도 탭 바, 순서는 ＋ 왼쪽·⋯와 채팅 오른쪽 끝, ⋯의 분할은 흐림",
+    btns.length === 3 && btns.every((b) => !b.disabled) && order === "create,more,|,chat" && emptySplit,
+    `${btns.map((b) => b.disabled).join()} ${order} ${emptySplit}`,
   );
   ws.querySelector<HTMLElement>("[data-action=origin-group]")!.click();
   const term = await waitFor("다시 열기", () => visiblePanes()[0]?.term);
@@ -7228,7 +7404,12 @@ async function testCorrupt(root: string) {
 
   // 이 시나리오는 groups.json 없이 시작한다 → 기본 설정이 만들어진다 (프로젝트가 없어서 CLI는 뜨지 않는다).
   const g = await waitFor("작업그룹 기본 설정", () => devHooks.groups);
-  check("작업그룹: 파일이 없으면 기본 설정을 만듦", g.default === "dev-review" && g.groups.map((x) => x.id).join(",") === "dev-review,design,shell");
+  // shell 그룹은 두지 않는다 (＋ 메뉴의 새 탭). 여는 곳은 개발은 새 worktree, 디자인은 프로젝트 폴더(결과물 폴더 design/{name})
+  check(
+    "작업그룹: 파일이 없으면 기본 설정을 만듦 (dev-review는 worktree, design은 프로젝트 폴더·결과물 폴더)",
+    g.default === "dev-review" && g.groups.map((x) => `${x.id}:${x.opens}:${x.output ?? ""}`).join(",") === "dev-review:worktree:,design:project:design/{name}",
+    g.groups.map((x) => `${x.id}:${x.opens}:${x.output ?? ""}`).join(","),
+  );
   const [dev, reviewer] = g.groups[0].sessions;
   check(
     "작업그룹: 기본은 claude 개발 + 읽기 전용 codex 리뷰어",
@@ -7246,7 +7427,6 @@ async function testCorrupt(root: string) {
     director.command === "claude" && artist.command === "codex" && !director.readOnly && !artist.readOnly && artist.args.includes("workspace-write") && !!g.groups[1].rules,
     JSON.stringify(g.groups[1].sessions.map((x) => [x.name, x.command, x.readOnly])),
   );
-  check("작업그룹: 명령 없는 세션(셸)", g.groups[2].sessions[0].command === "" && g.groups[2].sessions[0].args.length === 0);
   // 협업 제한 창: 기본 설정에는 "고친 규약" 안내가 없다 (디자인 규약은 groups.rs DESIGN_RULES의 첫 줄로 뺀다)
   check("작업그룹: 기본 설정은 협업 제한의 고친 규약 안내 대상이 없음", fixedRuleGroups(g.groups).length === 0, fixedRuleGroups(g.groups).join(","));
 }
@@ -7397,6 +7577,7 @@ export async function runSelftest(root: string, scenario: string, only: string[]
     ["manyTerminals", () => testManyTerminals(20)],
     ["projects", () => testProjects(root, t())],
     ["groupPick", () => testGroupPick(root, t())],
+    ["groupKinds", () => testGroupKinds(root, t())],
     ["groupErrorClear", () => testGroupErrorClear(root, t())],
     ["chatFilter", () => testChatFilter(root)],
     ["chatLinks", () => testChatLinks(root)],

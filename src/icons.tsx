@@ -37,42 +37,30 @@ export const WorktreeIcon = ({ title }: { title?: string }) => (
   </Svg>
 );
 
-// 탭 바 버튼: 새 터미널 (프롬프트 >_)
-export const TerminalIcon = () => (
-  <Svg className="icon-tool">
-    <g fill="none" stroke="currentColor" strokeWidth="1.5">
-      <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="1.5" />
-      <path d="M4.5 6l2 2-2 2M8 10.5h3.5" />
-    </g>
-  </Svg>
-);
-
-// 탭 바 버튼: 작업그룹 골라 열기 (나란히 뜬 세션 창 둘)
-export const GroupIcon = () => (
-  <Svg className="icon-tool">
-    <g fill="none" stroke="currentColor" strokeWidth="1.5">
-      <rect x="1.75" y="3.25" width="5.5" height="9.5" rx="1" />
-      <rect x="8.75" y="3.25" width="5.5" height="9.5" rx="1" />
-    </g>
-  </Svg>
-);
-
-// 탭 바 버튼: 오른쪽으로 분할 / 아래로 분할 (창 안의 세로·가로 구분선)
-export const SplitIcon = ({ dir }: { dir: "row" | "col" }) => (
-  <Svg className="icon-tool">
-    <g fill="none" stroke="currentColor" strokeWidth="1.5">
-      <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="1.5" />
-      <path d={dir === "row" ? "M8 3v10" : "M2 8h12"} />
-    </g>
-  </Svg>
-);
-
 // 탭 바 버튼·Git Graph 탭: "git" 글자. 점과 갈래 모양은 작업그룹(worktree) 아이콘과 헷갈려서 글자로 둔다 (2026-10-25 시안).
 export const GitIcon = () => (
   <Svg className="icon-tool">
     <text x="8" y="11.6" textAnchor="middle" fontFamily="-apple-system, BlinkMacSystemFont, system-ui, sans-serif" fontSize="9.6" fontWeight="700" fill="currentColor">
       git
     </text>
+  </Svg>
+);
+
+// 탭 바 버튼: 만들기 (누르면 새 탭·작업그룹 메뉴)
+export const PlusIcon = () => (
+  <Svg className="icon-tool">
+    <path d="M8 3v10M3 8h10" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+  </Svg>
+);
+
+// 탭 바 버튼: 더 보기 (분할·Git Graph 메뉴)
+export const MoreIcon = () => (
+  <Svg className="icon-tool">
+    <g fill="currentColor">
+      <circle cx="3.5" cy="8" r="1.3" />
+      <circle cx="8" cy="8" r="1.3" />
+      <circle cx="12.5" cy="8" r="1.3" />
+    </g>
   </Svg>
 );
 

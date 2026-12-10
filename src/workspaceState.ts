@@ -7,7 +7,9 @@ import type { Session } from "./useGroups";
 // setup: 작업그룹 준비 스크립트가 있는 탭이면 그 상태.
 // git: Git Graph 탭 (프로젝트마다 하나, src/GitGraph.tsx). repo: 고른 저장소 이름. 터미널이 없고 layout은 자리용 창 하나.
 // doc: 문서 탭 (마크다운 파일 하나, src/DocView.tsx). path: 파일의 절대 경로. git 탭처럼 터미널이 없다.
-export type Tab = { id: number; layout: Layout; focus: number; cwd: string; group?: string; worktree?: string; name?: string; setup?: Setup; git?: GitTab; doc?: DocTab };
+// groupId: 연 작업그룹 설정의 id. instance: 프로젝트 폴더에 연 작업그룹 탭의 이름 (design-1 등, 채팅 그룹 이름과 결과물 폴더의
+// {name}. worktree 그룹은 worktree가 그 이름이고 첫 "원본" 탭은 없음)
+export type Tab = { id: number; layout: Layout; focus: number; cwd: string; group?: string; groupId?: string; worktree?: string; instance?: string; name?: string; setup?: Setup; git?: GitTab; doc?: DocTab };
 export type GitTab = { repo?: string };
 export type DocTab = { path: string };
 // 터미널 대신 보기 화면을 둔 탭 (분할·세션 추가가 없다)
@@ -111,6 +113,8 @@ function isTab(v: unknown): v is Tab {
     isString(v.cwd) &&
     isOptString(v.group) &&
     isOptString(v.worktree) &&
+    isOptString(v.groupId) &&
+    isOptString(v.instance) &&
     isOptString(v.name) &&
     (v.setup === undefined || isSetup(v.setup)) &&
     (v.git === undefined || (isObject(v.git) && isOptString(v.git.repo))) &&

@@ -353,16 +353,38 @@ Tauri 2 + React(TypeScript) + Rust. Electron은 쓰지 않는다 (무거움). �
   잘못된 정규식은 "결과 없음". 검색 입력란에 포커스가 오면 그 창이 고른 창이 된다 (분할 창의 ⌘W·⌘F가 그 창으로 간다.
   고른 창이 되어도 포커스는 입력란에 둔다). Esc나 ×로 닫으면 강조를 지우고 터미널로 포커스. 옵션이 바뀌면 강조를 지우고 다시 찾는다 (애드온은 새 옵션을 먼저 저장한 뒤
   비교해서 옵션 변경을 알아채지 못한다, 0.16.0). 좁은 창의 애드온 오류는 감싸서 무시한다 (orca).
-- 탭 바: 버튼은 아이콘. 만드는 버튼(새 터미널, 새 작업그룹, 작업그룹 열기)은 탭 바로 뒤에, 오른쪽 끝에는 분할 둘과 프로젝트를 보는 버튼
-  (Git Graph, 채팅)을 나란히 둔다. Git Graph는 탭을, 채팅은 오른쪽 패널을 열어서 둘 사이에 구분선을 둔다. 탭 영역만 가로 스크롤 (스크롤바 숨김), 버튼은 고정.
+- 탭 바: 버튼은 아이콘 셋, 여백 7px. 탭 바로 뒤에 ＋(만들기), 오른쪽 끝에 ⋯(더 보기)와 구분선 뒤 채팅. 탭 영역만 가로 스크롤
+  (스크롤바 숨김), 버튼은 고정.
+  - ＋: 누르면 메뉴만 연다. 새 탭(셸, ⌘T), 구분선, "작업그룹" 머리글 아래 설정의 그룹들(기본 그룹이 먼저, `useGroups.ts`
+    groupChoices). 그룹 항목은 여는 곳(새 worktree / 프로젝트 폴더)을 흐린 글로, 기본 그룹은 ⇧⌘T를 오른쪽에 붙이고, 고르면 그
+    그룹을 그 여는 곳에 연다 (아래 "작업그룹 종류"). 그룹 설정을 못 읽었으면 그룹 항목이 없다.
+  - ⋯: 오른쪽으로 분할(⌘D), 아래로 분할(⇧⌘D), 구분선, Git Graph. 보기 탭(문서·Git Graph)이나 탭이 없으면 분할은 흐림.
+  - 메뉴(`ContextMenu.tsx`)는 항목마다 흐린 설명, 오른쪽 단축키 글(Windows는 Ctrl 표기, `keyLabels`), 흐림(누를 수 없음, 이유는
+    툴팁), 작은 머리글을 둘 수 있다. 키보드: 열면 첫 항목에 포커스, ↑↓·Home·End로 옮기고 Enter·Space로 고른다. 고르지 않고
+    Esc로 닫으면 열기 전 포커스로 돌아간다 (`role="menu"`/`menuitem`).
   활성 탭이 바뀌거나 탭 너비가 바뀌면 활성 탭이 보이게 맞추되, 휠로 넘겨 둔 동안은 끌어오지 않는다
   (휠 여부는 wheel 뒤의 scroll로만 판단, 위치는 `getBoundingClientRect`로 재고 올림).
 - 탭 이름 바꾸기: 더블클릭 또는 오른쪽 클릭. Enter·다른 곳 클릭 확정, Esc 취소, 비우면 원래 제목. 탭 제목만 바뀐다.
 - 탭 순서: 4px 넘게 끌면 포인터가 지나간 자리로 옮긴다. 끝에 가면 그쪽으로 스크롤. 끌기는 pointerup·pointercancel·
   버튼 뗌·언마운트에서 정리한다 (탭 끌기와 구분선 끌기가 `trackPointer` 하나).
-- 작업그룹 열기 (탭 바 버튼, 메뉴): 설정의 작업그룹을 골라 원본 폴더에 그 그룹 탭을 연다 (기본 그룹이 먼저, 나머지는 설정
-  순서, `useGroups.ts` groupChoices). 새 작업그룹(worktree)과 첫 탭은 기본 그룹이다. 그룹 설정을 못 읽었으면 비활성.
-- 탭이 없을 때: 탭 바는 그대로(분할 버튼만 비활성), 가운데에 그룹마다 "프로젝트 폴더에서 <그룹> 열기"(기본 그룹이 먼저),
+- 작업그룹 종류 (`groups.json` 그룹의 `opens`·`output`·`description`, `Workspace.tsx` openGroup):
+  - 여는 곳 `opens`: `worktree`면 새 worktree 세트를 만들어(`group_create`, 접두어는 그룹 id) 연다. `project`면 원본 프로젝트
+    폴더에 `<그룹 id>-<n>` 이름으로 연다. n은 열린 탭의 이름과 worktree 이름에 없는 가장 작은 번호다 (`nextInstance`). 이
+    이름(탭의 `instance`)이 탭 제목, 채팅 그룹 이름(`des-1/역할`), 결과물 폴더의 `{name}`이 된다. 반대로 새 worktree도 열린
+    탭의 이름은 쓰지 않는다 (`group_create`의 `taken`: 그 이름의 남은 폴더도 다시 쓰지 않는다). 둘이 같은 채팅 그룹 이름이
+    되지 않게 한다. 새 worktree를 만드는 동안에는 프로젝트 폴더 그룹을 열지 않는다(＋ 메뉴에서 흐리고 이유를 보인다). 만든
+    worktree 이름은 그 탭이 나타날 때까지 이름 후보에서 뺀다 (`madeNames`).
+  - 결과물 폴더 `output`: 틀(예 `design/{name}`). 세션을 만들 때 규약·역할 글의 `{output}`을 그 탭의 결과물 폴더로 채워 프롬프트에
+    저장한다 (`useGroups.ts` promptOf). `{name}`은 그 탭의 이름이다: worktree 이름, 프로젝트 폴더 그룹의 이름, 첫 탭과 빈
+    화면에서 연 탭은 `origin`. 세션 추가도 더할 탭의 이름으로 채운다.
+  - 같은 프로젝트 폴더 그룹을 둘째로 여는 것 (`opensMany`): 규약이나 역할 글이 있는 그룹은 결과물 폴더가 탭마다 나뉠 때만
+    (output이 비어 있지 않고 `{name}`을 품으며 글에 `{output}`이 있음). 아니면 ＋ 메뉴에서 흐리고 이유를 보이며 열지 않는다. 글이
+    없는 그룹(예전 설정의 shell 등)은 몇 개든. 이미 열린 같은 그룹은 원본 폴더의 탭 중 `groupId`가 같은 것으로 보고, `groupId`가
+    없는 예전 탭은 그룹 이름으로 본다 (`isGroupTabOf`).
+  - ⇧⌘T(새 작업그룹)·세션 추가의 "새 작업그룹"·빈 화면의 새 작업그룹은 기본 그룹을 그 여는 곳에 연다. 첫 탭("원본")은 여는 곳과
+    상관없이 원본 폴더에 기본 그룹(또는 프로젝트를 추가할 때 고른 그룹)이다.
+  - 탭에 연 그룹의 id(`groupId`)를 저장한다.
+- 탭이 없을 때: 탭 바는 그대로, 가운데에 그룹마다 "프로젝트 폴더에서 <그룹> 열기"(첫 탭과 같이 원본 폴더, 기본 그룹이 먼저),
   새 작업그룹, 새 터미널. 그룹 설정을 못 읽었으면 그룹 버튼은 없다.
 - 작업그룹 세션 창 위에 역할 이름과 "읽기 전용" 표시. 이 이름 줄은 창 폭 전체에 다른 배경(`--sidebar-bg`)과 아래 경계선을
   둬서 터미널 화면과 구분한다. 탭마다 폴더(cwd)가 있고 그 탭의 분할 창도 그 폴더에서 열린다.
@@ -378,7 +400,7 @@ Tauri 2 + React(TypeScript) + Rust. Electron은 쓰지 않는다 (무거움). �
 
 ### Git Graph
 
-- 프로젝트마다 Git Graph 탭 하나 (`GitGraph.tsx`, `git.rs`). 탭 바의 그래프 버튼이나 보기 메뉴 "Git Graph"로 연다
+- 프로젝트마다 Git Graph 탭 하나 (`GitGraph.tsx`, `git.rs`). 탭 바 ⋯ 메뉴의 "Git Graph"나 보기 메뉴 "Git Graph"로 연다
   (단축키 없음). 이미 있으면 그 탭으로 간다. 터미널 탭과 같이 닫기·이름 바꾸기·순서·저장이 되고, 분할과 세션 추가는 없다.
   고른 저장소도 저장한다.
 - 위에서 프로젝트의 저장소를 고른다 (기본은 첫 저장소). 읽기 전용이다.
@@ -536,10 +558,15 @@ Tauri 2 + React(TypeScript) + Rust. Electron은 쓰지 않는다 (무거움). �
   - 프롬프트는 세션을 만들 때 정해 그 창의 세션과 함께 저장한다 (`PaneSession.prompt`). 처음·복원·fallback에 같은 값을 쓰고,
     설정을 고쳐도 이미 연 창은 그대로다. 다른 그룹의 세션을 지금 탭에 더하면 그 세션이 든 그룹의 규약을 쓴다.
   - 프론트는 자리표시자를 바꾸지 않고 값(`vars`: session, prompt)을 `pty_spawn`에 넘긴다 (`workspaceState.ts` commandOf).
-- 기본 설정의 그룹: `dev-review`(기본), `design`, `shell`. `dev-review` = claude(`--session-id {session}`, `--append-system-prompt {prompt}`, `--settings`의 권한 확인 훅,
+- 기본 설정의 그룹: `dev-review`(기본, `opens: worktree`), `design`(`opens: project`, `output: design/{name}`). 셸 탭은 ＋ 메뉴의
+  새 탭이라 shell 그룹은 두지 않는다 (예전 파일의 shell 그룹은 그대로 읽힌다). 이미 있는 파일에 `opens`가 없으면 읽을 때 id가
+  `design`·`shell`이면 `project`, 그 밖은 `worktree`. 디자인 규약과 두 세션의 역할(director·artist)이 모두 예전 기본 글(경로가
+  `design/`에 고정) 그대로이고 `output`이 없으면 읽을 때 새 기본 글(경로가 `{output}/` 아래)과 `output: design/{name}`으로 바꾼다
+  (파일은 고치지 않음). 규약이든 역할이든 하나라도 고쳤거나 세션을 빼거나 더했으면 그대로다. 검증: `opens`는 worktree·project만(`badOpens`), `orchestration: true`는 하나만(`duplicateOrchestration`).
+  `dev-review` = claude(`--session-id {session}`, `--append-system-prompt {prompt}`, `--settings`의 권한 확인 훅,
   대화 ID 훅과 차례 훅, 복원은 `--resume {session}`)
   + codex(`-s read-only`, `-c developer_instructions={prompt:toml}`, `-c check_for_update_on_startup=false`, readOnly, 복원은
-  `resume {thread}`와 같은 옵션), `shell` = 셸 하나. codex 업데이트 안내를 끄는 이유: 안내에서 업데이트하면 codex가 끝나고, 그
+  `resume {thread}`와 같은 옵션). codex 업데이트 안내를 끄는 이유: 안내에서 업데이트하면 codex가 끝나고, 그
   창에서 손으로 다시 띄우면 ddak이 준 인자(채팅 주소 등)가 빠진다. 업데이트는 ddak 밖에서 (`brew upgrade --cask codex`).
   이 옵션이 있어도 안내가 뜬 적이 있다 (2026-12-06, 원인은 확인하지 못함). 안내에서 업데이트하면 자동으로 다시 띄운다
   (아래 "세션 다시 시작").
@@ -631,16 +658,18 @@ Tauri 2 + React(TypeScript) + Rust. Electron은 쓰지 않는다 (무거움). �
 3. 멘션은 전체 이름(`origin/director`)으로. 역할 이름만으로는 아무도 받지 못한다 (멘션은 전체 이름만 맞춘다). 요청한 쪽의
    전체 이름을 기억해 그 이름으로 답한다.
 4. 요청: 항목마다 ID(A1, A2…)와 쓰임·크기·스타일·참고·장수.
-5. 시안은 덮어쓰지 않고 판마다 새 이름(`design/drafts/A1/v2-1.png`). 시트 `design/drafts/A1.md`에 지금 판을 리비전 제목과
+경로의 `{output}`은 그 탭의 결과물 폴더(`design/<탭 이름>`, 예 `design/design-1`)다. 디자인 그룹을 여럿 열어도 서로 다른 폴더에 쓴다.
+
+5. 시안은 덮어쓰지 않고 판마다 새 이름(`{output}/drafts/A1/v2-1.png`). 시트 `{output}/drafts/A1.md`에 지금 판을 리비전 제목과
    함께 넣고, 확인 요청에 리비전을 적는다. 미리 보기 탭은 문서 글이 바뀔 때만 그림을 다시 읽어서, 같은 이름을 덮어쓰면 이전
    그림이 보인다.
-6. 사용자가 리비전을 짚어 확정한 것만 `design/assets/`에 리비전이 든 이름으로 복사하고 (요청 ID, 리비전, 파일) 목록을 요청한
+6. 사용자가 리비전을 짚어 확정한 것만 `{output}/assets/`에 리비전이 든 이름으로 복사하고 (요청 ID, 리비전, 파일) 목록을 요청한
    director에게 보낸다. 확정 파일은 덮어쓰지 않는다.
-7. director는 확정 리소스로만 최종 결과물을 만들고, `design/brief.md`에 스토리·요청·상태를 적는다.
+7. director는 확정 리소스로만 최종 결과물을 만들고, `{output}/brief.md`에 스토리·요청·상태를 적는다.
 8. 프로젝트에 다른 폴더·이름 약속이 있으면 그것을 따른다. 다시 띄운 뒤에는 채팅·brief·참여자 이름을 다시 확인한다 (artist가
    채팅 도구를 부르기 전이면 `--last`라 같은 폴더의 다른 codex 대화를 이어 갈 수 있다).
 
-- 원본 폴더에서 여는 것을 기준으로 한다. worktree 작업그룹에서는 저장소 아닌 맨 위 항목(`design/` 등)이 원본으로 링크되어
+- 프로젝트 폴더에서 연다 (`opens: project`). worktree 작업그룹에서는 저장소 아닌 맨 위 항목(`design/` 등)이 원본으로 링크되어
   artist가 쓰는 실제 위치가 작업 폴더 밖이 된다. codex 샌드박스가 막을 수 있다 (권한은 넓히지 않는다).
 
 #### 자동 깨우기 제한 (`chat.rs` wake_limit)

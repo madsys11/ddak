@@ -28,6 +28,8 @@ const GROUP_ERRORS: Record<string, MessageKey> = {
   emptyGroup: "groups.error.emptyGroup",
   emptyName: "groups.error.emptyName",
   unknownDefault: "groups.error.unknownDefault",
+  badOpens: "groups.error.badOpens",
+  duplicateOrchestration: "groups.error.duplicateOrchestration",
 };
 
 function App() {

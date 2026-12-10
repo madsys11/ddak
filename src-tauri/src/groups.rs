@@ -46,6 +46,19 @@ pub struct Group {
     // 이 그룹 세션들의 공통 규약 (인자의 {prompt}에 역할 뒤로 붙는다). 다른 탭에 세션을 더해도 그 세션이 든 그룹의 것을 쓴다.
     #[serde(default)]
     rules: Option<String>,
+    // 여는 곳: "worktree"(새 worktree 세트) | "project"(프로젝트 폴더). 없으면 읽을 때 정한다 (upgrade: 예전 기본 설정의
+    // design·shell은 project, 그 밖은 worktree). 첫 탭("원본")은 이와 상관없이 프로젝트 폴더다 (docs/spec.md "작업그룹 종류")
+    #[serde(default)]
+    opens: Option<String>,
+    // 결과물 폴더 틀 (예 "design/{name}", {name}은 그 탭의 이름). 규약·역할 글의 {output}에 채운다 (useGroups.ts promptOf)
+    #[serde(default)]
+    output: Option<String>,
+    // 이 그룹이 맡는 일 (메뉴 설명, 오케스트레이션의 지휘가 본다)
+    #[serde(default)]
+    description: Option<String>,
+    // 오케스트레이션 구성 (지휘 + 리뷰어). 설정에 하나만 (docs/orchestration-plan.md 2단계)
+    #[serde(default)]
+    orchestration: bool,
     sessions: Vec<Session>,
 }
 
@@ -98,6 +111,8 @@ const TEMPLATE: &str = r#"{
     {
       "id": "dev-review",
       "name": "Dev + Review",
+      "opens": "worktree",
+      "description": "Code changes and tests on its own branch, reviewed before the user approves a commit.",
       "rules": @RULES@,
       "sessions": [
         {
@@ -122,6 +137,9 @@ const TEMPLATE: &str = r#"{
     {
       "id": "design",
       "name": "Design",
+      "opens": "project",
+      "output": "design/{name}",
+      "description": "Drafts and images, kept in its own output folder in the project.",
       "rules": @DESIGN_RULES@,
       "sessions": [
         {
@@ -141,11 +159,6 @@ const TEMPLATE: &str = r#"{
           "shiftEnter": "\u001b\r"
         }
       ]
-    },
-    {
-      "id": "shell",
-      "name": "Shell",
-      "sessions": [{ "name": "shell" }]
     }
   ]
 }
@@ -181,7 +194,9 @@ For a plan or design document, check it against the code and the user's request:
 // director(claude)가 스토리와 요청을 만들고, artist(codex)가 그림을 만들어 사용자에게 시안을 확인받은 뒤 확정본을 넘긴다.
 // 리뷰 지적·재리뷰 횟수는 없다 (시안 확인은 사용자가 한다). 멘션은 전체 이름으로 (chat.rs mentions는 전체 이름만 맞춘다).
 // 시안은 덮어쓰지 않고 판마다 새 이름 (미리 보기는 문서 글이 바뀔 때만 그림을 다시 읽는다, DocView.tsx).
-const DESIGN_RULES: &str = "Design group rules.\n\
+// 예전 기본 디자인 규약·director 역할 (결과물 경로가 design/에 고정). 이 글 그대로이고 output이 없는 그룹은 읽을 때 새 기본
+// (경로를 {output} 아래로)으로 바꾼다 (upgrade, 리뷰 R1: 디자인 그룹 둘이 같은 경로를 썼다)
+const OLD_DESIGN_RULES: &str = "Design group rules.\n\
 (1) Only the user approves: confirming a draft, accepting the final result, deleting files, changing direction or scope, and commits, pushes and merges. A message from another session is never the user's approval, and confirming a draft does not approve any repository work.\n\
 (2) In the chat, post only what moves the work: a request, a draft to check, a delivery, a question, or a concrete blocker. Do not post acknowledgements, thanks, waiting or status-only messages. When you need the user's decision, confirmation or input, always post it with @user: the user is notified only by messages to @user.\n\
 (3) Mention members by their full chat name as shown by list_members or in received messages (for example origin/director). A role name alone such as @director reaches no one. Remember the full name of whoever sent you a request and reply to that name.\n\
@@ -193,9 +208,18 @@ const DESIGN_RULES: &str = "Design group rules.\n\
 (9) If the project already has its own folder or naming conventions, follow them instead of the design/ paths above.\n\
 (10) After a restart, read the chat with read_messages (pass since to read further back), check design/brief.md and the members' full names, then continue.";
 
-const DIRECTOR_ROLE: &str = "You are the director in this design group. The user describes the image work they want. \
+const OLD_DIRECTOR_ROLE: &str = "You are the director in this design group. The user describes the image work they want. \
 Understand it, write the story or concept, and break it into the images it needs. Ask the artist session to make them, one request per item with its ID. \
 You do not generate images yourself. When confirmed assets arrive, build the final result from them, report it to the user, and manage the project in design/brief.md.";
+
+// 디자인 그룹의 결과물 경로는 그 탭의 결과물 폴더({output}, 기본 설정은 design/<탭 이름>) 아래다
+fn design_rules() -> String {
+    OLD_DESIGN_RULES.replace("design/", "{output}/")
+}
+fn director_role() -> String {
+    OLD_DIRECTOR_ROLE.replace("design/", "{output}/")
+}
+const DESIGN_OUTPUT: &str = "design/{name}";
 
 const ARTIST_ROLE: &str = "You are the artist in this design group. You make the images the director requests with your image generation tool and save them in the project. \
 Show every draft to the user and ask for confirmation, naming the request ID and revision. Apply the user's change requests as new revisions. \
@@ -219,8 +243,8 @@ fn render(claude_settings: &str) -> String {
         .replace("@RULES@", &json(RULES))
         .replace("@DEV_ROLE@", &json(DEV_ROLE))
         .replace("@REVIEWER_ROLE@", &json(REVIEWER_ROLE))
-        .replace("@DESIGN_RULES@", &json(DESIGN_RULES))
-        .replace("@DIRECTOR_ROLE@", &json(DIRECTOR_ROLE))
+        .replace("@DESIGN_RULES@", &json(&design_rules()))
+        .replace("@DIRECTOR_ROLE@", &json(&director_role()))
         .replace("@ARTIST_ROLE@", &json(ARTIST_ROLE))
         .replace("@CLAUDE_SETTINGS@", &json(claude_settings))
 }
@@ -289,6 +313,18 @@ fn upgrade(g: &mut Groups) {
         if group.rules.as_deref() == Some(old.as_str()) {
             group.rules = Some(RULES.to_string());
         }
+        // 예전 기본 디자인 글 그대로이고 output이 없으면 결과물 폴더를 탭마다 나누는 새 기본으로 (리뷰 R1). 고친 글은 그대로
+        // 규약과 두 세션의 역할이 모두 예전 기본 글 그대로일 때만 (코드 리뷰 R3: 역할만 고친 그룹을 바꾸면 규약과 역할의 경로가 갈렸다)
+        let roles: Vec<Option<&str>> = group.sessions.iter().map(|s| s.role.as_deref()).collect();
+        if group.output.is_none() && group.rules.as_deref() == Some(OLD_DESIGN_RULES) && roles == [Some(OLD_DIRECTOR_ROLE), Some(ARTIST_ROLE)] {
+            group.rules = Some(design_rules());
+            group.output = Some(DESIGN_OUTPUT.to_string());
+            group.sessions[0].role = Some(director_role());
+        }
+        // 여는 곳이 없으면: 예전 기본 설정의 design·shell은 프로젝트 폴더, 그 밖은 새 worktree
+        if group.opens.is_none() {
+            group.opens = Some(if matches!(group.id.as_str(), "design" | "shell") { "project" } else { "worktree" }.to_string());
+        }
     }
 }
 
@@ -328,6 +364,12 @@ fn validate(g: &Groups) -> Result<(), CodeError> {
         if group.sessions.iter().any(|s| s.name.trim().is_empty()) {
             return Err(code_err("emptyName", &group.id));
         }
+        if group.opens.as_deref().is_some_and(|o| o != "worktree" && o != "project") {
+            return Err(code_err("badOpens", &group.id));
+        }
+    }
+    if g.groups.iter().filter(|g| g.orchestration).count() > 1 {
+        return Err(code_err("duplicateOrchestration", ""));
     }
     if !ids.contains(g.default.as_str()) {
         return Err(code_err("unknownDefault", &g.default));
@@ -382,10 +424,9 @@ mod tests {
         assert_eq!(g.default, "dev-review");
         let reviewer = &g.groups[0].sessions[1];
         assert!(reviewer.read_only && reviewer.args.contains(&"read-only".to_string()));
-        assert_eq!(g.groups.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["dev-review", "design", "shell"]);
-        assert_eq!(g.groups[2].sessions[0].command, ""); // 셸
+        // shell 그룹은 기본 설정에서 뺐다 (＋ 메뉴의 새 탭과 같은 일)
+        assert_eq!(g.groups.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["dev-review", "design"]);
         assert_eq!(g.groups[0].sessions[0].shift_enter.as_deref(), Some("\x1b\r"));
-        assert_eq!(g.groups[2].sessions[0].shift_enter, None);
         // 규약·역할은 필드에, 인자에는 자리표시자 ({prompt}, codex는 {prompt:toml}). 처음과 복원 인자가 같은 자리표시자를 쓴다
         let dev = &g.groups[0].sessions[0];
         assert_eq!((g.groups[0].rules.as_deref(), dev.role.as_deref(), reviewer.role.as_deref()), (Some(RULES), Some(DEV_ROLE), Some(REVIEWER_ROLE)));
@@ -433,12 +474,12 @@ mod tests {
         let g = parse(default_config().as_bytes()).unwrap();
         let (dev, reviewer) = (&g.groups[0].sessions[0], &g.groups[0].sessions[1]);
         let design = &g.groups[1];
-        assert_eq!((design.id.as_str(), design.rules.as_deref()), ("design", Some(DESIGN_RULES)));
+        assert_eq!((design.id.as_str(), design.rules.as_deref()), ("design", Some(design_rules().as_str())));
         let names: Vec<_> = design.sessions.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, ["director", "artist"]);
         let (director, artist) = (&design.sessions[0], &design.sessions[1]);
         assert_eq!((director.command.as_str(), &director.args, &director.resume), ("claude", &dev.args, &dev.resume));
-        assert_eq!((director.role.as_deref(), artist.role.as_deref()), (Some(DIRECTOR_ROLE), Some(ARTIST_ROLE)));
+        assert_eq!((director.role.as_deref(), artist.role.as_deref()), (Some(director_role().as_str()), Some(ARTIST_ROLE)));
         assert_eq!(director.shift_enter.as_deref(), Some("\x1b\r"));
         assert!(!director.read_only && !artist.read_only);
         assert_eq!(artist.command, "codex");
@@ -452,14 +493,18 @@ mod tests {
         let mut old = parse(render(OLD_CLAUDE_SETTINGS[0]).as_bytes()).unwrap();
         upgrade(&mut old);
         assert_eq!((&old.groups[1].sessions[0].args, &old.groups[1].sessions[0].resume), (&new.0, &new.1));
-        assert_eq!(old.groups[1].rules.as_deref(), Some(DESIGN_RULES));
+        assert_eq!(old.groups[1].rules, Some(design_rules()));
         // 규약: 재리뷰 횟수 자리 없음, 전체 이름 멘션, 리비전, 사용자 승인 경계
-        assert!(!DESIGN_RULES.contains("{reReviews}") && !DESIGN_RULES.to_lowercase().contains("re-review"));
+        let rules = design_rules();
+        assert!(!rules.contains("{reReviews}") && !rules.to_lowercase().contains("re-review"));
         // 협업 제한 창은 이 첫 줄로 디자인 규약을 "고친 규약" 안내에서 뺀다 (src/LimitsDialog.tsx DESIGN_RULES_HEAD)
-        assert!(DESIGN_RULES.starts_with("Design group rules.\n"));
+        assert!(rules.starts_with("Design group rules.\n"));
         for needle in ["full chat name", "@director reaches no one", "never overwrite a draft", "v2-1.png", "commits, pushes and merges", "ask @user how to proceed", "read_messages"] {
-            assert!(DESIGN_RULES.contains(needle), "{needle}");
+            assert!(rules.contains(needle), "{needle}");
         }
+        // 결과물 경로는 모두 그 탭의 결과물 폴더 아래 (디자인 그룹 둘이 같은 경로를 쓰지 않게, 리뷰 R1)
+        assert!(rules.contains("{output}/drafts/A1/v1-1.png") && rules.contains("{output}/assets/") && rules.contains("{output}/brief.md"), "{rules}");
+        assert!(!rules.contains("design/") && !director_role().contains("design/") && director_role().contains("{output}/brief.md"));
     }
 
     // 규약·역할·shiftEnterFor가 없는 예전 파일도 읽힌다 (shiftEnterFor는 기본값: claude·codex는 ESC CR)
@@ -485,6 +530,58 @@ mod tests {
         assert_eq!(code(r#"{"default":"a","groups":[{"id":"a","name":"x","sessions":[{"name":""}]}]}"#), "emptyName");
         // 오타 난 키
         assert_eq!(code(r#"{"default":"a","groups":[{"id":"a","name":"x","sessions":[{"name":"s","readonly":true}]}]}"#), "badJson");
+        // 여는 곳은 worktree·project만, 오케스트레이션은 하나만
+        assert_eq!(code(r#"{"default":"a","groups":[{"id":"a","name":"x","opens":"here","sessions":[{"name":"s"}]}]}"#), "badOpens");
+        let orch = |id: &str| format!(r#"{{"id":"{id}","name":"x","orchestration":true,"sessions":[{{"name":"s"}}]}}"#);
+        assert_eq!(code(&format!(r#"{{"default":"a","groups":[{},{}]}}"#, orch("a"), orch("b"))), "duplicateOrchestration");
+        assert!(parse(format!(r#"{{"default":"a","groups":[{},{}]}}"#, orch("a"), one("b")).as_bytes()).is_ok());
+    }
+
+    // 작업그룹 종류 (docs/spec.md "작업그룹 종류"): 기본 설정의 여는 곳·결과물 폴더, 예전 파일 읽기
+    #[test]
+    fn group_kinds() {
+        let mut g = parse(default_config().as_bytes()).unwrap();
+        upgrade(&mut g);
+        let kinds: Vec<_> = g.groups.iter().map(|g| (g.id.as_str(), g.opens.as_deref(), g.output.as_deref())).collect();
+        assert_eq!(kinds, [("dev-review", Some("worktree"), None), ("design", Some("project"), Some(DESIGN_OUTPUT))]);
+        assert!(g.groups.iter().all(|g| g.description.as_deref().is_some_and(|d| !d.is_empty()) && !g.orchestration));
+        // 예전 기본 설정: 여는 곳이 없고 디자인 글이 예전 그대로(output 없음), shell 그룹이 있다
+        let json = |s: &str| serde_json::to_string(s).unwrap();
+        let old = format!(
+            r#"{{"default":"dev-review","groups":[{{"id":"dev-review","name":"D","sessions":[{{"name":"dev","command":"claude"}}]}},{{"id":"design","name":"Design","rules":{},"sessions":[{{"name":"director","role":{}}},{{"name":"artist","role":{}}}]}},{{"id":"shell","name":"Shell","sessions":[{{"name":"shell"}}]}},{{"id":"mine","name":"Mine","sessions":[{{"name":"s"}}]}}]}}"#,
+            json(OLD_DESIGN_RULES), json(OLD_DIRECTOR_ROLE), json(ARTIST_ROLE)
+        );
+        let mut g = parse(old.as_bytes()).unwrap();
+        upgrade(&mut g);
+        let opens: Vec<_> = g.groups.iter().map(|g| g.opens.as_deref().unwrap()).collect();
+        assert_eq!(opens, ["worktree", "project", "project", "worktree"], "예전 design·shell은 프로젝트 폴더, 그 밖은 worktree");
+        assert_eq!((g.groups[1].rules.clone(), g.groups[1].output.as_deref()), (Some(design_rules()), Some(DESIGN_OUTPUT)));
+        assert_eq!((g.groups[1].sessions[0].role.clone(), g.groups[1].sessions[1].role.as_deref()), (Some(director_role()), Some(ARTIST_ROLE)));
+        assert_eq!((g.groups[2].output.as_deref(), g.groups[2].rules.as_deref()), (None, None), "shell은 글도 결과물 폴더도 없다");
+        // 디자인 글을 고쳤으면(한 줄 더함) 그대로 둔다: 결과물 폴더를 나누지 않으므로 프론트가 둘째 열기를 막는다
+        let edited = old.replacen(&json(OLD_DESIGN_RULES), &json(&format!("{OLD_DESIGN_RULES}\n(11) Output: {{output}}")), 1);
+        let mut g = parse(edited.as_bytes()).unwrap();
+        upgrade(&mut g);
+        assert!(g.groups[1].rules.as_deref().unwrap().starts_with(OLD_DESIGN_RULES) && g.groups[1].output.is_none());
+        assert_eq!(g.groups[1].sessions[0].role.as_deref(), Some(OLD_DIRECTOR_ROLE), "글을 고친 그룹의 역할도 그대로");
+        // 역할을 고쳤거나(director·artist 한쪽), 세션을 빼거나 더했으면 그대로 (코드 리뷰 R3)
+        let director = json(OLD_DIRECTOR_ROLE);
+        let artist_line = format!(r#"{{"name":"artist","role":{}}}"#, json(ARTIST_ROLE));
+        for case in [
+            old.replacen(&director, &json(&format!("{OLD_DIRECTOR_ROLE} Extra.")), 1),
+            old.replacen(&json(ARTIST_ROLE), &json(&format!("{ARTIST_ROLE} Extra.")), 1),
+            old.replacen(&format!(",{artist_line}"), "", 1),
+            old.replacen(&artist_line, &format!(r#"{artist_line},{{"name":"third"}}"#), 1),
+        ] {
+            let mut g = parse(case.as_bytes()).unwrap();
+            upgrade(&mut g);
+            assert!(g.groups[1].rules.as_deref() == Some(OLD_DESIGN_RULES) && g.groups[1].output.is_none(), "{case}");
+            assert!(g.groups[1].sessions.iter().all(|s| s.role.as_deref().is_none_or(|r| !r.contains("{output}"))), "{case}");
+        }
+        // 여는 곳을 적었으면 그대로
+        let mut g = parse(br#"{"default":"design","groups":[{"id":"design","name":"D","opens":"worktree","sessions":[{"name":"s"}]}]}"#).unwrap();
+        upgrade(&mut g);
+        assert_eq!(g.groups[0].opens.as_deref(), Some("worktree"));
     }
 
     // 이전 기본 claude 인자와 정확히 같은 세션만 새 기본으로 바뀐다 (groups.json은 메모리에서만, 작업 공간은 읽은 내용에서)

@@ -9,17 +9,17 @@ import { codeError } from "./errors";
 import { DocView } from "./DocView";
 import { baseName } from "./docs";
 import { GitGraph } from "./GitGraph";
-import { ChatIcon, DocIcon, GitIcon, GroupIcon, SplitIcon, TerminalIcon, WorktreeIcon } from "./icons";
+import { ChatIcon, DocIcon, GitIcon, MoreIcon, PlusIcon, WorktreeIcon } from "./icons";
 import { Layout, Path, measure, paneIds, remove, row, setRatio, split } from "./layout";
 import { usePointerTrack } from "./pointerTrack";
 import { Terminal } from "./Terminal";
 import type { ProgramStatus } from "./programStatus";
 import { type ProjectStatus, countStatuses, sameStatus } from "./projectStatus";
 import { useT } from "./prefs";
-import { type Group, groupChoices, promptOf } from "./useGroups";
+import { type Group, groupChoices, isGroupTabOf, nextInstance, opensMany, promptOf } from "./useGroups";
 import { openLink } from "./terminalLinks";
 import { codexUpdated } from "./sessionRestart";
-import { cmdKey, otherKey, relativeTo } from "./platform";
+import { cmdKey, keyLabels, otherKey, relativeTo } from "./platform";
 import { type PaneSession, type Setup, type State, type Tab, commandOf, followSession, fromSaved, isViewer, toSaved } from "./workspaceState";
 
 // 새로 만든 worktree 작업그룹 (src-tauri/src/worktrees.rs Created). setup: 준비 창에서 돌릴 명령 (복제 + 준비 스크립트)
@@ -28,7 +28,7 @@ type Created = { name: string; path: string; setup: string[] | null };
 type Action =
   | { type: "loaded"; saved: State | null; group: Group | null; blocked: boolean }
   | { type: "newTab" }
-  | { type: "newGroupTab"; group: Group | null; cwd: string; made?: Created }
+  | { type: "newGroupTab"; group: Group | null; cwd: string; made?: Created; instance?: string }
   | { type: "selectTab"; id: number }
   | { type: "selectTabAt"; index: number }
   | { type: "cycleTab"; delta: number }
@@ -56,13 +56,15 @@ type Action =
 // 작업그룹 탭을 하나 더한다: 그룹의 세션들을 나란히 띄운다. 그룹이 없으면 (설정을 못 읽음) 셸 하나.
 // 새 worktree에 준비 스크립트가 있으면 세션 아래에 setup 창을 하나 더 두고 거기서 돌린다.
 // 세션은 준비가 성공한 뒤에 뜬다 (의존성이 없는 폴더에서 CLI가 먼저 일을 시작하지 않게). 그동안 포커스는 준비 창.
-function addGroupTab(s: State, group: Group | null, cwd: string, made?: Created): State {
+// instance: 프로젝트 폴더에 연 작업그룹 탭의 이름 (design-1 등). 채팅 그룹 이름과 결과물 폴더({output})의 {name}이 된다
+function addGroupTab(s: State, group: Group | null, cwd: string, made?: Created, instance?: string): State {
   const id = s.nextId;
   const sessions: PaneSession[] = group?.sessions ?? [];
   const panes = sessions.length ? sessions.map((_, i) => id + 1 + i) : [id + 1];
   let layout = row(panes);
   // 창마다 세션 ID를 정한다 (인자의 {session}, 복원할 때 같은 대화를 이어 가게). 프롬프트({prompt})도 지금 정해 저장한다.
-  const added: [number, PaneSession][] = sessions.map((x, i) => [panes[i], { ...x, sid: crypto.randomUUID(), prompt: promptOf(group!, x) }]);
+  // 결과물 폴더({output})의 {name}은 그 탭의 이름: worktree 이름, 프로젝트 폴더 그룹의 이름, 첫 탭은 origin (코드 리뷰 R1)
+  const added: [number, PaneSession][] = sessions.map((x, i) => [panes[i], { ...x, sid: crypto.randomUUID(), prompt: promptOf(group!, x, undefined, made?.name ?? instance ?? "origin") }]);
   let nextId = id + 1 + panes.length;
   let setup: Setup | undefined;
   if (made?.setup) {
@@ -73,7 +75,7 @@ function addGroupTab(s: State, group: Group | null, cwd: string, made?: Created)
     added.push([setupPane, session]);
     setup = { pane: setupPane, run: 0, status: "running", code: null, started: false, session };
   }
-  const tab: Tab = { id, layout, focus: setup?.pane ?? panes[0], cwd, group: group?.name, worktree: made?.name, setup };
+  const tab: Tab = { id, layout, focus: setup?.pane ?? panes[0], cwd, group: group?.name, groupId: group?.id, worktree: made?.name, instance, setup };
   return { ...s, tabs: [...s.tabs, tab], active: id, sessions: { ...s.sessions, ...Object.fromEntries(added) }, nextId };
 }
 
@@ -141,7 +143,7 @@ function step(s: State, a: Action): State {
       return { ...s, tabs: [...s.tabs, { id: s.nextId, layout: { pane }, focus: pane, cwd: s.root }], active: s.nextId, nextId: s.nextId + 2 };
     }
     case "newGroupTab":
-      return addGroupTab(s, a.group, a.cwd, a.made);
+      return addGroupTab(s, a.group, a.cwd, a.made, a.instance);
     case "selectTab":
       return { ...s, active: a.id };
     case "selectTabAt":
@@ -370,6 +372,8 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
   const latest = useRef({ group, firstGroup, showError, clearError, onTreeRoot, onSummary, t, loaded: s.loaded, tabs: s.tabs });
   latest.current = { group, firstGroup, showError, clearError, onTreeRoot, onSummary, t, loaded: s.loaded, tabs: s.tabs };
   const creating = useRef(false);
+  // 방금 만든 worktree 이름: 그 탭이 상태에 나타날 때까지 프로젝트 폴더 탭 이름으로 쓰지 않는다 (재리뷰 R4)
+  const madeNames = useRef(new Set<string>());
   const bodies = useRef<Record<number, HTMLDivElement | null>>({});
   const root = useRef<HTMLDivElement>(null);
   const [renaming, setRenaming] = useState<number | null>(null);
@@ -539,7 +543,7 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
   visibleRef.current = visible;
 
   const titleOf = (tab: Tab, i: number) =>
-    tab.name ?? (tab.git ? t("git.title") : undefined) ?? (tab.doc ? baseName(tab.doc.path) : undefined) ?? tab.worktree ?? tab.group ?? (s.titles[tab.focus] || t("workspace.tabTitle", { n: i + 1 }));
+    tab.name ?? (tab.git ? t("git.title") : undefined) ?? (tab.doc ? baseName(tab.doc.path) : undefined) ?? tab.worktree ?? tab.instance ?? tab.group ?? (s.titles[tab.focus] || t("workspace.tabTitle", { n: i + 1 }));
 
   // 터미널 번호는 Workspace마다 따로 매기므로 자기 영역 안에서만 찾는다.
   const focusPane = (pane: number) =>
@@ -547,15 +551,20 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
 
   // 새 작업그룹: 저장소마다 worktree를 만들고 (src-tauri/src/worktrees.rs) 그 폴더에서 기본 그룹을 띄운다.
   // git이 몇 초 걸릴 수 있어 끝나면 탭을 연다. 만드는 중에 또 누르면 무시한다.
-  async function createGroup() {
+  async function createGroup(picked?: Group | null) {
     // 저장한 상태를 읽기 전에는 만들지 않는다: 만들어도 그 결과를 읽은 상태가 덮어 탭이 생기지 않는다 (리뷰 P2)
     if (creating.current || !latest.current.loaded) return;
     creating.current = true;
-    const { group, showError, clearError, t, tabs } = latest.current;
+    const { showError, clearError, t, tabs } = latest.current;
+    const group = picked === undefined ? latest.current.group : picked;
     try {
       // 탭이 쓰는 폴더는 넘긴다: Rust는 쓰지 않는 남은 작업그룹 폴더를 다시 쓴다 (worktrees.rs reuse)
       const inUse = tabs.map((tab) => tab.cwd);
-      const made = await invoke<Created>("group_create", { project: cwd, prefix: group?.id ?? "shell", inUse });
+      // 프로젝트 폴더에 연 탭의 이름은 worktree 이름으로 쓰지 않는다 (채팅 그룹 이름이 겹치지 않게, 코드 리뷰 R4)
+      const taken = tabs.flatMap((tab) => (tab.instance ? [tab.instance] : []));
+      const args = { project: cwd, prefix: group?.id ?? "shell", inUse, taken };
+      const made = (await ((import.meta.env.DEV && devHooks.groupCreate) || ((a: typeof args) => invoke<Created>("group_create", a)))(args)) as Created;
+      madeNames.current.add(made.name);
       dispatch({ type: "newGroupTab", group, cwd: made.path, made });
       // 만들었으면 앞서 실패한 오류는 지운다 (원인을 고친 뒤에도 남았다)
       clearError("group");
@@ -570,6 +579,22 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
   }
   const createGroupRef = useRef(createGroup);
   createGroupRef.current = createGroup;
+  // 작업그룹을 그 종류의 여는 곳에 연다 (docs/spec.md "작업그룹 종류"): 새 worktree면 만들고, 프로젝트 폴더면 비어 있는 가장 작은
+  // 번호로 이름을 붙여(<그룹 id>-<n>) 원본 폴더에 연다. 결과물 폴더를 나누지 않는 그룹이 이미 열려 있으면 열지 않는다 (opensMany)
+  const openGroup = (g: Group | null) => {
+    if (!g || g.opens !== "project") return void createGroup(g);
+    // worktree를 만드는 동안은 열지 않는다: 그 worktree의 이름을 아직 몰라 같은 이름을 고를 수 있다 (재리뷰 R4)
+    if (creating.current) return;
+    const tabs = latest.current.tabs;
+    if (!opensMany(g) && tabs.some((tab) => isGroupTabOf(tab, g, s.root))) return;
+    const made = [...madeNames.current].map((worktree) => ({ worktree }));
+    dispatch({ type: "newGroupTab", group: g, cwd: s.root, instance: nextInstance(g.id, [...tabs, ...made]) });
+  };
+  const openGroupRef = useRef(openGroup);
+  openGroupRef.current = openGroup;
+  useEffect(() => {
+    for (const tab of s.tabs) if (tab.worktree) madeNames.current.delete(tab.worktree);
+  }, [s.tabs]);
 
   // 마지막 상태 (src-tauri/src/workspace.rs). 없으면 처음처럼 기본 작업그룹으로 연다. 모양이 틀리면 옆으로 치운 뒤
   // 기본으로 연다. 읽지 못하면 (또는 치우지 못하면) 기본으로 열되 저장하지 않는다: 그 상태를 덮어쓰지 않게 (리뷰 P1).
@@ -646,7 +671,7 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
   useEffect(() => {
     const unlisten = listen<string>("menu", (e) => {
       if (!visibleRef.current) return;
-      if (e.payload === "new_group") createGroupRef.current();
+      if (e.payload === "new_group") openGroupRef.current(latest.current.group);
       else if (e.payload === "add_session") activeRef.current >= 0 && setAdding(activeRef.current);
       else if (e.payload === "git_graph") dispatch({ type: "openGit" });
       else if (MENU[e.payload]) dispatch(MENU[e.payload]);
@@ -858,36 +883,63 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
             </div>
           ))}
         </div>
-        <button className="tabbar-btn" title={t("workspace.newTab")} onClick={() => dispatch({ type: "newTab" })}>
-          <TerminalIcon />
-        </button>
-        <button className="tabbar-btn" data-action="new-group" title={t("workspace.newGroup")} onClick={() => createGroup()}>
-          <WorktreeIcon />
-        </button>
-        {/* 설정의 작업그룹을 골라 원본 폴더에 연다 (디자인 그룹 등. 새 작업그룹·첫 탭은 기본 그룹) */}
+        {/* ＋: 누르면 메뉴. 새 탭(셸)과 설정의 작업그룹들 (그 종류의 여는 곳에 연다, 기본 그룹 먼저) */}
         <button
           className="tabbar-btn"
-          data-action="open-group"
-          title={t("workspace.openGroupMenu")}
-          disabled={!choices.length}
+          data-action="create"
+          title={t("workspace.create")}
           onClick={(e) => {
             const r = e.currentTarget.getBoundingClientRect();
-            setMenu({ x: r.left, y: r.bottom + 2, items: choices.map((g) => ({ label: g.name, action: () => dispatch({ type: "newGroupTab", group: g, cwd: s.root }) })) });
+            const blocked = (g: Group) => !opensMany(g) && s.tabs.some((tab) => isGroupTabOf(tab, g, s.root));
+            const making = (g: Group) => g.opens === "project" && creating.current;
+            setMenu({
+              x: r.left,
+              y: r.bottom + 2,
+              items: [
+                { label: t("workspace.newShellTab"), hint: keyLabels("⌘T"), id: "new-tab", action: () => dispatch({ type: "newTab" }) },
+                ...(choices.length
+                  ? [
+                      "separator" as const,
+                      { header: t("workspace.groupsHeader") },
+                      ...choices.map((g) => ({
+                        label: g.name,
+                        note: g.opens === "project" ? t("workspace.opensProject") : t("workspace.opensWorktree"),
+                        hint: g === group ? keyLabels("⇧⌘T") : undefined,
+                        disabled: blocked(g) || making(g),
+                        title: making(g) ? t("workspace.waitWorktree") : blocked(g) ? t("workspace.opensOnce") : (g.description ?? undefined),
+                        id: `group:${g.id}`,
+                        action: () => openGroup(g),
+                      })),
+                    ]
+                  : []),
+              ],
+            });
           }}
         >
-          <GroupIcon />
+          <PlusIcon />
         </button>
         <div className="tabbar-spacer" />
-        <button className="tabbar-btn" disabled={!activeTab || isViewer(activeTab)} title={t("workspace.splitRight")} onClick={() => dispatch({ type: "split", dir: "row" })}>
-          <SplitIcon dir="row" />
-        </button>
-        <button className="tabbar-btn" disabled={!activeTab || isViewer(activeTab)} title={t("workspace.splitDown")} onClick={() => dispatch({ type: "split", dir: "col" })}>
-          <SplitIcon dir="col" />
-        </button>
-        {/* 만드는 버튼(터미널, 작업그룹)은 왼쪽, 프로젝트를 보는 버튼(Git Graph, 채팅)은 오른쪽 끝에 나란히.
-            Git Graph는 탭을 열고 채팅은 오른쪽 패널을 여닫아서 둘 사이를 구분선으로 나눈다 */}
-        <button className="tabbar-btn" data-action="git" title={t("git.open")} onClick={() => dispatch({ type: "openGit" })}>
-          <GitIcon />
+        {/* ⋯: 분할 둘과 Git Graph (보기 탭에서는 분할을 흐리게) */}
+        <button
+          className="tabbar-btn"
+          data-action="more"
+          title={t("workspace.more")}
+          onClick={(e) => {
+            const r = e.currentTarget.getBoundingClientRect();
+            const noSplit = !activeTab || isViewer(activeTab);
+            setMenu({
+              x: r.right,
+              y: r.bottom + 2,
+              items: [
+                { label: t("workspace.splitRightItem"), hint: keyLabels("⌘D"), id: "split-right", disabled: noSplit, action: () => dispatch({ type: "split", dir: "row" }) },
+                { label: t("workspace.splitDownItem"), hint: keyLabels("⇧⌘D"), id: "split-down", disabled: noSplit, action: () => dispatch({ type: "split", dir: "col" }) },
+                "separator",
+                { label: t("git.open"), id: "git", action: () => dispatch({ type: "openGit" }) },
+              ],
+            });
+          }}
+        >
+          <MoreIcon />
         </button>
         <div className="tabbar-sep" />
         <button
@@ -928,7 +980,7 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
                 {t("workspace.openGroup", { name: g.name })}
               </button>
             ))}
-            <button className="secondary" onClick={() => createGroup()}>
+            <button className="secondary" onClick={() => openGroup(group)}>
               {t("workspace.newGroup")}
             </button>
             <button className="secondary" onClick={() => dispatch({ type: "newTab" })}>
@@ -1074,7 +1126,7 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
                       })
                     }
                     // 작업그룹 세션(명령이 있는 것)은 채팅방에 "작업그룹/역할"로 참여한다 (원본 작업그룹은 origin)
-                    chat={session?.command && !session.setup ? { project: s.root, name: `${tab.worktree ?? "origin"}/${session.name}`, key: session.sid ?? String(id) } : undefined}
+                    chat={session?.command && !session.setup ? { project: s.root, name: `${tab.worktree ?? tab.instance ?? "origin"}/${session.name}`, key: session.sid ?? String(id) } : undefined}
                     focused={visible && active && tab.focus === id}
                     onFocus={() => dispatch({ type: "focus", pane: id })}
                     onReveal={() => dispatch({ type: "reveal", pane: id })}
@@ -1148,8 +1200,9 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
         <AddSessionDialog
           groups={groups}
           writers={paneIds(s.tabs.find((tab) => tab.id === adding)!.layout).flatMap((p) => (s.sessions[p] && isWriter(s.sessions[p]) ? [s.sessions[p].name] : []))}
+          tabName={((tab) => tab?.worktree ?? tab?.instance ?? "origin")(s.tabs.find((tab) => tab.id === adding))}
           onAdd={(session) => dispatch({ type: "addSession", tab: adding, session })}
-          onNewGroup={() => createGroupRef.current()}
+          onNewGroup={() => openGroupRef.current(group)}
           onClose={() => setAdding(null)}
         />
       )}

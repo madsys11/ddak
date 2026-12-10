@@ -190,7 +190,8 @@ fn plan(repos: &[Repo], commons: &[String], dest: &Path, name: &str) -> Vec<Step
 }
 
 // home: ~/.ddak (테스트는 임시 폴더). in_use: 그 작업그룹 폴더를 지금 쓰는지 (프론트의 탭, ddak 터미널. 남은 것을 다시 쓸 때)
-fn create(home: &Path, project: &str, prefix: &str, in_use: &dyn Fn(&Path) -> bool) -> Result<Created, CodeError> {
+// taken: 다른 탭이 쓰는 작업그룹 이름 (그 이름의 폴더는 다시 쓰지도 새로 만들지도 않는다, group_create)
+fn create(home: &Path, project: &str, prefix: &str, in_use: &dyn Fn(&Path) -> bool, taken: &[String]) -> Result<Created, CodeError> {
     let root = crate::platform::canonical(project).map_err(|e| code_err("io", e))?;
     let base = home.join("worktrees").join(project_slug(&root));
 
@@ -201,13 +202,14 @@ fn create(home: &Path, project: &str, prefix: &str, in_use: &dyn Fn(&Path) -> bo
 
     let prefix = branch_safe(prefix);
     let commons: Vec<String> = repos.iter().map(|r| git(&r.path, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).unwrap_or_default()).collect();
-    if let Some(made) = reuse(&base, &root, &prefix, &repos, &commons, &others, in_use) {
+    let busy = |d: &Path| in_use(d) || d.file_name().is_some_and(|n| taken.iter().any(|t| n == t.as_str()));
+    if let Some(made) = reuse(&base, &root, &prefix, &repos, &commons, &others, &busy) {
         return Ok(made);
     }
     // 이름: <그룹>-<번호>. 폴더도, 실제로 만들 브랜치도 (항목 이름이 붙은 것까지) 아직 없는 첫 번호 (리뷰 지적 3)
     let name = (1..1000)
         .map(|n| format!("{prefix}-{n}"))
-        .find(|n| !base.join(n).exists() && plan(&repos, &commons, &base.join(n), n).iter().all(|(repo, _, b)| !branch_exists(repo, b)))
+        .find(|n| !base.join(n).exists() && !taken.iter().any(|t| t == n) && plan(&repos, &commons, &base.join(n), n).iter().all(|(repo, _, b)| !branch_exists(repo, b)))
         .ok_or_else(|| code_err("io", "이름을 정하지 못함"))?;
     let dest = base.join(&name);
     std::fs::create_dir_all(&base).map_err(|e| code_err("io", e))?;
@@ -679,7 +681,10 @@ pub async fn group_end(app: AppHandle, project: String, group: String) -> Result
 // 할 준비가 있으면 준비 창에서 돌릴 명령을 함께 돌려준다. 준비 설정은 만들기 전에 읽는다 (잘못됐으면 아무것도
 // 만들지 않고 실패).
 #[tauri::command]
-pub async fn group_create(app: AppHandle, project: String, prefix: String, in_use: Vec<String>) -> Result<Created, CodeError> {
+// taken: 이 프로젝트에서 이미 쓰는 작업그룹 이름 (프로젝트 폴더에 연 탭의 이름 design-1 등). 그 이름의 폴더는 다시 쓰지도 새로
+// 만들지도 않는다: 채팅 그룹 이름이 겹치지 않게 (코드 리뷰 R4)
+pub async fn group_create(app: AppHandle, project: String, prefix: String, in_use: Vec<String>, taken: Option<Vec<String>>) -> Result<Created, CodeError> {
+    let taken = taken.unwrap_or_default();
     let home = ddak_home()?;
     let plan = crate::setup::plan(&app, Path::new(&project))?;
     let origin = project.clone();
@@ -692,7 +697,7 @@ pub async fn group_create(app: AppHandle, project: String, prefix: String, in_us
             let dir = real(dir);
             tabs.iter().any(|t| t.starts_with(&dir)) || crate::pty::running_under(&ptys, &dir)
         };
-        let made = create(&home, &project, &prefix, &busy)?;
+        let made = create(&home, &project, &prefix, &busy, &taken)?;
         // 원본 프로젝트를 claude가 신뢰하면 작업그룹 폴더도 (첫 claude가 신뢰를 묻는 동안 깨우기의 Enter가 답을 고르지 않게)
         crate::claude_trust::inherit_for_group(Path::new(&project), Path::new(&made.path));
         Ok::<_, CodeError>(made)
@@ -738,18 +743,18 @@ mod tests {
         let home = tmp.join("home");
         let p = proj.to_string_lossy().into_owned();
 
-        let a = create(&home, &p, "dev", &|_| true).unwrap();
+        let a = create(&home, &p, "dev", &|_| true, &[]).unwrap();
         assert_eq!(a.name, "dev-1");
         let dest = PathBuf::from(&a.path);
         assert_eq!(git(&dest.join("server"), &["branch", "--show-current"]).unwrap(), "ddak/dev-1");
         assert_eq!(std::fs::read_link(dest.join("notes.md")).unwrap(), crate::platform::canonical(&proj).unwrap().join("notes.md"));
         assert!(std::fs::read_link(dest.join("docs")).is_ok());
-        assert_eq!(create(&home, &p, "dev", &|_| true).unwrap().name, "dev-2");
+        assert_eq!(create(&home, &p, "dev", &|_| true, &[]).unwrap().name, "dev-2");
 
         // 커밋 없는 저장소가 있으면 실패하고, 먼저 만든 worktree·브랜치·폴더를 지운다
         std::fs::create_dir_all(proj.join("zempty")).unwrap();
         sh(&proj.join("zempty"), "git init -q");
-        let e = create(&home, &p, "dev", &|_| true).unwrap_err();
+        let e = create(&home, &p, "dev", &|_| true, &[]).unwrap_err();
         assert_eq!(e.code, "git");
         assert!(!dest.with_file_name("dev-3").exists());
         assert!(git(&proj.join("server"), &["rev-parse", "--verify", "--quiet", "refs/heads/ddak/dev-3"]).is_err());
@@ -767,7 +772,7 @@ mod tests {
         let (proj, home, p) = end_project(&tmp);
         let none: &dyn Fn(&Path) -> bool = &|_| false;
         let all: &dyn Fn(&Path) -> bool = &|_| true;
-        let names: Vec<String> = (0..7).map(|_| create(&home, &p, "g", all).unwrap().name).collect();
+        let names: Vec<String> = (0..7).map(|_| create(&home, &p, "g", all, &[]).unwrap().name).collect();
         assert_eq!(names.join(","), "g-1,g-2,g-3,g-4,g-5,g-6,g-7");
         let dir = |n: &str| home.join("worktrees").join(project_slug(&crate::platform::canonical(&proj).unwrap())).join(n);
         // g-1: 쓰는 중, g-2: 고친 파일, g-3: 추적 안 하는 파일, g-4: 병합 안 된 커밋, g-5: 모르는 항목, g-6: 기록 없음, g-7: 깨끗함
@@ -784,7 +789,7 @@ mod tests {
         std::fs::write(proj.join("plan.md"), "p").unwrap();
         let g1 = dir("g-1");
         let busy = move |d: &Path| d == g1;
-        let again = create(&home, &p, "g", &busy).unwrap();
+        let again = create(&home, &p, "g", &busy, &[]).unwrap();
         assert_eq!(again.name, "g-7", "가장 작은 깨끗한 번호");
         let head = |d: &Path| git(d, &["rev-parse", "HEAD"]).unwrap();
         assert_eq!(head(&dir("g-7").join("a")), head(&proj.join("a")), "원본의 지금 커밋으로 앞으로 감음");
@@ -792,12 +797,16 @@ mod tests {
         assert!(std::fs::read_link(dir("g-7").join("plan.md")).is_ok(), "새 메모 링크");
         assert_ne!(head(&dir("g-4").join("a")), head(&proj.join("a")), "병합 안 된 것은 그대로");
         // 다 쓰면 새 번호. 다른 그룹 이름의 폴더는 보지 않는다
-        assert_eq!(create(&home, &p, "g", &move |d: &Path| d.ends_with("g-1") || d.ends_with("g-7")).unwrap().name, "g-8");
-        assert_eq!(create(&home, &p, "other", none).unwrap().name, "other-1");
+        assert_eq!(create(&home, &p, "g", &move |d: &Path| d.ends_with("g-1") || d.ends_with("g-7"), &[]).unwrap().name, "g-8");
+        assert_eq!(create(&home, &p, "other", none, &[]).unwrap().name, "other-1");
         // 저장소를 더하면 구성이 달라 다시 쓰지 않는다
         std::fs::create_dir_all(proj.join("c")).unwrap();
         sh(&proj.join("c"), INIT);
-        assert_eq!(create(&home, &p, "g", &move |d: &Path| d.ends_with("g-1")).unwrap().name, "g-9");
+        assert_eq!(create(&home, &p, "g", &move |d: &Path| d.ends_with("g-1"), &[]).unwrap().name, "g-9");
+        // 쓰는 중인 이름은 아직 폴더가 없어도 새로 만들지 않는다 (프로젝트 폴더에 연 탭의 이름, 코드 리뷰 R4)
+        assert_eq!(create(&home, &p, "fresh", none, &["fresh-1".to_string()]).unwrap().name, "fresh-2");
+        // 다시 쓸 수 있는 g-9도 다른 탭이 그 이름을 쓰면 다시 쓰지 않는다
+        assert_eq!(create(&home, &p, "g", none, &["g-9".to_string()]).unwrap().name, "g-10", "쓰는 이름의 남은 폴더는 다시 쓰지 않음");
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 
@@ -812,7 +821,7 @@ mod tests {
         sh(&proj.join("a"), COMMIT);
         let all: &dyn Fn(&Path) -> bool = &|_| true;
         for _ in 0..3 {
-            create(&home, &p, "g", all).unwrap();
+            create(&home, &p, "g", all, &[]).unwrap();
         }
         let base = home.join("worktrees").join(project_slug(&crate::platform::canonical(&proj).unwrap()));
         // g-1: 무시된 " secret.local" (이름 앞 공백. 원본이 같은 이름을 추적 파일로 더한다), g-2: 같은 브랜치를 다른 worktree가 씀,
@@ -822,7 +831,7 @@ mod tests {
         sh(&proj.join("a"), &format!("git worktree add -q --force '{}' ddak/g-2", other.display()));
         std::fs::write(base.join(".ddak-state-g-3.json"), r#"{"started":["install:b\nnpm i"],"done":["install:a\nnpm ci","clone:a/node_modules","venv:a/.venv"],"made":{"venv:a/.venv":[1,2,3,4]}}"#).unwrap();
         sh(&proj.join("a"), "git rm -q --cached .gitignore && rm .gitignore && printf FROM-MAIN > ' secret.local' && git add ' secret.local' && git -c user.name=t -c user.email=t@example.com commit -qm add");
-        let made = create(&home, &p, "g", &|_| false).unwrap();
+        let made = create(&home, &p, "g", &|_| false, &[]).unwrap();
         assert_eq!(made.name, "g-3", "무시된 파일을 덮을 g-1, 다른 worktree가 쓰는 g-2는 건너뜀");
         assert_eq!(std::fs::read_to_string(base.join("g-1/a/ secret.local")).unwrap(), "PRIVATE", "무시된 파일 그대로");
         assert_eq!(git(&other, &["rev-parse", "HEAD"]).unwrap(), git(&base.join("g-2/a"), &["rev-parse", "HEAD"]).unwrap(), "다른 worktree는 그대로");
@@ -856,7 +865,7 @@ mod tests {
         let (proj, home, p) = end_project(&tmp);
         let branch = |repo: &str, b: &str| git(&proj.join(repo), &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{b}")]).is_ok();
 
-        let g = create(&home, &p, "g", &|_| true).unwrap();
+        let g = create(&home, &p, "g", &|_| true, &[]).unwrap();
         let dest = PathBuf::from(&g.path);
         let st = status(&home, &p, &g.path).unwrap();
         assert!(st.recorded && st.unknown.is_empty() && st.blocked().is_none(), "{st:?}");
@@ -876,7 +885,7 @@ mod tests {
         assert!(!git(&proj.join("a"), &["worktree", "list"]).unwrap().contains("g-1"));
 
         // worktree에서 브랜치를 바꿨으면: 우리 브랜치(병합됨)만 지우고 사용자 브랜치는 둔다
-        let g2 = create(&home, &p, "g", &|_| true).unwrap();
+        let g2 = create(&home, &p, "g", &|_| true, &[]).unwrap();
         sh(&PathBuf::from(&g2.path).join("b"), "git checkout -q -b mine");
         end(&home, &p, &g2.path, &Ptys::default()).unwrap();
         assert!(branch("b", "mine") && !branch("b", &format!("ddak/{}", g2.name)));
@@ -892,7 +901,7 @@ mod tests {
     fn end_keeps_everything_it_does_not_know() {
         let tmp = std::env::temp_dir().join(format!("ddak-wt-unknown-{}", std::process::id()));
         let (proj, home, p) = end_project(&tmp);
-        let g = create(&home, &p, "g", &|_| true).unwrap();
+        let g = create(&home, &p, "g", &|_| true, &[]).unwrap();
         let dest = PathBuf::from(&g.path);
         std::fs::write(dest.join("todo.md"), "mine").unwrap();
         std::fs::create_dir_all(dest.join("drafts")).unwrap();
@@ -915,7 +924,7 @@ mod tests {
         assert!(!dest.exists());
 
         // 기록 없는 작업그룹(이전 버전)에서 b를 프로젝트에서 뺐으면, b의 worktree는 모르는 항목
-        let g2 = create(&home, &p, "g", &|_| true).unwrap();
+        let g2 = create(&home, &p, "g", &|_| true, &[]).unwrap();
         let dest2 = PathBuf::from(&g2.path);
         std::fs::remove_file(record_path(dest2.parent().unwrap(), &g2.name)).unwrap();
         std::fs::write(dest2.join("b/uncommitted.txt"), "x").unwrap();
@@ -933,7 +942,7 @@ mod tests {
     fn end_refuses_commits_on_no_branch() {
         let tmp = std::env::temp_dir().join(format!("ddak-wt-detached-{}", std::process::id()));
         let (proj, home, p) = end_project(&tmp);
-        let g = create(&home, &p, "g", &|_| true).unwrap();
+        let g = create(&home, &p, "g", &|_| true, &[]).unwrap();
         let a = PathBuf::from(&g.path).join("a");
         sh(&a, "git checkout -q --detach && echo x > f.txt");
         sh(&a, COMMIT);
@@ -952,7 +961,7 @@ mod tests {
     fn end_keeps_branch_checked_out_elsewhere() {
         let tmp = std::env::temp_dir().join(format!("ddak-wt-inuse-{}", std::process::id()));
         let (proj, home, p) = end_project(&tmp);
-        let g = create(&home, &p, "g", &|_| true).unwrap();
+        let g = create(&home, &p, "g", &|_| true, &[]).unwrap();
         sh(&PathBuf::from(&g.path).join("a"), "git checkout -q -b mine");
         sh(&proj.join("a"), "git checkout -q ddak/g-1");
         let ended = end(&home, &p, &g.path, &Ptys::default()).unwrap();
@@ -968,7 +977,7 @@ mod tests {
     fn end_stops_when_a_check_fails() {
         let tmp = std::env::temp_dir().join(format!("ddak-wt-checkfail-{}", std::process::id()));
         let (proj, home, p) = end_project(&tmp);
-        let g = create(&home, &p, "g", &|_| true).unwrap();
+        let g = create(&home, &p, "g", &|_| true, &[]).unwrap();
         let a = PathBuf::from(&g.path).join("a");
         sh(&a, "git checkout -q --detach && echo x > f.txt");
         sh(&a, COMMIT);
@@ -988,7 +997,7 @@ mod tests {
     fn end_keeps_branch_moved_after_check() {
         let tmp = std::env::temp_dir().join(format!("ddak-wt-moved-{}", std::process::id()));
         let (proj, home, p) = end_project(&tmp);
-        let g = create(&home, &p, "g", &|_| true).unwrap();
+        let g = create(&home, &p, "g", &|_| true, &[]).unwrap();
         let repo = proj.join("a");
         sh(&PathBuf::from(&g.path).join("a"), "git checkout -q -b mine");
         sh(&repo, "git branch up ddak/g-1 && git branch -q -u up ddak/g-1");
@@ -1018,7 +1027,7 @@ mod tests {
     fn end_keeps_branch_being_rebased() {
         let tmp = std::env::temp_dir().join(format!("ddak-wt-rebase-{}", std::process::id()));
         let (proj, home, p) = end_project(&tmp);
-        let g = create(&home, &p, "g", &|_| true).unwrap();
+        let g = create(&home, &p, "g", &|_| true, &[]).unwrap();
         let repo = proj.join("a");
         sh(&PathBuf::from(&g.path).join("a"), "git checkout -q -b mine");
         sh(&repo, "git checkout -q ddak/g-1 && echo y > r.txt");
@@ -1038,7 +1047,7 @@ mod tests {
     fn end_keeps_branch_it_cannot_check() {
         let tmp = std::env::temp_dir().join(format!("ddak-wt-unchecked-{}", std::process::id()));
         let (proj, home, p) = end_project(&tmp);
-        let g = create(&home, &p, "g", &|_| true).unwrap();
+        let g = create(&home, &p, "g", &|_| true, &[]).unwrap();
         let repo = proj.join("a");
         sh(&PathBuf::from(&g.path).join("a"), "git checkout -q -b mine");
         sh(&repo, &format!("git worktree add -q '{}' ddak/g-1", tmp.join("other").display()));
@@ -1073,7 +1082,7 @@ mod tests {
         .unwrap();
         sh(&tmp, "chmod +x git-wrapper.sh");
         TEST_GIT.with(|g| *g.borrow_mut() = Some(wrapper.clone()));
-        let result = create(&tmp.join("home"), &proj.to_string_lossy(), "dev", &|_| true);
+        let result = create(&tmp.join("home"), &proj.to_string_lossy(), "dev", &|_| true, &[]);
         TEST_GIT.with(|g| *g.borrow_mut() = None);
 
         assert!(mark.exists(), "래퍼가 끼어들지 않음");
@@ -1120,13 +1129,13 @@ mod tests {
         let hook = server.join(".git/hooks/post-checkout");
         std::fs::write(&hook, "#!/bin/sh\ncase \"$(pwd)\" in */web) exit 1;; esac\n").unwrap();
         sh(&server, "chmod +x .git/hooks/post-checkout");
-        assert_eq!(create(&home, &p, "dev", &|_| true).unwrap_err().code, "git");
+        assert_eq!(create(&home, &p, "dev", &|_| true, &[]).unwrap_err().code, "git");
         assert!(git(&server, &["branch", "--list", "ddak/*"]).unwrap().is_empty(), "브랜치가 남음");
         let list = git(&server, &["worktree", "list"]).unwrap();
         assert!(!list.contains("dev-1"), "{list}");
         // 남은 것이 없으니 다시 하면 같은 이름으로 된다
         std::fs::remove_file(&hook).unwrap();
-        assert_eq!(create(&home, &p, "dev", &|_| true).unwrap().name, "dev-1");
+        assert_eq!(create(&home, &p, "dev", &|_| true, &[]).unwrap().name, "dev-1");
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 
@@ -1138,7 +1147,7 @@ mod tests {
         let server = proj.join("server");
         sh(&server, "git branch ddak/dev-1-web");
         let home = tmp.join("home");
-        let made = create(&home, &proj.to_string_lossy(), "dev", &|_| true).unwrap();
+        let made = create(&home, &proj.to_string_lossy(), "dev", &|_| true, &[]).unwrap();
         assert_eq!(made.name, "dev-2", "ddak/dev-1-web이 이미 있어서 dev-1은 건너뛴다");
         let dest = PathBuf::from(&made.path);
         let mut branches: Vec<String> = ["server", "web", "z.lock", "리뷰", "한글"]
