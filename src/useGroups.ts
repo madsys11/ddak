@@ -7,7 +7,9 @@ import { fillRules } from "./limits";
 // 작업그룹 설정 (src-tauri/src/groups.rs). 명령이 비어 있는 세션은 그냥 셸이다.
 // resume: 복원할 때 args 대신 쓸 인자 (CLI의 이어서 하기). 인자의 자리표시자({session}, {chat}, {prompt}, {prompt:toml})는
 // 띄울 때 Rust가 한 번에 바꾼다 (pty.rs fill_placeholders). role: 세션의 역할, rules: 그룹의 공통 규약 (합쳐 {prompt}).
-export type Session = { name: string; command: string; args: string[]; resume: string[] | null; readOnly: boolean; shiftEnter: string | null; role?: string | null };
+// cli: 잘 아는 CLI (Rust groups.rs expand가 틀로 명령·인자를 채운 세션, 예전 파일은 틀과 같으면 알아본다)
+export type Cli = "claude" | "codex";
+export type Session = { name: string; cli?: Cli; command: string; args: string[]; resume: string[] | null; readOnly: boolean; shiftEnter: string | null; role?: string | null };
 // 작업그룹 종류 (docs/spec.md "작업그룹 종류"): opens 여는 곳(새 worktree | 프로젝트 폴더, Rust가 읽을 때 채움), output 결과물
 // 폴더 틀({name}은 그 탭 이름, 규약·역할의 {output}에 채움), description 맡는 일, orchestration 오케스트레이션 구성
 export type Group = { id: string; name: string; rules?: string | null; opens?: "worktree" | "project"; output?: string | null; description?: string | null; orchestration?: boolean; sessions: Session[] };

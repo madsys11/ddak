@@ -132,7 +132,7 @@
     },
     {
       "files": ["src/PromptChoices.tsx", "src/programStatus.ts", "src-tauri/src/prompts.rs"],
-      "steps": ["programStatusUnit", "promptAnswerUnit", "altLossUnit", "permissionModeUnit", "statusContrastUnit", "programStatus", "screenBusy", "addSession", "mobileChatUnit", "projectStatus"]
+      "steps": ["programStatusUnit", "promptAnswerUnit", "altLossUnit", "permissionModeUnit", "statusContrastUnit", "programStatus", "screenBusy", "addSession", "mobileChatUnit", "projectStatus", "sessionCli"]
     },
     {
       "files": ["src/projectStatus.ts"],
@@ -172,10 +172,11 @@
     },
     { "files": ["src/EndGroupDialog.tsx"], "steps": ["groupEnd"] },
     { "files": ["src/AddSessionDialog.tsx"], "steps": ["addSession"] },
+    { "files": ["src-tauri/src/convo.rs"], "steps": ["sessionCli"] },
     { "files": ["src/GroupPickDialog.tsx"], "steps": ["groupPick"] },
     {
       "files": ["src-tauri/src/groups.rs"],
-      "steps": ["groups", "groupWorktree", "groupClone", "groupEnd", "addSession", "sessionFollow", "shiftEnterProgram"],
+      "steps": ["groups", "groupWorktree", "groupClone", "groupEnd", "addSession", "sessionFollow", "shiftEnterProgram", "sessionCli"],
       "scenarios": ["restart", "corrupt", "resume"]
     },
     {

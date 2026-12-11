@@ -3,6 +3,7 @@ use tauri::Manager;
 mod chat;
 mod claude_trust;
 mod clone;
+mod convo;
 #[cfg(windows)]
 mod conpty;
 mod fs;
@@ -110,11 +111,16 @@ pub fn run() {
             notify::selftest_set_focused,
             notify::selftest_notify,
             links::link_targets,
+            convo::codex_resolve,
+            convo::codex_model_of,
+            convo::claude_convo,
             prompts::pty_dialog,
             prompts::chat_prompts,
             prompts::chat_answer,
             prompts::prompt_result,
             prompts::prompt_write,
+            prompts::pane_ask_open,
+            prompts::pane_ask_close,
             modes::chat_set_mode,
             modes::mode_write,
             modes::mode_result,

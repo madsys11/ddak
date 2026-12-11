@@ -7,6 +7,9 @@
 // - 답: 열려 있는 선택 창에만, 한 번에 하나씩. Rust는 프론트에 `prompt-answer`를 보내고, 프론트가 그때 화면의 선택 창이 알린
 //   것과 같은지 보고 화살표로 커서를 옮겨 옮겨진 것을 확인한 뒤에만 Enter를 보낸다. 결과(`prompt_result`)를 채팅에 기록한다.
 // - 확인 단계(승인일 수 있는 선택지는 한 번 더 묻기)는 화면(채팅 패널·폰)이 한다. 여기서는 선택지마다 confirm만 정한다.
+// - 창 선택 요청 (Ask): 터미널 없이 ddak이 직접 묻는 것 (이어 갈 codex 대화 고르기, docs/session-cli-plan.md 1단계). 같은 목록·
+//   같은 id로 채팅에 보이고, 답은 터미널에 쓰지 않고 그 창에 앱 이벤트(`pane-ask-answer`)로 알린다. 창이 고른 값을 쓰고
+//   `pane_ask_close`로 닫는다.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -68,10 +71,22 @@ pub struct Prompts {
     inner: Mutex<Inner>,
 }
 
+// 창 선택 요청 (터미널 없음)
+struct Ask {
+    project: PathBuf,
+    member: String,
+    options: Vec<String>,
+    // 받은 답 (처음 것 하나만 받는다: 창·채팅·폰이 함께 답해도, 코드 리뷰 R1)과 그 기기 (기록용)
+    answered: Option<usize>,
+    via: Option<String>,
+}
+
 #[derive(Default)]
 struct Inner {
     // 선택 창 id → 열린 것
     open: HashMap<String, Open>,
+    // 창 선택 요청 id → 열린 것
+    asks: HashMap<String, Ask>,
     // 터미널 → 마지막에 닫힌 것
     closed: HashMap<u32, Closed>,
     // 마지막 답 요청 번호
@@ -159,12 +174,65 @@ impl Prompts {
         Report::New { project, member, prompt, text, closed: changed }
     }
 
-    // 이 프로젝트에 열린 선택 창 id (alive: 아직 있는 터미널인지)
+    // 이 프로젝트에 열린 선택 창 id (alive: 아직 있는 터미널인지). 창 선택 요청도 함께
     pub fn open_in(&self, project: &Path, alive: impl Fn(u32) -> bool) -> Vec<String> {
         let inner = self.inner.lock().unwrap();
         let mut ids: Vec<String> = inner.open.iter().filter(|(_, o)| o.project == project && alive(o.pty)).map(|(id, _)| id.clone()).collect();
+        ids.extend(inner.asks.iter().filter(|(_, a)| a.project == project).map(|(id, _)| id.clone()));
         ids.sort();
         ids
+    }
+
+    // 창 선택 요청을 연다: (채팅에 올릴 것). id는 프론트가 정한다 (올린 응답보다 답이 먼저 와도 창이 찾게, 코드 리뷰 R2):
+    // 추측할 수 없게 16진수 32자이고 열린 것과 겹치지 않아야 한다
+    pub fn ask_open(&self, id: &str, project: PathBuf, member: String, question: Vec<String>, options: Vec<String>) -> Result<(Prompt, String), String> {
+        if id.len() != 32 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err("id".into());
+        }
+        let id = id.to_string();
+        let dialog = Dialog { question: question.clone(), options: options.clone(), cursor: 0, complete: true };
+        let prompt = Prompt {
+            id: id.clone(),
+            kind: "question".into(),
+            question,
+            options: options.iter().map(|l| PromptOption { label: l.clone(), confirm: false }).collect(),
+            answerable: true,
+        };
+        let text = prompt_text(&dialog);
+        let mut inner = self.inner.lock().unwrap();
+        if inner.asks.contains_key(&id) || inner.open.contains_key(&id) {
+            return Err("id".into());
+        }
+        inner.asks.insert(id, Ask { project, member, options, answered: None, via: None });
+        Ok((prompt, text))
+    }
+
+    // 창 선택 요청에 답한다 (채팅·폰): 열려 있고 그 프로젝트·있는 선택지일 때만. 보낸 기기를 기억한다
+    pub fn ask_answer(&self, project: &Path, id: &str, option: usize, via: Option<&str>) -> Option<Result<(), String>> {
+        let mut inner = self.inner.lock().unwrap();
+        let a = inner.asks.get_mut(id)?;
+        if a.project != project {
+            return Some(Err("closed".into()));
+        }
+        if option >= a.options.len() {
+            return Some(Err("option".into()));
+        }
+        if a.answered.is_some() {
+            return Some(Err("busy".into()));
+        }
+        a.answered = Some(option);
+        a.via = via.map(str::to_string);
+        Some(Ok(()))
+    }
+
+    // 창 선택 요청을 닫는다. 고른 것이 있으면 기록할 것: (프로젝트, 답, 보낸 기기)
+    pub fn ask_close(&self, id: &str, option: Option<usize>) -> Option<(PathBuf, Option<(Answer, Option<String>)>)> {
+        let a = self.inner.lock().unwrap().asks.remove(id)?;
+        let answer = option.map(|option| {
+            let label = a.options.get(option).cloned().unwrap_or_default();
+            (Answer { prompt: id.to_string(), member: a.member.clone(), option, label, result: "sent".into() }, a.via.clone())
+        });
+        Some((a.project, answer))
     }
 
     // 답을 보내기 시작한다: (터미널, 차례, 요청 번호). 열려 있지 않거나 다른 프로젝트·없는 선택지·이미 보내는 중이거나 질문이
@@ -275,9 +343,14 @@ pub fn chat_prompts(ptys: State<'_, crate::pty::Ptys>, prompts: State<'_, Prompt
     prompts.open_in(&project, |pty| ptys.exists(pty))
 }
 
-// 답을 보낸다 (맥 채팅 패널, 폰 mobile.rs). 프론트가 넣고 결과를 prompt_result로 알린다
+// 답을 보낸다 (맥 채팅 패널, 폰 mobile.rs). 프론트가 넣고 결과를 prompt_result로 알린다.
+// 창 선택 요청이면 그 창에 알리고 (터미널에 쓰지 않는다), 창이 고른 값을 쓴 뒤 pane_ask_close로 닫는다
 pub fn answer(app: &tauri::AppHandle, project: &Path, id: &str, option: usize, via: Option<&str>) -> Result<(), String> {
     let prompts = app.state::<Prompts>();
+    if let Some(r) = prompts.ask_answer(project, id, option, via) {
+        r?;
+        return app.emit("pane-ask-answer", json!({ "prompt": id, "option": option })).map_err(|e| e.to_string());
+    }
     let (pty, seq, request) = prompts.begin(project, id, option, via, Instant::now())?;
     if !app.state::<crate::pty::Ptys>().exists(pty) {
         prompts.finish(id, request, option, "changed");
@@ -311,6 +384,33 @@ pub fn prompt_result(app: tauri::AppHandle, prompts: State<'_, Prompts>, prompt:
         let text = format!("{}: {} — {}", answer.member, answer.label, answer.result);
         if let Err(e) = chats.post_note(&project, USER, &text, Vec::new(), Record::Answer(answer), via.as_deref()) {
             eprintln!("선택 창의 답을 기록하지 못함: {e}");
+        }
+    }
+    changed(&app, &[project]);
+}
+
+// 창 선택 요청을 연다 (프론트: 이어 갈 대화를 묻는 창). member: 그 창의 채팅 이름. 채팅에 사용자에게 올린다
+#[tauri::command]
+pub fn pane_ask_open(app: tauri::AppHandle, prompts: State<'_, Prompts>, id: String, project: String, member: String, question: Vec<String>, options: Vec<String>) -> Result<(), String> {
+    let project = crate::platform::canonical(&project).unwrap_or_else(|_| PathBuf::from(&project));
+    let (prompt, text) = prompts.ask_open(&id, project.clone(), member.clone(), question, options)?;
+    if let Some(chats) = chats(&app) {
+        if let Err(e) = chats.post_note(&project, &member, &text, vec![USER.to_string()], Record::Prompt(prompt), None) {
+            eprintln!("창 선택 요청을 채팅에 올리지 못함: {e}");
+        }
+    }
+    changed(&app, &[project]);
+    Ok(())
+}
+
+// 창 선택 요청을 닫는다 (고름·창 닫힘). option: 고른 것 (채팅에 답으로 기록한다)
+#[tauri::command]
+pub fn pane_ask_close(app: tauri::AppHandle, prompts: State<'_, Prompts>, prompt: String, option: Option<usize>) {
+    let Some((project, answer)) = prompts.ask_close(&prompt, option) else { return };
+    if let (Some((answer, via)), Some(chats)) = (answer, chats(&app)) {
+        let text = format!("{}: {} — {}", answer.member, answer.label, answer.result);
+        if let Err(e) = chats.post_note(&project, USER, &text, Vec::new(), Record::Answer(answer), via.as_deref()) {
+            eprintln!("창 선택 요청의 답을 기록하지 못함: {e}");
         }
     }
     changed(&app, &[project]);
@@ -451,5 +551,34 @@ mod tests {
         let (_, answer, via) = p.finish(&prompt.id, request, 0, "sent").expect("닫힌 것에서 찾음");
         assert_eq!((answer.label.as_str(), via.as_deref()), ("Yes", Some("phone")));
         assert!(p.finish(&prompt.id, request, 0, "sent").is_none(), "한 번만");
+    }
+
+    // 창 선택 요청: 같은 목록에 보이고, 그 프로젝트·있는 선택지에만 답하며, 닫으면 고른 것을 기록할 답으로 준다
+    #[test]
+    fn pane_asks() {
+        let p = Prompts::default();
+        let id = "0123456789abcdef0123456789abcdef".to_string();
+        assert_eq!(p.ask_open("short", PathBuf::from("/p"), "m".into(), vec![], vec!["x".into()]).unwrap_err(), "id");
+        let (prompt, text) = p.ask_open(&id, PathBuf::from("/p"), "origin/reviewer".into(), vec!["Which conversation?".into()], vec!["A".into(), "New".into()]).unwrap();
+        assert_eq!(p.ask_open(&id, PathBuf::from("/p"), "m".into(), vec![], vec!["x".into()]).unwrap_err(), "id", "겹치는 id");
+        assert_eq!((prompt.kind.as_str(), prompt.answerable, prompt.options.iter().all(|o| !o.confirm)), ("question", true, true));
+        assert_eq!(text, "Which conversation?\n1. A\n2. New");
+        assert_eq!(p.open_in(Path::new("/p"), |_| false), [id.clone()], "터미널이 없어도 열려 있다");
+        assert!(p.open_in(Path::new("/q"), |_| true).is_empty());
+        assert_eq!(p.ask_answer(Path::new("/q"), &id, 0, None), Some(Err("closed".into())));
+        assert_eq!(p.ask_answer(Path::new("/p"), &id, 2, None), Some(Err("option".into())));
+        assert_eq!(p.ask_answer(Path::new("/p"), &id, 1, Some("phone")), Some(Ok(())));
+        // 처음 답만 받는다 (코드 리뷰 R1)
+        assert_eq!(p.ask_answer(Path::new("/p"), &id, 0, None), Some(Err("busy".into())));
+        assert_eq!(p.ask_answer(Path::new("/p"), "other", 0, None), None, "선택 창 id는 보통 길로");
+        let (project, answer) = p.ask_close(&id, Some(1)).unwrap();
+        let (answer, via) = answer.unwrap();
+        assert_eq!((project, answer.label.as_str(), answer.member.as_str(), via.as_deref()), (PathBuf::from("/p"), "New", "origin/reviewer", Some("phone")));
+        assert!(p.open_in(Path::new("/p"), |_| true).is_empty());
+        assert!(p.ask_close(&id, Some(0)).is_none(), "두 번 닫지 않는다");
+        // 창이 닫혀 고르지 않고 닫음: 기록할 답 없음
+        let id = "fedcba9876543210fedcba9876543210";
+        p.ask_open(id, PathBuf::from("/p"), "m".into(), vec![], vec!["x".into()]).unwrap();
+        assert!(p.ask_close(id, None).unwrap().1.is_none());
     }
 }

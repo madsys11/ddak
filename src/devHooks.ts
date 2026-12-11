@@ -26,6 +26,13 @@ export const devHooks: {
   paneWaitClosed?: (pty: number) => Promise<boolean>;
   // 새 worktree 작업그룹 만들기(group_create) 대신 쓴다: 늦게 끝나는 만들기 (자체 테스트)
   groupCreate?: (args: { project: string; prefix: string; inUse: string[]; taken: string[] }) => Promise<unknown>;
+  // 잘 아는 CLI의 복원 창 (자체 테스트): 띄울 명령을 바꿔 끼운다 / 이어 갈 대화 정하기(convo.rs) 대신 쓴다
+  spawnCommand?: (command: string[]) => string[];
+  codexResolve?: (args: { pane: unknown; others: unknown[] }) => Promise<unknown>;
+  claudeConvo?: (id: string) => Promise<unknown>;
+  codexModelOf?: (id: string) => Promise<unknown>;
+  // 창 선택 요청을 올린 응답을 이만큼(ms) 늦게 받는다
+  paneAskOpenDelay?: number;
   // 폰의 세션 다시 시작에서 restart_take 대신 쓴다: 응답을 늦게 받음 (옛 터미널의 종료 알림이 먼저 옴, 자체 테스트)
   restartTake?: (request: number, pty: number) => Promise<boolean>;
   // 보이는 프로젝트의 지금 탭 세션을 다시 띄운다 (작업그룹 끝내기 실패 뒤와 같은 길, 자체 테스트. Workspace가 채운다)

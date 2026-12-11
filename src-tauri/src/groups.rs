@@ -2,7 +2,8 @@
 // 편집 화면은 아직 없고, 앱 메뉴 "작업그룹 설정…"이 기본 텍스트 편집기로 이 파일을 연다.
 // 파일이 없으면 기본 설정을 써 둔다. 고치면 프론트가 폴더 감시로 알아채 다시 읽는다.
 //
-// 세션 = 이름(역할) + 실행 명령 + 인자. ddak은 CLI를 해석하지 않는다. 역할·읽기 전용은 각 CLI의 인자로 준다.
+// 세션 = 이름(역할) + 실행 명령 + 인자. 잘 아는 CLI(claude·codex)는 cli로 적으면 ddak의 틀이 명령·인자를 만든다 (expand,
+// docs/session-cli-plan.md). 그 밖의 CLI는 명령·인자를 직접 적고 ddak은 해석하지 않는다. 역할·읽기 전용은 각 CLI의 인자로 준다.
 // 명령이 비어 있으면 그냥 셸이다. resume: 앱을 다시 켜서 복원할 때 args 대신 쓸 인자 (CLI의 이어서 하기).
 // 인자 안의 자리표시자 (pty.rs fill_placeholders가 띄울 때 한 번에 바꾼다):
 // {session}은 ddak이 창마다 정한 UUID (처음과 복원 때 같은 값), {chat}은 그 창의 채팅방 MCP 주소 (앱을 켤 때마다 다르다,
@@ -20,6 +21,11 @@ use tauri::{AppHandle, Runtime};
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Session {
     name: String,
+    // 잘 아는 CLI ("claude" | "codex"). 있으면 명령·인자·이어서 하기 인자를 ddak의 틀로 만들고(expand), 파일의 args는 틀 뒤에
+    // 붙는 추가 인자다. 없으면 command/args/resume을 그대로 쓴다. 예전 파일에서 틀과 같은 세션은 읽을 때 알아본다 (tag_cli,
+    // docs/session-cli-plan.md 1단계)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cli: Option<String>,
     #[serde(default)]
     command: String,
     #[serde(default)]
@@ -100,9 +106,8 @@ fn default_shift_enter_for() -> HashMap<String, String> {
 // 띄우면 위 인자(채팅 주소 등)가 빠져 채팅 도구가 없다 (2026-10-28). 업데이트는 ddak 밖에서 (brew upgrade --cask codex).
 // design 그룹: director(claude, dev와 같은 인자: 이전 인자 바꾸기도 그대로 맞는다)와 artist(codex, 그림을 프로젝트에 저장해야
 // 해서 -s workspace-write, 읽기 전용 아님). claude_upgrade가 첫 그룹의 첫 세션을 dev로 뽑으므로 dev-review 뒤에 둔다.
-// 규약·역할 문구와 claude의 --settings는 아래 상수를 TEMPLATE의 @RULES@·@DEV_ROLE@·@REVIEWER_ROLE@·@DESIGN_RULES@·
-// @DIRECTOR_ROLE@·@ARTIST_ROLE@·@CLAUDE_SETTINGS@ 자리에
-// JSON 문자열로 넣는다 (default_config).
+// 세션은 cli로 적고 인자는 틀(cli_template)이 만든다. 규약·역할 문구는 아래 상수를 TEMPLATE의 @RULES@·@DEV_ROLE@·
+// @REVIEWER_ROLE@·@DESIGN_RULES@·@DIRECTOR_ROLE@·@ARTIST_ROLE@ 자리에 JSON 문자열로 넣는다 (default_config).
 // 인자에서는 {prompt}(claude)·{prompt:toml}(codex의 TOML 값)으로 쓴다.
 const TEMPLATE: &str = r#"{
   "default": "dev-review",
@@ -118,19 +123,13 @@ const TEMPLATE: &str = r#"{
         {
           "name": "dev",
           "role": @DEV_ROLE@,
-          "command": "claude",
-          "args": ["--session-id", "{session}", "--mcp-config", "{\"mcpServers\":{\"ddak\":{\"type\":\"http\",\"url\":\"{chat}\"}}}", "--allowedTools", "mcp__ddak", "--settings", @CLAUDE_SETTINGS@, "--append-system-prompt", "{prompt}"],
-          "resume": ["--resume", "{session}", "--mcp-config", "{\"mcpServers\":{\"ddak\":{\"type\":\"http\",\"url\":\"{chat}\"}}}", "--allowedTools", "mcp__ddak", "--settings", @CLAUDE_SETTINGS@, "--append-system-prompt", "{prompt}"],
-          "shiftEnter": "\u001b\r"
+          "cli": "claude"
         },
         {
           "name": "reviewer",
           "role": @REVIEWER_ROLE@,
-          "command": "codex",
-          "args": ["-s", "read-only", "-c", "mcp_servers.ddak.url=\"{chat}\"", "-c", "mcp_servers.ddak.default_tools_approval_mode=\"approve\"", "-c", "developer_instructions={prompt:toml}", "-c", "check_for_update_on_startup=false"],
-          "resume": ["resume", "{thread}", "-s", "read-only", "-c", "mcp_servers.ddak.url=\"{chat}\"", "-c", "mcp_servers.ddak.default_tools_approval_mode=\"approve\"", "-c", "developer_instructions={prompt:toml}", "-c", "check_for_update_on_startup=false"],
-          "readOnly": true,
-          "shiftEnter": "\u001b\r"
+          "cli": "codex",
+          "readOnly": true
         }
       ]
     },
@@ -145,18 +144,12 @@ const TEMPLATE: &str = r#"{
         {
           "name": "director",
           "role": @DIRECTOR_ROLE@,
-          "command": "claude",
-          "args": ["--session-id", "{session}", "--mcp-config", "{\"mcpServers\":{\"ddak\":{\"type\":\"http\",\"url\":\"{chat}\"}}}", "--allowedTools", "mcp__ddak", "--settings", @CLAUDE_SETTINGS@, "--append-system-prompt", "{prompt}"],
-          "resume": ["--resume", "{session}", "--mcp-config", "{\"mcpServers\":{\"ddak\":{\"type\":\"http\",\"url\":\"{chat}\"}}}", "--allowedTools", "mcp__ddak", "--settings", @CLAUDE_SETTINGS@, "--append-system-prompt", "{prompt}"],
-          "shiftEnter": "\u001b\r"
+          "cli": "claude"
         },
         {
           "name": "artist",
           "role": @ARTIST_ROLE@,
-          "command": "codex",
-          "args": ["-s", "workspace-write", "-c", "mcp_servers.ddak.url=\"{chat}\"", "-c", "mcp_servers.ddak.default_tools_approval_mode=\"approve\"", "-c", "developer_instructions={prompt:toml}", "-c", "check_for_update_on_startup=false"],
-          "resume": ["resume", "{thread}", "-s", "workspace-write", "-c", "mcp_servers.ddak.url=\"{chat}\"", "-c", "mcp_servers.ddak.default_tools_approval_mode=\"approve\"", "-c", "developer_instructions={prompt:toml}", "-c", "check_for_update_on_startup=false"],
-          "shiftEnter": "\u001b\r"
+          "cli": "codex"
         }
       ]
     }
@@ -237,7 +230,8 @@ const OLD_CLAUDE_SETTINGS: [&str; 2] = [
     r#"{"hooks":{"Notification":[{"matcher":"permission_prompt","hooks":[{"type":"command","command":"curl -s -m 2 -X POST {attention} >/dev/null 2>&1","async":true}]}],"SessionStart":[{"hooks":[{"type":"command","command":"curl -s -m 2 --data-binary @- {sessionStart} >/dev/null 2>&1 || true"}]}]}}"#,
 ];
 
-fn render(claude_settings: &str) -> String {
+// 파일이 없을 때 써 두는 기본 설정 (TEMPLATE에 규약·역할을 JSON 문자열로 넣는다)
+pub fn default_config() -> String {
     let json = |s: &str| serde_json::to_string(s).unwrap_or_default();
     TEMPLATE
         .replace("@RULES@", &json(RULES))
@@ -246,42 +240,103 @@ fn render(claude_settings: &str) -> String {
         .replace("@DESIGN_RULES@", &json(&design_rules()))
         .replace("@DIRECTOR_ROLE@", &json(&director_role()))
         .replace("@ARTIST_ROLE@", &json(ARTIST_ROLE))
-        .replace("@CLAUDE_SETTINGS@", &json(claude_settings))
-}
-
-// 파일이 없을 때 써 두는 기본 설정 (TEMPLATE에 규약·역할·claude 설정을 JSON 문자열로 넣는다)
-pub fn default_config() -> String {
-    render(CLAUDE_SETTINGS)
 }
 
 // 세션 인자 (args, resume)
 type Args = (Vec<String>, Option<Vec<String>>);
 
-// 이전 기본 claude 인자들 → 새 기본 claude 인자. 기본 설정의 첫 세션(dev)에서 뽑는다.
+const CLAUDE_MCP: &str = r#"{"mcpServers":{"ddak":{"type":"http","url":"{chat}"}}}"#;
+const SHIFT_ENTER: &str = "\u{1b}\r";
+
+// claude 틀: 처음은 --session-id, 이어서 하기는 --resume (같은 옵션). settings는 --settings의 훅 JSON
+fn claude_template(settings: &str) -> (Vec<String>, Vec<String>) {
+    let with = |a: &str| -> Vec<String> {
+        [a, "{session}", "--mcp-config", CLAUDE_MCP, "--allowedTools", "mcp__ddak", "--settings", settings, "--append-system-prompt", "{prompt}"].map(String::from).to_vec()
+    };
+    (with("--session-id"), with("--resume"))
+}
+
+// codex 틀: 읽기 전용이면 -s read-only, 아니면 workspace-write. 이어서 하기는 resume {thread} 뒤에 같은 옵션
+fn codex_template(read_only: bool) -> (Vec<String>, Vec<String>) {
+    let mode = if read_only { "read-only" } else { "workspace-write" };
+    let opts: Vec<String> = [
+        "-s",
+        mode,
+        "-c",
+        r#"mcp_servers.ddak.url="{chat}""#,
+        "-c",
+        r#"mcp_servers.ddak.default_tools_approval_mode="approve""#,
+        "-c",
+        "developer_instructions={prompt:toml}",
+        "-c",
+        "check_for_update_on_startup=false",
+    ]
+    .map(String::from)
+    .to_vec();
+    let resume = ["resume", "{thread}"].map(String::from).into_iter().chain(opts.iter().cloned()).collect();
+    (opts, resume)
+}
+
+// 그 CLI·읽기 전용의 틀 (args, resume). 지킬 수 없는 조합(claude 읽기 전용)은 없다: 검증 오류 (badCli)
+pub fn cli_template(cli: &str, read_only: bool) -> Option<(Vec<String>, Vec<String>)> {
+    match (cli, read_only) {
+        ("claude", false) => Some(claude_template(CLAUDE_SETTINGS)),
+        ("codex", read_only) => Some(codex_template(read_only)),
+        _ => None,
+    }
+}
+
+// cli가 있는 세션의 명령·인자를 틀로 채운다. 파일의 args는 추가 인자라 처음과 이어서 하기 인자 뒤에 붙인다.
+// cli와 command·resume을 함께 적었거나 지킬 수 없는 조합이면 오류
+fn expand(g: &mut Groups) -> Result<(), CodeError> {
+    for group in g.groups.iter_mut() {
+        for s in group.sessions.iter_mut() {
+            let Some(cli) = s.cli.clone() else { continue };
+            let bad = || code_err("badCli", format!("{}/{}", group.id, s.name));
+            if !s.command.is_empty() || s.resume.is_some() {
+                return Err(bad());
+            }
+            let (args, resume) = cli_template(&cli, s.read_only).ok_or_else(bad)?;
+            let extra = std::mem::take(&mut s.args);
+            s.command = cli;
+            s.args = args.into_iter().chain(extra.iter().cloned()).collect();
+            s.resume = Some(resume.into_iter().chain(extra).collect());
+            s.shift_enter.get_or_insert_with(|| SHIFT_ENTER.to_string());
+        }
+    }
+    Ok(())
+}
+
+// 틀과 같은 세션이면 그 CLI (틀 뒤에 처음·이어서 하기에 같은 추가 인자가 붙은 것도). 예전 파일·저장된 창을 알아볼 때
+fn cli_of(command: &str, args: &[String], resume: Option<&[String]>, read_only: bool) -> Option<&'static str> {
+    let cli = ["claude", "codex"].into_iter().find(|c| *c == command)?;
+    let (t_args, t_resume) = cli_template(cli, read_only)?;
+    let (resume, extra) = (resume?, args.strip_prefix(t_args.as_slice())?);
+    (resume.strip_prefix(t_resume.as_slice())? == extra).then_some(cli)
+}
+
+// 이전 기본 claude 인자들 → 새 기본 claude 인자
 fn claude_upgrade() -> &'static (Vec<Args>, Args) {
     static PAIR: std::sync::OnceLock<(Vec<Args>, Args)> = std::sync::OnceLock::new();
     PAIR.get_or_init(|| {
         let dev = |settings: &str| {
-            let g: Groups = serde_json::from_str(&render(settings)).expect("기본 설정");
-            let s = g.groups.into_iter().next().and_then(|g| g.sessions.into_iter().next()).expect("기본 설정의 dev");
-            (s.args, s.resume)
+            let (args, resume) = claude_template(settings);
+            (args, Some(resume))
         };
         (OLD_CLAUDE_SETTINGS.iter().map(|s| dev(s)).collect(), dev(CLAUDE_SETTINGS))
     })
 }
 
-// 이전 기본 codex 인자 → 새 기본 codex 인자 (reviewer, artist). 이전 기본은 resume의 {thread} 자리가 --last였다.
+// 이전 기본 codex 인자 → 새 기본 codex 인자 (읽기 전용·쓰기). 이전 기본은 resume의 {thread} 자리가 --last였다.
 fn codex_upgrade() -> &'static Vec<(Args, Args)> {
     static PAIRS: std::sync::OnceLock<Vec<(Args, Args)>> = std::sync::OnceLock::new();
     PAIRS.get_or_init(|| {
-        let g: Groups = serde_json::from_str(&default_config()).expect("기본 설정");
-        g.groups
+        [true, false]
             .into_iter()
-            .flat_map(|g| g.sessions)
-            .filter(|s| s.resume.as_ref().is_some_and(|r| r.iter().any(|a| a == "{thread}")))
-            .map(|s| {
-                let old = s.resume.as_ref().map(|r| r.iter().map(|a| if a == "{thread}" { "--last".to_string() } else { a.clone() }).collect());
-                ((s.args.clone(), old), (s.args, s.resume))
+            .map(|read_only| {
+                let (args, resume) = codex_template(read_only);
+                let old = resume.iter().map(|a| if a == "{thread}" { "--last".to_string() } else { a.clone() }).collect();
+                ((args.clone(), Some(old)), (args, Some(resume)))
             })
             .collect()
     })
@@ -306,6 +361,10 @@ fn upgrade_args(args: &mut Vec<String>, resume: &mut Option<Vec<String>>) -> boo
 fn upgrade(g: &mut Groups) {
     for s in g.groups.iter_mut().flat_map(|g| g.sessions.iter_mut()) {
         upgrade_args(&mut s.args, &mut s.resume);
+        // 틀과 같은 예전 세션은 그 CLI로 알아본다 (인자는 이미 같으니 그대로)
+        if s.cli.is_none() {
+            s.cli = cli_of(&s.command, &s.args, s.resume.as_deref(), s.read_only).map(str::to_string);
+        }
     }
     // 규약이 이전 기본과 글자 그대로 같은 그룹만 새 기본으로 (재리뷰 횟수를 협업 제한에서 넣게). 고친 규약은 그대로
     let old = old_rules();
@@ -341,6 +400,15 @@ pub fn upgrade_saved(text: &str) -> Option<String> {
             obj.insert("args".into(), serde_json::json!(args));
             obj.insert("resume".into(), serde_json::json!(resume));
             changed = true;
+        }
+        // 틀과 같은 창은 그 CLI로 알아본다 (이름 줄의 CLI 칩, 이어서 할 때 모델 보충)
+        if obj.get("cli").is_none() {
+            let command = obj.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            let read_only = obj.get("readOnly").and_then(|v| v.as_bool()).unwrap_or(false);
+            if let Some(cli) = cli_of(command, &args, resume.as_deref(), read_only) {
+                obj.insert("cli".into(), serde_json::json!(cli));
+                changed = true;
+            }
         }
     }
     changed.then(|| state.to_string())
@@ -378,8 +446,9 @@ fn validate(g: &Groups) -> Result<(), CodeError> {
 }
 
 fn parse(bytes: &[u8]) -> Result<Groups, CodeError> {
-    let groups: Groups = serde_json::from_slice(bytes).map_err(|e| code_err("badJson", e))?;
+    let mut groups: Groups = serde_json::from_slice(bytes).map_err(|e| code_err("badJson", e))?;
     validate(&groups)?;
+    expand(&mut groups)?;
     Ok(groups)
 }
 
@@ -417,6 +486,24 @@ pub fn groups_dir(app: AppHandle) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 예전 형식(인자를 직접 적은) 기본 설정 파일: cli 세션을 그 틀의 명령·인자로 풀어 쓴다. settings는 claude의 --settings
+    fn render(settings: &str) -> String {
+        let mut v: serde_json::Value = serde_json::from_str(&default_config()).unwrap();
+        for g in v["groups"].as_array_mut().unwrap() {
+            for s in g["sessions"].as_array_mut().unwrap() {
+                let o = s.as_object_mut().unwrap();
+                let Some(cli) = o.remove("cli").and_then(|c| c.as_str().map(str::to_string)) else { continue };
+                let read_only = o.get("readOnly").and_then(|v| v.as_bool()).unwrap_or(false);
+                let (args, resume) = if cli == "claude" { claude_template(settings) } else { codex_template(read_only) };
+                o.insert("command".into(), serde_json::json!(cli));
+                o.insert("args".into(), serde_json::json!(args));
+                o.insert("resume".into(), serde_json::json!(resume));
+                o.insert("shiftEnter".into(), serde_json::json!(SHIFT_ENTER));
+            }
+        }
+        v.to_string()
+    }
 
     #[test]
     fn default_is_valid() {
@@ -620,9 +707,14 @@ mod tests {
         let v2 = &olds[1];
         let saved = serde_json::json!({ "version": 1, "tabs": [], "sessions": { "2": pane(&old.0, &old.1), "3": pane(&custom, &old.1), "4": pane(&v2.0, &v2.1) } }).to_string();
         let up: serde_json::Value = serde_json::from_str(&upgrade_saved(&saved).expect("바뀜")).unwrap();
-        assert_eq!(up["sessions"]["2"], pane(&new.0, &new.1));
+        let tagged = |args: &Vec<String>, resume: &Option<Vec<String>>| {
+            let mut v = pane(args, resume);
+            v["cli"] = serde_json::json!("claude");
+            v
+        };
+        assert_eq!(up["sessions"]["2"], tagged(&new.0, &new.1));
         assert_eq!(up["sessions"]["3"], pane(&custom, &old.1));
-        assert_eq!(up["sessions"]["4"], pane(&new.0, &new.1));
+        assert_eq!(up["sessions"]["4"], tagged(&new.0, &new.1));
         assert_eq!(upgrade_saved(&up.to_string()), None, "두 번째는 바꿀 것이 없음");
         assert_eq!(upgrade_saved("{broken"), None);
 
@@ -653,8 +745,8 @@ mod tests {
         let pairs = codex_upgrade();
         assert_eq!(pairs.len(), 2);
         // 이전 기본 설정 파일: reviewer·artist가 바뀌고, dev·director와 셸은 그대로
-        let old_text = default_config().replace(r#""resume", "{thread}""#, r#""resume", "--last""#);
-        assert_ne!(old_text, default_config());
+        let old_text = render(CLAUDE_SETTINGS).replace(r#""{thread}""#, r#""--last""#);
+        assert_ne!(old_text, render(CLAUDE_SETTINGS));
         let mut old = parse(old_text.as_bytes()).unwrap();
         assert_eq!(old.groups[0].sessions[1].resume.as_ref().unwrap()[1], "--last");
         upgrade(&mut old);
@@ -671,9 +763,54 @@ mod tests {
         let pane = |args: &Vec<String>, resume: &Option<Vec<String>>| {
             serde_json::json!({ "name": "reviewer", "command": "codex", "args": args, "resume": resume, "readOnly": true, "sid": "S", "cur": "C", "prompt": "P" })
         };
+        let tagged = |args: &Vec<String>, resume: &Option<Vec<String>>| {
+            let mut v = pane(args, resume);
+            v["cli"] = serde_json::json!("codex");
+            v
+        };
         let saved = serde_json::json!({ "version": 1, "tabs": [], "sessions": { "2": pane(old_args, old_resume), "3": pane(&args, &resume) } }).to_string();
         let up: serde_json::Value = serde_json::from_str(&upgrade_saved(&saved).expect("바뀜")).unwrap();
-        assert_eq!(up["sessions"]["2"], pane(&new.0, &new.1));
-        assert_eq!(up["sessions"]["3"], pane(&args, &resume));
+        // 새 기본 틀과 같아진 창은 codex로 알아본다 (docs/session-cli-plan.md 1단계)
+        assert_eq!(up["sessions"]["2"], tagged(&new.0, &new.1));
+        assert_eq!(up["sessions"]["3"], tagged(&args, &resume));
+    }
+
+    // CLI 틀 (docs/session-cli-plan.md 1단계): 기본 설정은 cli로 적고 인자는 틀이 만든다. 파일의 args는 추가 인자.
+    // 지킬 수 없는 조합·모르는 CLI·cli와 command를 함께 적음은 오류. 예전 파일의 틀과 같은 세션은 읽을 때 알아본다
+    #[test]
+    fn cli_templates() {
+        let g = parse(default_config().as_bytes()).unwrap();
+        let (dev, reviewer, artist) = (&g.groups[0].sessions[0], &g.groups[0].sessions[1], &g.groups[1].sessions[1]);
+        assert_eq!((dev.cli.as_deref(), reviewer.cli.as_deref(), artist.cli.as_deref()), (Some("claude"), Some("codex"), Some("codex")));
+        let (args, resume) = claude_template(CLAUDE_SETTINGS);
+        assert_eq!((dev.command.as_str(), &dev.args, dev.resume.as_ref()), ("claude", &args, Some(&resume)));
+        assert_eq!((&reviewer.args, reviewer.resume.as_ref()), (&codex_template(true).0, Some(&codex_template(true).1)));
+        assert_eq!(artist.args, codex_template(false).0);
+        assert_eq!(reviewer.shift_enter.as_deref(), Some("\x1b\r"));
+        // 추가 인자는 처음·이어서 하기 둘 다 틀 뒤에
+        let one = |session: &str| format!(r#"{{"default":"a","groups":[{{"id":"a","name":"A","sessions":[{session}]}}]}}"#);
+        let g = parse(one(r#"{"name":"r","cli":"codex","readOnly":true,"args":["--search"],"shiftEnter":"x"}"#).as_bytes()).unwrap();
+        let s = &g.groups[0].sessions[0];
+        assert_eq!((s.args.last().map(String::as_str), s.resume.as_ref().unwrap().last().map(String::as_str)), (Some("--search"), Some("--search")));
+        assert_eq!(s.args.len(), codex_template(true).0.len() + 1);
+        assert_eq!(s.shift_enter.as_deref(), Some("x"));
+        let code = |session: &str| parse(one(session).as_bytes()).unwrap_err().code;
+        assert_eq!(code(r#"{"name":"r","cli":"claude","readOnly":true}"#), "badCli");
+        assert_eq!(code(r#"{"name":"r","cli":"gemini"}"#), "badCli");
+        assert_eq!(code(r#"{"name":"r","cli":"codex","command":"codex"}"#), "badCli");
+        assert_eq!(code(r#"{"name":"r","cli":"codex","resume":[]}"#), "badCli");
+        // 예전 파일: 틀과 같은 세션은 그 CLI로, 처음·이어서 하기에 같은 추가 인자가 붙은 것도. 한쪽에만 붙었거나 다른 것은 그대로
+        let mut old = parse(render(CLAUDE_SETTINGS).as_bytes()).unwrap();
+        assert!(old.groups.iter().flat_map(|g| &g.sessions).all(|s| s.cli.is_none()));
+        upgrade(&mut old);
+        let clis: Vec<_> = old.groups.iter().flat_map(|g| &g.sessions).map(|s| s.cli.as_deref()).collect();
+        assert_eq!(clis, [Some("claude"), Some("codex"), Some("claude"), Some("codex")]);
+        let (t_args, t_resume) = codex_template(true);
+        let plus = |v: &Vec<String>, extra: &str| v.iter().cloned().chain([extra.to_string()]).collect::<Vec<_>>();
+        assert_eq!(cli_of("codex", &plus(&t_args, "--search"), Some(&plus(&t_resume, "--search")), true), Some("codex"));
+        assert_eq!(cli_of("codex", &plus(&t_args, "--search"), Some(&t_resume), true), None);
+        assert_eq!(cli_of("codex", &t_args, Some(&t_resume), false), None, "읽기 전용이 다르면 다른 틀");
+        assert_eq!(cli_of("codex", &t_args, None, true), None);
+        assert_eq!(cli_of("bash", &t_args, Some(&t_resume), true), None);
     }
 }

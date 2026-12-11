@@ -21,7 +21,19 @@ export const isViewer = (t: Tab) => !!(t.git || t.doc);
 // ({session}), codex의 {thread}는 --last.
 // prompt: 세션을 만들 때 정한 프롬프트 (인자의 {prompt}, useGroups.ts promptOf). resumed: 복원한 세션이라 이어서 하기(resume)
 // 인자로 띄운다.
-export type PaneSession = Session & { setup?: boolean; sid?: string; cur?: string; prompt?: string; resumed?: boolean };
+// curAt: cur를 받은 시각 (ISO). codexMark: codex 창 표시 `<sid>.<세대>` (역할 글 끝에 붙여 기록 파일에서 이 창이 만든 대화를
+// 찾는다), codexSince: 그 세대를 시작한 시각 (src-tauri/src/convo.rs, docs/session-cli-plan.md "codex 대화 찾기")
+export type PaneSession = Session & { setup?: boolean; sid?: string; cur?: string; curAt?: string; prompt?: string; resumed?: boolean; codexMark?: string; codexSince?: string };
+
+// 새 창의 세션: 창마다 새 sid, codex면 새 세대의 창 표시
+export function newPaneSession(session: Session, extra: Partial<PaneSession> = {}): PaneSession {
+  const sid = crypto.randomUUID();
+  const codex = session.cli === "codex" ? { codexMark: `${sid}.${crypto.randomUUID().slice(0, 8)}`, codexSince: new Date().toISOString() } : {};
+  return { ...session, ...extra, sid, ...codex };
+}
+
+// codex 창 표시 줄 (convo.rs mark_line과 같아야 한다)
+export const markLine = (mark: string) => `ddak pane: ${mark}`;
 // 작업그룹 준비. 세션(CLI)은 준비가 성공하거나 사용자가 "그래도 시작"을 누를 때까지(started) 띄우지 않는다.
 // pane: 준비 창 (닫았으면 null). run: 몇 번째 실행인지 (다시 준비하면 터미널을 새로 만들고, 이전 실행의 종료는
 // 무시한다). code: 실패한 종료 코드, null이면 중단 (창을 닫음·시그널). spawnFailed: 준비 창의 터미널을 만들지 못함
@@ -88,7 +100,11 @@ function isSession(v: unknown): v is PaneSession {
     (v.shiftEnter === null || isString(v.shiftEnter)) &&
     isOptString(v.sid) &&
     isOptString(v.cur) &&
-    isOptString(v.prompt)
+    isOptString(v.curAt) &&
+    isOptString(v.prompt) &&
+    (v.cli === undefined || v.cli === "claude" || v.cli === "codex") &&
+    isOptString(v.codexMark) &&
+    isOptString(v.codexSince)
   );
 }
 
@@ -171,7 +187,51 @@ export function fromSaved(text: string, root: string): State | null {
 // fallbackVars: fallback에만 덮어쓸 값. 대화 ID를 알려 오는 창(처음 인자에 {sessionStart})은 새로 시작할 때 새 ID를 쓴다:
 // 앞 ID로 시작하면 claude가 "already in use"로 거절한다. 새 ID는 훅이 알려 cur가 된다. 알려 오지 않는 창은 새 ID를 저장할
 // 길이 없어서 지금처럼 같은 ID로 (리뷰 R1, docs/reviews/2026-10-31-claude-session-follow.md). 터미널은 띄울 때 한 번만 읽는다.
-export function commandOf(s: PaneSession | undefined): {
+// launch: 잘 아는 CLI의 복원 창을 띄우기 전에 정한 것 (Workspace가 convo.rs로 정한다). thread: 이을 codex 대화, fresh: 대화가
+// 없었거나 사용자가 새로 시작을 고름 (처음 인자로), model·effort: 그 대화의 마지막 값 (이어서 하기 인자 뒤에 붙인다: claude는
+// effort를, codex는 둘 다 되살리지 않는다, docs/reviews/2026-12-11-session-cli-stage0.md)
+export type Launch = { thread?: string; fresh?: boolean; model?: string; effort?: string };
+
+// 이어서 하기 인자에 기록의 마지막 모델·effort를 붙인다. 대화 기록이 설정보다 우선한다 (사용자 결정 #640: 마지막에 쓰던 모델로
+// 이어 가기): 기록에 값이 있으면 설정(추가 인자)의 같은 옵션을 모든 형식에서 빼고 붙인다. codex는 같은 옵션을 두 번 받으면
+// 끝난다 (코드 리뷰 R5). 기록에 값이 없으면 설정의 옵션을 그대로 둔다. 설정의 모델은 새로 시작할 때 그대로 쓰인다.
+// - codex 모델: -m X, -mX, --model X, --model=X. effort: -c/--config의 model_reasoning_effort=… (-cX, --config=X 포함)
+// - claude 모델: --model X, --model=X. effort: --effort X, --effort=X
+export function withModel(cli: PaneSession["cli"], args: string[], launch: Launch | undefined): string[] {
+  const model = launch?.model;
+  const effort = launch?.effort;
+  if ((cli !== "claude" && cli !== "codex") || (!model && !effort)) return args;
+  const isEffort = (v: string) => v.trim().startsWith("model_reasoning_effort=");
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (model && (a === "--model" || (cli === "codex" && a === "-m"))) {
+      i++;
+      continue;
+    }
+    if (model && (a.startsWith("--model=") || (cli === "codex" && a.startsWith("-m") && !a.startsWith("--")))) continue;
+    if (cli === "claude" && effort && a === "--effort") {
+      i++;
+      continue;
+    }
+    if (cli === "claude" && effort && a.startsWith("--effort=")) continue;
+    if (cli === "codex" && (a === "-c" || a === "--config") && i + 1 < args.length) {
+      // 값을 옵션으로 잘못 보지 않게 짝으로 넘긴다
+      if (!(effort && isEffort(args[i + 1]))) out.push(a, args[i + 1]);
+      i++;
+      continue;
+    }
+    if (cli === "codex" && effort && ((a.startsWith("-c") && !a.startsWith("--") && isEffort(a.slice(2))) || (a.startsWith("--config=") && isEffort(a.slice(9))))) continue;
+    out.push(a);
+  }
+  if (cli === "claude") return [...out, ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : [])];
+  return [...out, ...(model ? ["-m", model] : []), ...(effort ? ["-c", `model_reasoning_effort=${effort}`] : [])];
+}
+
+export function commandOf(
+  s: PaneSession | undefined,
+  launch?: Launch,
+): {
   command?: string[];
   fallback?: string[];
   vars?: Record<string, string>;
@@ -179,17 +239,21 @@ export function commandOf(s: PaneSession | undefined): {
 } {
   if (!s?.command) return {};
   // {thread}: CLI가 알려 온 대화 ID (codex는 채팅 도구 호출로 알린다, chat.rs codex_thread), 아직 없으면 --last (그 폴더의
-  // 가장 최근 대화). codex는 ddak이 정한 sid로 이어 갈 수 없어서 {session}과 따로 둔다 (기본 설정 resume {thread})
-  const vars = { session: s.cur ?? s.sid ?? "", thread: s.cur ?? "--last", prompt: s.prompt ?? "" };
+  // 가장 최근 대화). codex는 ddak이 정한 sid로 이어 갈 수 없어서 {session}과 따로 둔다 (기본 설정 resume {thread}).
+  // 잘 아는 codex 창은 띄우기 전에 정한 대화(launch.thread)를 쓴다 (--last를 쓰지 않는다)
+  // codex 창 표시: 역할 글 끝에 붙인다 (대화를 만들 때 기록 파일에 남는다)
+  const prompt = s.cli === "codex" && s.codexMark ? [s.prompt, markLine(s.codexMark)].filter(Boolean).join("\n\n") : (s.prompt ?? "");
+  const vars = { session: s.cur ?? s.sid ?? "", thread: launch?.thread ?? s.cur ?? "--last", prompt };
   const first = [s.command, ...s.args];
-  if (!s.resumed || !s.resume) return { command: first, vars };
+  if (!s.resumed || !s.resume || launch?.fresh) return { command: first, vars };
   const reports = s.args.some((a) => a.includes("{sessionStart}"));
-  return { command: [s.command, ...s.resume], fallback: first, vars, fallbackVars: reports ? { session: crypto.randomUUID() } : undefined };
+  return { command: [s.command, ...withModel(s.cli, s.resume, launch)], fallback: first, vars, fallbackVars: reports ? { session: crypto.randomUUID() } : undefined };
 }
 
 // CLI가 알린 새 대화 ID를 창 키(sid)로 찾은 창의 cur에 둔다 (같으면 그대로: 저장하지 않게). 준비 창은 없다.
-export function followSession(sessions: Record<number, PaneSession>, key: string, id: string): Record<number, PaneSession> {
+// 받은 시각(curAt)도 둔다: codex 대화 찾기에서 창 표시로 찾은 대화와 어느 쪽이 나중인지 본다 (convo.rs)
+export function followSession(sessions: Record<number, PaneSession>, key: string, id: string, at = new Date().toISOString()): Record<number, PaneSession> {
   const hit = Object.entries(sessions).find(([, x]) => x.sid === key && !x.setup);
   if (!hit || (hit[1].cur ?? hit[1].sid) === id) return sessions;
-  return { ...sessions, [hit[0]]: { ...hit[1], cur: id } };
+  return { ...sessions, [hit[0]]: { ...hit[1], cur: id, curAt: at } };
 }

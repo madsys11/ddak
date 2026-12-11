@@ -246,7 +246,9 @@ export function Terminal({ cwd, command, fallback, vars, fallbackVars, shiftEnte
       } else if (payload.pty === id) turnNow(payload);
     });
 
-    const { command, fallback, vars, fallbackVars, shellAfter, chat } = latest.current;
+    const { fallback, vars, fallbackVars, shellAfter, chat } = latest.current;
+    // 자체 테스트: 띄울 명령을 바꿔 끼운다 (진짜 claude·codex를 띄우지 않고 받은 인자를 화면에 보이게)
+    const command = import.meta.env.DEV && devHooks.spawnCommand && latest.current.command ? devHooks.spawnCommand(latest.current.command) : latest.current.command;
     const args = { cwd, cols: term.cols, rows: term.rows, onData, command: command ?? null, fallback: fallback ?? null, vars: vars ?? null, fallbackVars: fallbackVars ?? null, shellAfter: shellAfter ?? null, chat: chat ?? null };
     // 등록에 실패해도 터미널은 띄운다 (깨우기 배지만 못 본다)
     Promise.allSettled([wakes, turns]).then(() => (disposed ? new Promise<number>(() => {}) : invoke<number>("pty_spawn", args))).then(

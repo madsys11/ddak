@@ -20,10 +20,26 @@ import { type Group, groupChoices, isGroupTabOf, nextInstance, opensMany, prompt
 import { openLink } from "./terminalLinks";
 import { codexUpdated } from "./sessionRestart";
 import { cmdKey, keyLabels, otherKey, relativeTo } from "./platform";
-import { type PaneSession, type Setup, type State, type Tab, commandOf, followSession, fromSaved, isViewer, toSaved } from "./workspaceState";
+import { type Launch, type PaneSession, type Setup, type State, type Tab, commandOf, followSession, fromSaved, isViewer, newPaneSession, toSaved } from "./workspaceState";
 
 // 새로 만든 worktree 작업그룹 (src-tauri/src/worktrees.rs Created). setup: 준비 창에서 돌릴 명령 (복제 + 준비 스크립트)
 type Created = { name: string; path: string; setup: string[] | null };
+
+// 복원 창을 띄우기 전에 정하는 것 (convo.rs의 답과 그 상태)
+type Candidate = { id: string; first: string; lastAt: number; chosen: boolean };
+type Resolve =
+  | { kind: "resume"; id: string; model: string | null; effort: string | null }
+  | { kind: "fresh" }
+  | { kind: "ask"; candidates: Candidate[]; error: string | null };
+type ClaudeConvo = { exists: boolean; model: string | null; effort: string | null };
+type Launching =
+  | { key: string; state: "pending"; choice?: string }
+  | { key: string; state: "ready"; launch: Launch }
+  | { key: string; state: "ask"; prompt: string; candidates: Candidate[]; error: string | null };
+// 잘 아는 CLI의 복원 창은 띄우기 전에 정한다
+const needsLaunch = (session: PaneSession | undefined) => !!session && !session.setup && !!session.resumed && !!session.cli && !!session.command;
+// 묻는 창의 후보 글: 첫 메시지(없으면 대화 ID 앞부분)와 마지막 기록 시각
+const candidateLabel = (c: Candidate) => `${c.first || c.id.slice(0, 13)} · ${new Date(c.lastAt).toLocaleString()}`;
 
 type Action =
   | { type: "loaded"; saved: State | null; group: Group | null; blocked: boolean }
@@ -38,6 +54,7 @@ type Action =
   | { type: "askCloseDone" }
   | { type: "restartPane"; pane: number }
   | { type: "sessionId"; key: string; id: string }
+  | { type: "chooseConvo"; pane: number; id?: string }
   | { type: "focus"; pane: number }
   | { type: "reveal"; pane: number }
   | { type: "ratio"; tab: number; path: Path; ratio: number }
@@ -64,7 +81,7 @@ function addGroupTab(s: State, group: Group | null, cwd: string, made?: Created,
   let layout = row(panes);
   // 창마다 세션 ID를 정한다 (인자의 {session}, 복원할 때 같은 대화를 이어 가게). 프롬프트({prompt})도 지금 정해 저장한다.
   // 결과물 폴더({output})의 {name}은 그 탭의 이름: worktree 이름, 프로젝트 폴더 그룹의 이름, 첫 탭은 origin (코드 리뷰 R1)
-  const added: [number, PaneSession][] = sessions.map((x, i) => [panes[i], { ...x, sid: crypto.randomUUID(), prompt: promptOf(group!, x, undefined, made?.name ?? instance ?? "origin") }]);
+  const added: [number, PaneSession][] = sessions.map((x, i) => [panes[i], newPaneSession(x, { prompt: promptOf(group!, x, undefined, made?.name ?? instance ?? "origin") })]);
   let nextId = id + 1 + panes.length;
   let setup: Setup | undefined;
   if (made?.setup) {
@@ -193,6 +210,17 @@ function step(s: State, a: Action): State {
       const sessions = followSession(s.sessions, a.key, a.id);
       return sessions === s.sessions ? s : { ...s, sessions };
     }
+    // 이어 갈 codex 대화를 사용자가 고름 (묻는 창): 그 대화를 지금 받은 것처럼 cur·curAt으로 둔다. 새로 시작이면 새 세대의 창
+    // 표시로 (그 전 기록으로는 다시 묻지 않게, docs/session-cli-plan.md "codex 대화 찾기")
+    case "chooseConvo": {
+      const session = s.sessions[a.pane];
+      if (!session) return s;
+      const now = new Date().toISOString();
+      const next: PaneSession = a.id
+        ? { ...session, cur: a.id, curAt: now }
+        : { ...session, cur: undefined, curAt: undefined, codexMark: `${session.sid}.${crypto.randomUUID().slice(0, 8)}`, codexSince: now };
+      return { ...s, sessions: { ...s.sessions, [a.pane]: next } };
+    }
     // 세션 추가: 그 탭의 포커스된 창 오른쪽에 새 창을 두고 그 세션을 띄운다 (창마다 새 세션 ID)
     case "addSession": {
       const owner = s.tabs.find((t) => t.id === a.tab);
@@ -201,7 +229,7 @@ function step(s: State, a: Action): State {
       return {
         ...update(owner.id, (t) => ({ ...t, layout: split(t.layout, t.focus, "row", pane), focus: pane })),
         active: owner.id,
-        sessions: { ...s.sessions, [pane]: { ...a.session, sid: crypto.randomUUID() } },
+        sessions: { ...s.sessions, [pane]: newPaneSession(a.session) },
         nextId: s.nextId + 1,
       };
     }
@@ -369,8 +397,8 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
       delete next[kind];
       return next;
     });
-  const latest = useRef({ group, firstGroup, showError, clearError, onTreeRoot, onSummary, t, loaded: s.loaded, tabs: s.tabs });
-  latest.current = { group, firstGroup, showError, clearError, onTreeRoot, onSummary, t, loaded: s.loaded, tabs: s.tabs };
+  const latest = useRef({ group, firstGroup, showError, clearError, onTreeRoot, onSummary, t, loaded: s.loaded, tabs: s.tabs, sessions: s.sessions });
+  latest.current = { group, firstGroup, showError, clearError, onTreeRoot, onSummary, t, loaded: s.loaded, tabs: s.tabs, sessions: s.sessions };
   const creating = useRef(false);
   // 방금 만든 worktree 이름: 그 탭이 상태에 나타날 때까지 프로젝트 폴더 탭 이름으로 쓰지 않는다 (재리뷰 R4)
   const madeNames = useRef(new Set<string>());
@@ -431,6 +459,121 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
       mounted.current = false;
       for (const request of Object.values(pendingResult.current)) report(request, "failed", "the project was closed");
       pendingResult.current = {};
+    };
+  }, []);
+  // 잘 아는 CLI의 복원 창 (docs/session-cli-plan.md 1단계): 띄우기 전에 이을 대화와 그 모델을 정한다 (src-tauri/src/convo.rs).
+  // claude는 기록의 마지막 모델·effort를, codex는 창 표시·cur로 대화를 고르고(설명되지 않는 기록이 있으면 사용자에게 묻는다)
+  // 그 대화의 모델·effort를 이어서 하기 인자 뒤에 붙인다. 터미널 세대(key)마다 한 번. 정하는 동안·묻는 동안 터미널을 만들지 않는다.
+  // 묻기는 창 안의 목록과 채팅(폰 포함)의 창 선택 요청 둘 다로 (prompts.rs pane_ask_open, 어느 쪽에서 답해도 같다)
+  // 바꾸기는 모두 launchesRef를 먼저 바꾼다 (같은 틱에 온 두 답이 둘 다 묻는 중으로 보지 않게, 코드 리뷰 R1)
+  const [launches, setLaunches] = useState<Record<number, Launching>>({});
+  const launchesRef = useRef(launches);
+  const putLaunches = (next: Record<number, Launching>) => {
+    if (next === launchesRef.current) return;
+    launchesRef.current = next;
+    setLaunches(next);
+  };
+  const setLaunch = (pane: number, key: string, l: Launching | null) => {
+    const all = launchesRef.current;
+    if (l === null) putLaunches(all[pane]?.key === key ? without(all, pane) : all);
+    else putLaunches(all[pane] && all[pane].key !== key && l.state !== "pending" ? all : { ...all, [pane]: l });
+  };
+  const resolveLaunch = async (pane: number, key: string, session: PaneSession, tab: Tab) => {
+    const still = () => mounted.current && launchesRef.current[pane]?.key === key;
+    if (session.cli === "claude") {
+      const get = (import.meta.env.DEV && devHooks.claudeConvo) || ((id: string) => invoke<ClaudeConvo>("claude_convo", { id }));
+      const c = (await get(session.cur ?? session.sid ?? "").catch(() => null)) as ClaudeConvo | null;
+      if (still()) setLaunch(pane, key, { key, state: "ready", launch: { model: c?.model ?? undefined, effort: c?.effort ?? undefined } });
+      return;
+    }
+    const all = latest.current;
+    const ref = (x: PaneSession, cwd: string) => ({ cwd, mark: x.codexMark ?? null, since: x.codexSince ?? null, cur: x.cur ?? null, curAt: x.curAt ?? null });
+    // 같은 폴더의 다른 codex 창 (그 창이 지금 쓰는 대화는 설명된 기록이다)
+    const others = all.tabs.flatMap((t) =>
+      t.cwd === tab.cwd ? paneIds(t.layout).filter((p) => p !== pane && all.sessions[p]?.cli === "codex" && !all.sessions[p].setup).map((p) => ref(all.sessions[p], t.cwd)) : [],
+    );
+    const run = (import.meta.env.DEV && devHooks.codexResolve) || ((args: { pane: unknown; others: unknown[] }) => invoke<Resolve>("codex_resolve", args));
+    const r = ((await run({ pane: ref(session, tab.cwd), others }).catch((e) => ({ kind: "ask", candidates: [], error: String(e) }))) as Resolve);
+    if (!still()) return;
+    if (r.kind === "resume") setLaunch(pane, key, { key, state: "ready", launch: { thread: r.id, model: r.model ?? undefined, effort: r.effort ?? undefined } });
+    else if (r.kind === "fresh") setLaunch(pane, key, { key, state: "ready", launch: { fresh: true } });
+    else {
+      // 요청 id는 여기서 정해 묻는 상태에 먼저 둔다: 요청을 채팅에 올린 응답보다 폰의 답이 먼저 와도 찾는다 (코드 리뷰 R2)
+      const prompt = crypto.randomUUID().replace(/-/g, "");
+      setLaunch(pane, key, { key, state: "ask", prompt, candidates: r.candidates, error: r.error });
+      const name = `${tab.worktree ?? tab.instance ?? "origin"}/${session.name}`;
+      const question = [t("pane.askConvo", { name }), r.error ? t("pane.askConvoError", { error: r.error }) : t("pane.askConvoWhy")];
+      const opened = await invoke("pane_ask_open", { id: prompt, project: s.root, member: name, question, options: [...r.candidates.map(candidateLabel), t("pane.askConvoNew")] }).then(
+        async () => {
+          // 자체 테스트: 올린 응답이 늦게 오는 순서 (그 사이 폰의 답)
+          if (import.meta.env.DEV && devHooks.paneAskOpenDelay) await new Promise((r) => setTimeout(r, devHooks.paneAskOpenDelay));
+          return true;
+        },
+        () => false,
+      );
+      // 그 사이 답했거나 창이 닫혔으면 요청을 바로 닫는다
+      const now = launchesRef.current[pane];
+      if (opened && (!mounted.current || now?.key !== key || now.state !== "ask" || now.prompt !== prompt)) void invoke("pane_ask_close", { prompt, option: null }).catch(() => {});
+    }
+  };
+  // 묻는 창의 답 (창 안의 목록 또는 채팅·폰): choice가 후보 수와 같으면 새로 시작
+  // 처음 온 답 하나만 쓴다 (창·채팅·폰이 함께 답해도, 코드 리뷰 R1): 묻는 중일 때만 받고 바로 정하는 중(choice)으로 바꾼다.
+  // 모델을 읽어 온 뒤에도 그 답이 아직 지금 것일 때만 띄운다
+  const answerLaunch = async (pane: number, key: string, choice: number) => {
+    const l = launchesRef.current[pane];
+    if (!l || l.key !== key || l.state !== "ask") return;
+    const c = l.candidates[choice];
+    const token = c?.id ?? "new";
+    setLaunch(pane, key, { key, state: "pending", choice: token });
+    if (l.prompt) void invoke("pane_ask_close", { prompt: l.prompt, option: choice }).catch(() => {});
+    if (!c) {
+      dispatch({ type: "chooseConvo", pane });
+      setLaunch(pane, key, { key, state: "ready", launch: { fresh: true } });
+      return;
+    }
+    dispatch({ type: "chooseConvo", pane, id: c.id });
+    const get = (import.meta.env.DEV && devHooks.codexModelOf) || ((id: string) => invoke<{ model: string | null; effort: string | null }>("codex_model_of", { id }));
+    const m = (await get(c.id).catch(() => null)) as { model: string | null; effort: string | null } | null;
+    const now = launchesRef.current[pane];
+    if (mounted.current && now?.key === key && now.state === "pending" && now.choice === token) setLaunch(pane, key, { key, state: "ready", launch: { thread: c.id, model: m?.model ?? undefined, effort: m?.effort ?? undefined } });
+  };
+  // 띄울 창마다 정하기를 시작한다 (터미널 세대가 바뀌면 다시: ↻, 다시 띄우기). 닫힌 창·더 정할 필요가 없는 창의 것은 지운다
+  const resolveRef = useRef(resolveLaunch);
+  resolveRef.current = resolveLaunch;
+  useEffect(() => {
+    if (!s.loaded) return;
+    const live = new Set<number>();
+    for (const tab of s.tabs) {
+      if (isViewer(tab) || (tab.setup && !tab.setup.started)) continue;
+      for (const pane of paneIds(tab.layout)) {
+        const session = s.sessions[pane];
+        if (!session || !needsLaunch(session)) continue;
+        live.add(pane);
+        const key = `term-${runs[tab.id] ?? 0}-${paneRuns[pane] ?? 0}`;
+        const old = launchesRef.current[pane];
+        if (old?.key === key) continue;
+        if (old?.state === "ask" && old.prompt) void invoke("pane_ask_close", { prompt: old.prompt, option: null }).catch(() => {});
+        putLaunches({ ...launchesRef.current, [pane]: { key, state: "pending" } });
+        void resolveRef.current(pane, key, session, tab);
+      }
+    }
+    for (const [p, l] of Object.entries(launchesRef.current)) {
+      if (live.has(Number(p))) continue;
+      if (l.state === "ask" && l.prompt) void invoke("pane_ask_close", { prompt: l.prompt, option: null }).catch(() => {});
+      putLaunches(without(launchesRef.current, Number(p)));
+    }
+  }, [s.loaded, s.tabs, s.sessions, runs, paneRuns]);
+  const answerLaunchRef = useRef(answerLaunch);
+  answerLaunchRef.current = answerLaunch;
+  useEffect(() => {
+    const unlisten = listen<{ prompt: string; option: number }>("pane-ask-answer", ({ payload }) => {
+      const hit = Object.entries(launchesRef.current).find(([, l]) => l.state === "ask" && l.prompt === payload.prompt);
+      if (hit) void answerLaunchRef.current(Number(hit[0]), hit[1].key, payload.option);
+    });
+    return () => {
+      unlisten.then((u) => u());
+      // 화면이 내려가면 열린 요청을 닫는다
+      for (const l of Object.values(launchesRef.current)) if (l.state === "ask" && l.prompt) void invoke("pane_ask_close", { prompt: l.prompt, option: null }).catch(() => {});
     };
   }, []);
   // 세션 다시 시작 (docs/spec.md "세션 다시 시작"): 옛 터미널을 내린 뒤 (안내로 바꾸면 Terminal이 PTY를 닫는다) 그 프로세스가
@@ -1032,6 +1175,10 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
               const waiting = session && !session.setup && setup && !setup.started;
               const termKey = session?.setup ? `setup-${setup?.run}` : `term-${runs[tab.id] ?? 0}-${paneRuns[id] ?? 0}`;
               keyOf.current[id] = termKey;
+              // 잘 아는 CLI의 복원 창: 이을 대화를 정한 뒤에 띄운다 (정하는 중·묻는 중에는 터미널 대신 안내)
+              const launching = needsLaunch(session) && !waiting ? launches[id] : undefined;
+              const launchReady = launching?.key === termKey && launching.state === "ready" ? launching.launch : undefined;
+              const launchBlock = needsLaunch(session) && !waiting && !launchReady;
               return (
               <div
                 key={id}
@@ -1098,12 +1245,39 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
                       <div>{t("setup.waiting")}</div>
                     )}
                   </div>
+                ) : launchBlock ? (
+                  <div className="setup-wait pane-launch" data-launch={launching?.key === termKey ? launching.state : "pending"}>
+                    {launching?.key === termKey && launching.state === "ask" ? (
+                      <div className="pane-ask">
+                        <div>{t("pane.askConvo", { name: session.name })}</div>
+                        <div className={launching.error ? "setup-wait-error" : "pane-ask-why"}>
+                          {launching.error ? t("pane.askConvoError", { error: launching.error }) : t("pane.askConvoWhy")}
+                        </div>
+                        <div className="pane-ask-options">
+                          {launching.candidates.map((c, i) => (
+                            <button key={c.id} className="secondary" data-convo={c.id} onClick={() => void answerLaunch(id, termKey, i)}>
+                              <span className="pane-ask-first">{c.first || t("pane.askConvoEmpty")}</span>
+                              <span className="pane-ask-meta">
+                                {new Date(c.lastAt).toLocaleString()}
+                                {c.chosen ? ` · ${t("pane.askConvoChosen")}` : ""}
+                              </span>
+                            </button>
+                          ))}
+                          <button data-convo="new" onClick={() => void answerLaunch(id, termKey, launching.candidates.length)}>
+                            {t("pane.askConvoNew")}
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div>{t("pane.launchResolving")}</div>
+                    )}
+                  </div>
                 ) : (
                   <Terminal
                     // 다시 준비하면 새 터미널에서 다시 돌린다
                     key={termKey}
                     cwd={tab.cwd}
-                    {...commandOf(session)}
+                    {...commandOf(session, launchReady)}
                     shiftEnter={session?.shiftEnter}
                     shiftEnterFor={shiftEnterFor}
                     shellAfter={session?.setup ? false : undefined}

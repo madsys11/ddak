@@ -532,6 +532,40 @@ button:hover {
   display: flex;
   gap: 8px;
 }
+/* 복원한 codex 창이 이어 갈 대화를 묻는 목록 (Workspace launchBlock) */
+.pane-ask {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: min(520px, 90%);
+  user-select: text;
+}
+.pane-ask-why {
+  font-size: 12px;
+}
+.pane-ask-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.pane-ask-options button {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  text-align: left;
+}
+.pane-ask-first {
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.pane-ask-meta {
+  font-size: 11px;
+  color: var(--fg-dim);
+}
 .tab-warn {
   flex-shrink: 0;
   font-weight: 700;

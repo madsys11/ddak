@@ -23,8 +23,9 @@ VS Code + Claude Code 대신 쓰는, 필요한 기능만 담은 가벼운 개인
 ```
 
 - **작업그룹 구성**: 세션 구성 여러 개의 묶음. 하나를 기본으로 지정한다.
-- **세션 구성**: 이름(역할) + 실행 명령 + 인자. ddak은 CLI를 해석하지 않는다.
-  읽기 전용·페르소나·첫 지시문은 각 CLI의 인자로 표현한다 (새 CLI가 와도 코드 수정 불필요).
+- **세션 구성**: 이름(역할) + 실행 명령 + 인자. 잘 아는 CLI(claude·codex)는 `cli`로 적으면 ddak의 틀이 채팅 연결·훅·역할
+  글·읽기 전용·이어서 하기 인자를 만든다. 그 밖의 CLI는 명령과 인자를 직접 적고 ddak은 해석하지 않는다 (새 CLI가 와도 코드
+  수정 불필요). 읽기 전용·페르소나·첫 지시문은 각 CLI의 인자로 표현한다.
 - **프로젝트**: ddak에 등록한 폴더. **저장소**: 그 안의 git 저장소 (`.git`이 있는 폴더, 서브모듈 포함).
 - **작업그룹**: 프로젝트 안에서 실제로 돌아가는 구성 하나. **탭 하나 = 작업그룹 하나, 분할 창 하나 = 세션 하나**.
   - 첫 작업그룹은 "원본": 원본 폴더에서 바로 작업. 닫아도 아무것도 지우지 않는다.
@@ -173,15 +174,51 @@ VS Code + Claude Code 대신 쓰는, 필요한 기능만 담은 가벼운 개인
     시작하면 claude가 "already in use"로 거절한다. 새 ID는 훅이 알려 `cur`가 된다.
   - 알려 오지 않는 창은 새 ID를 저장할 길이 없어서 같은 ID(`cur` 없으면 `sid`)로 시작한다.
   준비를 기다리던 탭의 세션은 뜬 적이 없어서 처음 인자로.
-- codex는 시작할 때 세션 ID·이름을 정할 수 없다. 대신 MCP `tools/call`마다 `params._meta["x-codex-turn-metadata"]`에 대화 ID
+- 잘 아는 CLI의 복원 창은 띄우기 전에 이을 대화와 모델을 정한다 (`convo.rs`, Workspace `launches`). 정하는 동안 창에는 "이어 갈
+  대화를 찾는 중"을 보이고 터미널을 만들지 않는다. 터미널 세대(↻, 다시 띄우기)마다 다시 정한다.
+  - 모델 보충: 이어서 할 때마다 그 대화의 기록을 그때 읽어 마지막 모델·effort를 이어서 하기 인자 뒤에 붙인다 (미리 저장해 둔
+    값에 기대지 않는다. CLI 안에서만 바꾸고 앱을 끝내도 다음에 바뀐 값으로). claude는 이어 가면 모델은 되살리지만 effort는
+    되살리지 않고 `/model` 뒤 메시지 없이 끝내면 그 전 모델로 이어 가서, 기록(`<CLAUDE_CONFIG_DIR 또는 ~/.claude>/projects/*/
+    <id>.jsonl`)을 끝에서부터 읽어 assistant 줄의 `message.model`·`effort`와 `/model` 명령 줄의 인자 중 나중 것을 `--model`·
+    `--effort`로 준다. codex는 둘 다 되살리지 않아서 기록 파일의 `turn_context`(`model`·`effort`)와 `thread_settings_applied`
+    (`thread_settings.model`·`reasoning_effort`, 화면의 `/model` 뒤 메시지 없이 끝낸 경우) 중 나중 줄을 `-m`·`-c model_reasoning_effort=`로
+    준다. 해석하지 못하는 줄과 null은 건너뛰고, 끝내 없으면 주지 않는다. 대화 기록이 설정보다 우선한다 (`withModel`): 기록에 값이
+    있으면 설정(추가 인자)의 같은 옵션을 이어서 하기 인자에서 모든 형식으로 빼고 붙인다 (codex `-m X`·`-mX`·`--model X`·`--model=X`,
+    `-c`·`--config`의 `model_reasoning_effort=`, claude `--model`·`--effort`의 두 형식. codex는 같은 옵션을 두 번 받으면 끝난다).
+    기록에 값이 없으면 설정의 옵션을 그대로 둔다. 설정의 모델은 새로 시작할 때 쓰인다. 새로 시작하는 세션에는 보충하지 않는다
+    (`docs/reviews/2026-12-11-session-cli-stage0.md`).
+  - 다시 켜도 모델이 같아 보이던 것은 CLI가 전체 기본값(claude `/model`은 `~/.claude/settings.json`, codex는 `config.toml`)을
+    쓰기 때문이다. 세션마다 다르게 쓰면 이것이 필요하다.
+- codex 대화 찾기 (`convo.rs` resolve_codex): codex는 시작할 때 대화 ID를 정할 수 없다. 잘 아는 codex 창은 역할 글 끝에 창 표시
+  `ddak pane: <sid>.<세대>`(`codexMark`)를 붙인다. 세대는 창을 codex로 만들 때(`newPaneSession`)와 새로 시작을 고를 때 새로
+  정하고 그 시각을 `codexSince`로 둔다. codex는 대화를 만들 때 이 글을 기록 파일(`<CODEX_HOME 또는 ~/.codex>/sessions/YYYY/MM/DD/
+  rollout-<로컬 시각>-<id>.jsonl`, 이어서 하기는 같은 파일에 붙는다) 앞쪽에 남기고, 화면의 `/new`로 만든 새 대화에도 남긴다.
+  메시지를 보내지 않은 창은 파일이 생기지 않는다.
+  - 근거 A: 지금 세대 표시가 든 파일 중 만든 시각(`session_meta.timestamp`)이 가장 늦은 것 (`codexSince` 날짜 하루 전부터의
+    날짜 폴더만 본다). 근거 B: 채팅 도구 호출이 알린 `cur`(아래)와 받은 시각 `curAt`. 둘 중 늦은 쪽을 잇는다 (파일 수정 시각은
+    다른 창이 그 대화를 이어 써도 바뀌어 쓰지 않는다).
+  - 설명되지 않는 기록: 같은 폴더(`session_meta.cwd`, 실제 경로도)의 파일 중 수정 시각이 기준(고른 근거의 시각, 없으면
+    `codexSince`, 예전 창은 없음) 뒤이고, 고른 파일도 다른 ddak codex 창이 같은 규칙으로 고른 파일도 아닌 것. 근거 B와 이 검사는
+    모든 날짜 폴더를 본다 (수정 시각만 먼저 보고 첫 줄을 읽는다).
+  - 설명되지 않는 기록이 없으면 고른 대화를 `resume <id>`로 잇고, 근거도 없으면 대화가 없었던 것이라 처음 인자로 새로 시작한다.
+    있으면(화면 안 `/resume`으로 옮기고 도구를 안 부름, ddak 밖에서 같은 폴더에 띄운 codex, 다른 창이 이 창의 옛 대화를 도구 없이
+    이어 씀) 묻는다. 기록 폴더를 읽지 못하거나 기록 파일의 첫 줄(`session_meta`)이 깨졌으면 오류와 함께 묻는다 (아직 빈 파일은
+    건너뛴다). 다른 창의 지금 대화도 그 창의 `codexSince`로 날짜를 줄여 정한다. `--last`는 쓰지 않는다.
+  - 묻기: 창 안의 목록(근거로 고른 대화, 설명되지 않는 대화 5개까지: 첫 사용자 메시지와 마지막 기록 시각, "새 대화로 시작")과
+    채팅의 창 선택 요청(아래 "선택 창 답하기")으로. 어느 쪽에서 답해도 같다. 대화를 고르면 그 대화를 `cur`·`curAt`(지금)으로,
+    새로 시작은 새 세대 표시로 저장해 그 전 기록으로는 다시 묻지 않는다. 고르기 전에는 CLI를 띄우지 않고, 다시 켜면 다시 묻는다.
+    묻는 중에 창을 닫거나 화면이 내려가면 요청도 닫는다. 처음 온 답 하나만 쓴다 (창·채팅·폰이 함께 답해도: 프론트는 답을 받는 즉시
+    정하는 중으로 바꾸고, 모델을 읽어 온 뒤에도 그 답이 지금 것일 때만 띄운다. Rust도 요청마다 첫 답만 받는다). 요청 id는 프론트가
+    정해 묻는 상태에 먼저 둔다 (요청을 올린 응답보다 폰의 답이 먼저 와도 찾는다).
+- 채팅 도구 호출의 대화 ID: codex는 MCP `tools/call`마다 `params._meta["x-codex-turn-metadata"]`에 대화 ID
   (`thread_id`)를 실어 보낸다 (codex-cli 0.175). 채팅 서버가 이것을 그 창(토큰)의 대화로 받아 `cur`에 저장하고 (`chat.rs`
   codex_thread: `thread_source`가 있으면 `user`일 때만, UUID 모양만. 창마다 마지막 ID와 다를 때만 `session-id`로 알린다,
   source `mcp`. 요청마다 스레드가 따로라 마지막 ID 갱신과 알림은 하나의 잠금 `session_order`로 묶어 호출 차례대로 알린다.
-  claude 훅의 알림도 같은 잠금), 기본 설정은 `resume {thread}`로 이어 간다. `{thread}`는 `cur`, 없으면 `--last`(그 폴더의 가장 최근 대화).
-  같은 폴더의 codex 창 여럿이 각자 자기 대화로 돌아온다 (전에는 모두 `--last`라 한 대화를 둘이 열어 하나가 잠겼다,
+  claude 훅의 알림도 같은 잠금), 프론트가 받은 시각과 함께 저장한다 (`curAt`, 위 근거 B). 틀의 이어서 하기는 `resume {thread}`다.
+  `{thread}`는 위에서 정한 대화, `cli` 없이 직접 적은 세션은 `cur`, 없으면 `--last`(그 폴더의 가장 최근 대화,
   `docs/reviews/2026-12-10-codex-resume-thread.md`).
-- 한계: codex 창이 채팅 도구를 한 번도 부르지 않았으면 대화 ID를 몰라 `--last`라, 같은 폴더의 다른 codex(ddak 밖에서 띄운 것
-  포함) 대화를 이어 갈 수 있다. 이어서 하기가 실패해 새로 시작한 codex는 새 대화가 도구를 부르기 전까지 `cur`가 앞 대화다.
+- 한계: 직접 적은 codex 세션(`cli` 없음)은 위 찾기를 하지 않아, 채팅 도구를 한 번도 부르지 않았으면 `--last`로 같은 폴더의 다른
+  codex 대화를 이어 갈 수 있다.
 - 한계: claude를 `/background`로 보낸 뒤 그 백그라운드 세션에서 한 번도 대화하지 않았으면, `claude stop` 뒤 이어서 하기가
   "No conversation found"로 실패한다 (그 대화의 transcript가 비어 있다). 앞 대화는 `claude --resume <앞 ID>`로 손으로 열 수 있지만
   ddak 인자는 빠진다.
@@ -539,9 +576,14 @@ Tauri 2 + React(TypeScript) + Rust. Electron은 쓰지 않는다 (무거움). �
 ### 작업그룹 구성 · 실행
 
 - 앱 데이터의 `groups.json` (`groups.rs`):
-  `{ default, shiftEnterFor?, groups: [{ id, name, rules?, sessions: [{ name, role?, command, args, resume, readOnly, shiftEnter }] }] }`.
+  `{ default, shiftEnterFor?, groups: [{ id, name, rules?, sessions: [{ name, role?, cli?, command, args, resume, readOnly, shiftEnter }] }] }`.
   없으면 기본 설정을 `create_new`로 써 둔다. 모르는 키는 오류. 편집은 앱 메뉴 "작업그룹 설정…"(`open -t`).
   파일이 바뀌면 다시 읽고(마지막 요청만 적용), 잘못되면 사이드바에 오류를 보이고 마지막으로 올바르던 설정을 쓴다.
+- CLI 틀 (`groups.rs` cli_template·expand): 세션에 `cli`(`claude` | `codex`)가 있으면 명령·처음 인자·이어서 하기 인자를 틀로
+  만들고, 파일의 `args`는 두 인자 뒤에 붙는 추가 인자다. `shiftEnter`가 없으면 ESC CR. 틀은 아래 기본 설정의 인자와 같다
+  (claude: dev, codex: 읽기 전용이면 reviewer, 아니면 artist). `cli`와 `command`·`resume`을 함께 적었거나, 모르는 `cli`이거나,
+  읽기 전용 claude(지킬 수 없는 조합)면 오류(`badCli`). 이미 있는 파일과 저장된 창에서 틀과 같은 세션(처음·이어서 하기에 같은
+  추가 인자가 붙은 것 포함)은 읽을 때 그 `cli`로 알아본다 (`cli_of`, 메모리에서만). 직접 적은 세션은 그대로다.
 - ⇧↩: 세션의 `shiftEnter`가 있으면 그것을 보낸다. 없는 터미널(그냥 셸 탭 등)은 누를 때 터미널 앞에서 도는 프로그램 이름
   (포그라운드 프로세스 그룹 대표의 띄운 이름(argv[0] 마지막 부분)과 실행 파일 이름(macOS `proc_name`) 순, `pty_foreground`)으로
   `shiftEnterFor`에서 먼저 맞는 것을 쓰고, 없으면 Enter. claude는 버전 파일(`versions/2.1.310`)을 가리키는 링크라 실행 파일 이름만으로는 못 찾는다.
@@ -558,7 +600,7 @@ Tauri 2 + React(TypeScript) + Rust. Electron은 쓰지 않는다 (무거움). �
   - 프롬프트는 세션을 만들 때 정해 그 창의 세션과 함께 저장한다 (`PaneSession.prompt`). 처음·복원·fallback에 같은 값을 쓰고,
     설정을 고쳐도 이미 연 창은 그대로다. 다른 그룹의 세션을 지금 탭에 더하면 그 세션이 든 그룹의 규약을 쓴다.
   - 프론트는 자리표시자를 바꾸지 않고 값(`vars`: session, prompt)을 `pty_spawn`에 넘긴다 (`workspaceState.ts` commandOf).
-- 기본 설정의 그룹: `dev-review`(기본, `opens: worktree`), `design`(`opens: project`, `output: design/{name}`). 셸 탭은 ＋ 메뉴의
+- 기본 설정의 그룹: `dev-review`(기본, `opens: worktree`), `design`(`opens: project`, `output: design/{name}`). 세션은 `cli`로 적는다. 셸 탭은 ＋ 메뉴의
   새 탭이라 shell 그룹은 두지 않는다 (예전 파일의 shell 그룹은 그대로 읽힌다). 이미 있는 파일에 `opens`가 없으면 읽을 때 id가
   `design`·`shell`이면 `project`, 그 밖은 `worktree`. 디자인 규약과 두 세션의 역할(director·artist)이 모두 예전 기본 글(경로가
   `design/`에 고정) 그대로이고 `output`이 없으면 읽을 때 새 기본 글(경로가 `{output}/` 아래)과 `output: design/{name}`으로 바꾼다
@@ -850,8 +892,8 @@ ddak 앱
   않는다 (겹치면 `-2`). 이름 파일을 읽지 못하거나 깨졌으면 그 실행에서는 메모리에만 두고 파일을 덮어쓰지 않는다.
   터미널을 닫으면 참여자에서 빠진다.
 - 참여: 세션을 띄울 때 창마다 추측할 수 없는 토큰을 만들고, 인자 안의 `{chat}`을 그 창의 주소
-  (`http://127.0.0.1:<포트>/mcp/<토큰>`)로 바꾼다. 서버는 주소로 보낸 사람을 안다. MCP를 붙이는 인자는 설정에 있다
-  (ddak은 CLI를 해석하지 않는다).
+  (`http://127.0.0.1:<포트>/mcp/<토큰>`)로 바꾼다. 서버는 주소로 보낸 사람을 안다. MCP를 붙이는 인자는 설정(잘 아는 CLI는 그
+  틀)에 있다.
   - claude: `--mcp-config '{"mcpServers":{"ddak":{"type":"http","url":"{chat}"}}}' --allowedTools mcp__ddak`
   - codex: `-c mcp_servers.ddak.url="{chat}" -c mcp_servers.ddak.default_tools_approval_mode="approve"`
     (없으면 도구마다 승인을 요구한다)
@@ -983,6 +1025,11 @@ ddak 앱
 
 세션의 프로그램(claude·codex)이 띄운 선택 창(권한 확인, 질문, 폴더 신뢰 등)을 채팅에서 보고 고른다. 맥 앞에 없어도 폰으로
 일을 이어 가게 한다 (선택 창이 떠 있는 동안은 채팅 알림도 미뤄져서 폰만으로는 풀 방법이 없었다).
+
+- 창 선택 요청: 터미널 없이 ddak이 직접 묻는 것 (복원한 codex 창이 이어 갈 대화, 위 "복원"). `pane_ask_open`으로 그 창의 채팅
+  이름으로 올리고(id는 프론트가 정한 16진수 32자, 겹치면 거절. 종류 question, 확인 없음, 답할 수 있음. 첫 답만 받고 그 뒤는 busy), 열린 목록(`chat_prompts`, 폰)에 함께 보인다. 답(`answer`)은 터미널에
+  쓰지 않고 `pane-ask-answer` 이벤트로 그 창에 알린다. 창이 고른 값을 쓰고 `pane_ask_close`로 닫으며 답을 기록한다. 창이 닫히면
+  기록 없이 닫는다.
 
 - 읽기 (`src/programStatus.ts` readDialog): 터미널이 사용자를 기다리는 동안 보이는 화면에서 1부터 이어지는 번호
   선택지(둘 이상, 커서 `❯`·`›`가 정확히 하나)를 찾는다. 상자 테두리(`│`)와 안내 줄(Esc to cancel 등)은 빼고, 다음 줄로 넘친

@@ -36,7 +36,7 @@ import { DEFAULT_SETTINGS as DEFAULT_PHONE_SETTINGS, parseSettings as parsePhone
 import { API_VERSION as PHONE_API, ApiError as PhoneApiError, api as phoneApi } from "./mobile/api";
 import type { Info, PushInfo } from "./mobile/api";
 import { en } from "./i18n/en";
-import { type PaneSession, commandOf, followSession, fromSaved } from "./workspaceState";
+import { type PaneSession, commandOf, followSession, fromSaved, markLine, newPaneSession, withModel } from "./workspaceState";
 import { screenPixelRatio, setZoomFactor } from "./zoom";
 import { involved as chatInvolved, NO_FILTER, applyFilter, chipMembers, everyoneMention, groupOf, groupsIn, loadFilter, saveFilter } from "./chatFilter";
 import { ChatText } from "./ChatText";
@@ -5290,6 +5290,186 @@ async function testGroupPick(root: string, first: Terminal) {
 // 작업그룹 종류 (docs/spec.md "작업그룹 종류"): ＋ 메뉴로 고른 그룹을 그 여는 곳에 연다. 프로젝트 폴더 그룹은 <id>-<n> 이름으로
 // 원본 폴더에 열고, 그 이름이 채팅 그룹과 결과물 폴더({output}의 {name})가 된다. 결과물 폴더를 나누지 않는 글 있는 그룹은
 // 하나만 연다 (리뷰 R1·R8). opensMany 판정은 단위로 본다
+// 세션 CLI 1단계 (docs/session-cli-plan.md): 잘 아는 CLI(cli)의 틀, codex 창 표시, 복원 창을 띄우기 전에 이을 대화·모델을 정하기,
+// 정할 수 없으면 묻기 (창 안 목록과 채팅·폰의 창 선택 요청). 진짜 claude·codex는 띄우지 않는다 (spawnCommand로 받은 인자를 찍는다)
+async function testSessionCli(root: string, first: Terminal) {
+  // 단위: 새 창 세션의 창 표시, 띄울 명령 (모델 인자, 새로 시작, 창 표시를 역할 글 끝에), 대화 ID를 받은 시각
+  const base = { name: "x", command: "codex", args: ["-c", "developer_instructions={prompt:toml}"], resume: ["resume", "{thread}", "-c", "developer_instructions={prompt:toml}"], readOnly: false, shiftEnter: null };
+  const cx = newPaneSession({ ...base, cli: "codex" }, { prompt: "Role" });
+  const plain = newPaneSession({ ...base, command: "sh" });
+  const resumed: PaneSession = { ...cx, resumed: true };
+  const r1 = commandOf(resumed, { thread: "T1", model: "gpt-6-luna", effort: "low" });
+  const r2 = commandOf(resumed, { fresh: true });
+  const cc = commandOf({ ...base, cli: "claude", command: "claude", args: ["--session-id", "{session}"], resume: ["--resume", "{session}"], sid: "S", resumed: true }, { model: "claude-haiku-5-5", effort: "low" });
+  const followed = followSession({ 1: { ...cx } }, cx.sid!, "NEW", "2026-12-11T00:00:00.000Z")[1];
+  check(
+    "세션 CLI: codex 새 창은 창 표시(<sid>.<세대>), 다른 창은 없음",
+    !!cx.codexMark?.startsWith(`${cx.sid}.`) && cx.codexMark.length > cx.sid!.length + 4 && !!cx.codexSince && !plain.codexMark,
+    `${cx.codexMark} ${plain.codexMark}`,
+  );
+  check(
+    "세션 CLI: 이어서 하기는 정한 대화·모델 인자, 새로 시작은 처음 인자, 창 표시는 역할 글 끝에",
+    r1.command?.join(" ") === "codex resume {thread} -c developer_instructions={prompt:toml} -m gpt-6-luna -c model_reasoning_effort=low" &&
+      r1.vars?.thread === "T1" &&
+      r1.vars?.prompt === `Role\n\n${markLine(cx.codexMark!)}` &&
+      r2.command?.join(" ") === "codex -c developer_instructions={prompt:toml}" &&
+      cc.command?.join(" ") === "claude --resume {session} --model claude-haiku-5-5 --effort low" &&
+      withModel("codex", ["a"], {}).join(" ") === "a" &&
+      // 대화 기록이 설정보다 우선: 설정의 같은 옵션을 모든 형식에서 빼고 붙인다 (사용자 결정 #640, 코드 리뷰 R5: codex는 -m 두 번을 거절)
+      withModel("codex", ["resume", "-m", "old", "-mold2", "--model", "old3", "--model=old4", "-s", "x"], { model: "new" }).join(" ") === "resume -s x -m new" &&
+      withModel("codex", ["-c", "model_reasoning_effort=high", "-cmodel_reasoning_effort=high", "--config", "model_reasoning_effort=high", "--config=model_reasoning_effort=high", "-c", "developer_instructions={prompt:toml}"], { effort: "low" }).join(" ") ===
+        "-c developer_instructions={prompt:toml} -c model_reasoning_effort=low" &&
+      withModel("codex", ["-m", "kept", "-c", "model_reasoning_effort=high"], { effort: "low" }).join(" ") === "-m kept -c model_reasoning_effort=low" &&
+      withModel("claude", ["--resume", "{session}", "--model", "opus", "--effort=max", "--append-system-prompt", "{prompt}"], { model: "a", effort: "low" }).join(" ") ===
+        "--resume {session} --append-system-prompt {prompt} --model a --effort low" &&
+      withModel("claude", ["--model", "opus"], { effort: "low" }).join(" ") === "--model opus --effort low" &&
+      commandOf({ ...plain, resumed: true }, { model: "m" }).command?.join(" ") === "sh resume {thread} -c developer_instructions={prompt:toml}",
+    [r1.command?.join(" "), r1.vars?.prompt, r2.command?.join(" "), cc.command?.join(" ")].join(" | "),
+  );
+  check("세션 CLI: 대화 ID를 받으면 받은 시각도 둔다", followed.cur === "NEW" && followed.curAt === "2026-12-11T00:00:00.000Z", JSON.stringify(followed));
+  // Rust: 기록이 없으면 새로 시작 / claude 기록 없음 (자체 테스트는 DDAK_HOME 아래를 본다)
+  const fresh = await invoke<{ kind: string }>("codex_resolve", { pane: { cwd: root, mark: "a.b", since: new Date().toISOString() }, others: [] }).catch((e) => ({ kind: String(e) }));
+  const none = await invoke<{ exists: boolean }>("claude_convo", { id: "nope" }).catch(() => ({ exists: true }));
+  check("세션 CLI: 기록이 없으면 codex는 새로 시작, claude는 기록 없음", fresh.kind === "fresh" && !none.exists, `${fresh.kind} ${none.exists}`);
+
+  const file = await groupsFile();
+  const content = TEST_GROUPS.replace(/]}$/, `,{"id":"cli","name":"Cli","opens":"project","sessions":[{"name":"cc","cli":"claude"},{"name":"cx","cli":"codex"}]}]}`);
+  const ws = () => document.querySelector<HTMLElement>(`.project-workspace[data-project="${CSS.escape(root)}"]`)!;
+  const paneOf = (name: string) => paneEls().find((el) => paneLabel(el)?.startsWith(name));
+  const argsOf = (name: string) => {
+    const term = visiblePanes().find((p) => p.el === paneOf(name))?.term;
+    const line = term ? screen(term).join("").match(/ARGS\[(.*?)\]END/) : null;
+    return line ? line[1].split("|") : null;
+  };
+  const saved = async () => JSON.parse((await invoke<string | null>("workspace_load", { project: root })) ?? "{}").sessions as Record<string, PaneSession>;
+  const savedOf = async (name: string) => Object.values(await saved()).find((x) => x.name === name);
+  const prompts = () => invoke<string[]>("chat_prompts", { project: root });
+  // 받은 인자를 한 줄로 찍고 살아 있는다 (끝나면 창이 닫힌다)
+  devHooks.spawnCommand = (command) => ["sh", "-c", 'printf "ARGS[%s" "$1"; shift; for a in "$@"; do printf "|%s" "$a"; done; printf "]END\\n"; exec cat', "x", ...command];
+  const ask = (ids: string[]) => ({ kind: "ask", candidates: ids.map((id, i) => ({ id, first: i ? "" : "first message", lastAt: Date.now() - i * 60000, chosen: i === 0 })), error: null });
+  let resolveCalls: { pane: { mark?: string; cur?: string } }[] = [];
+  try {
+    await run(first, `: > "${file}.part"`);
+    for (let i = 0; i < content.length; i += 500) await run(first, `printf '%s' '${content.slice(i, i + 500)}' >> "${file}.part"`);
+    await run(first, `mv "${file}.part" "${file}"`);
+    await waitFor("CLI 설정", () => devHooks.groups?.groups.some((g) => g.id === "cli"), 3000);
+    const g = devHooks.groups!.groups.find((x) => x.id === "cli")!;
+    check("세션 CLI: 설정의 cli 세션은 틀로 채워짐", g.sessions[0].command === "claude" && g.sessions[0].args[0] === "--session-id" && g.sessions[1].resume?.[1] === "{thread}" && g.sessions[1].cli === "codex", JSON.stringify(g.sessions.map((x) => [x.command, x.args[0]])));
+    await openGroupFromBar(ws(), "cli");
+    const firstArgs = await waitFor("처음 인자", () => argsOf("cc") && argsOf("cx") && [argsOf("cc")!, argsOf("cx")!], 8000).catch(() => null);
+    const cxSaved = await waitAsync("저장된 codex 창", async () => ((x) => (x?.codexMark ? x : undefined))(await savedOf("cx")), 5000).catch(() => undefined);
+    const dev = firstArgs?.[1].find((a) => a.startsWith("developer_instructions=")) ?? "";
+    check(
+      "세션 CLI: 처음은 틀의 처음 인자, codex 역할 글 끝에 창 표시",
+      firstArgs?.[0][0] === "claude" && firstArgs[0][1] === "--session-id" && firstArgs[1][0] === "codex" && firstArgs[1][1] === "-s" && !!cxSaved?.codexMark && dev.includes(markLine(cxSaved.codexMark)),
+      `${firstArgs?.map((a) => a.slice(0, 3).join(" ")).join(" / ")} ${dev.slice(-80)}`,
+    );
+
+    // 복원(다시 띄우기): claude는 기록의 모델·effort, codex는 정할 수 없어 묻는다 → 채팅(폰과 같은 길)에서 답한다
+    devHooks.claudeConvo = async () => ({ exists: true, model: "claude-haiku-5-5", effort: "low" });
+    devHooks.codexResolve = async (a) => (resolveCalls.push(a as { pane: { mark?: string; cur?: string } }), ask(["01a26240-aaaa-7000-8000-00000000000a", "01a26240-bbbb-7000-8000-00000000000b"]));
+    devHooks.codexModelOf = async () => ({ model: "gpt-6-luna", effort: "medium" });
+    const before = new Set(await prompts());
+    devHooks.relaunchActiveTab?.();
+    const ccArgs = await waitFor("claude 이어서 하기", () => argsOf("cc")?.[1] === "--resume" && argsOf("cc"), 8000).catch(() => null);
+    check("세션 CLI: claude 복원은 기록의 모델·effort를 이어서 하기 인자 뒤에", !!ccArgs && ccArgs.slice(-4).join(" ") === "--model claude-haiku-5-5 --effort low", ccArgs?.slice(-4).join(" ") ?? "");
+    const asking = await waitFor("묻는 창", () => paneOf("cx")?.querySelector("[data-launch=ask]") && paneOf("cx"), 5000).catch(() => null);
+    const askId = await waitAsync("창 선택 요청", async () => (await prompts()).find((id) => !before.has(id)), 5000).catch(() => undefined);
+    check(
+      "세션 CLI: 정할 수 없으면 터미널 없이 묻고(후보·새로 시작), 채팅에도 창 선택 요청",
+      !!asking && !asking.querySelector(".terminal") && asking.querySelectorAll(".pane-ask-options button").length === 3 && !!askId && resolveCalls[0]?.pane.mark === cxSaved?.codexMark,
+      `${!!asking} ${askId} ${JSON.stringify(resolveCalls[0])}`,
+    );
+    if (askId) await invoke("chat_answer", { project: root, prompt: askId, option: 1 }).catch(() => {});
+    const cxArgs = await waitFor("고른 대화로 이어서 하기", () => argsOf("cx")?.[1] === "resume" && argsOf("cx"), 8000).catch(() => null);
+    const left = await prompts();
+    const chosen = await waitAsync("고른 대화 저장", async () => ((x) => x?.cur === "01a26240-bbbb-7000-8000-00000000000b" && x)(await savedOf("cx")), 5000).catch(() => undefined);
+    check(
+      "세션 CLI: 채팅에서 고르면 그 대화와 모델로 잇고, 요청은 닫히며, 고른 대화를 받은 시각과 함께 저장",
+      !!cxArgs && cxArgs[2] === "01a26240-bbbb-7000-8000-00000000000b" && cxArgs.slice(-4).join(" ") === "-m gpt-6-luna -c model_reasoning_effort=medium" && !!askId && !left.includes(askId) && !!chosen?.curAt,
+      `${cxArgs?.slice(0, 3).join(" ")} ${cxArgs?.slice(-4).join(" ")} ${left.includes(askId ?? "")} ${chosen?.curAt}`,
+    );
+
+    // 대화가 없었음(fresh): 처음 인자로 / 정한 대화(모델 기록 없음): 모델 인자 없이
+    resolveCalls = [];
+    devHooks.codexResolve = async (a) => (resolveCalls.push(a as { pane: { mark?: string; cur?: string } }), { kind: "fresh" });
+    devHooks.relaunchActiveTab?.();
+    const freshArgs = await waitFor("새로 시작", () => argsOf("cx")?.[1] === "-s" && argsOf("cx"), 8000).catch(() => null);
+    devHooks.codexResolve = async () => ({ kind: "resume", id: "01a26240-cccc-7000-8000-00000000000c", model: null, effort: null });
+    devHooks.relaunchActiveTab?.();
+    const plainResume = await waitFor("모델 없이 이어서 하기", () => argsOf("cx")?.[2] === "01a26240-cccc-7000-8000-00000000000c" && argsOf("cx"), 8000).catch(() => null);
+    check(
+      "세션 CLI: 대화가 없었으면 처음 인자, 모델 기록이 없으면 모델 인자 없이 (cur는 고른 것을 넘김)",
+      !!freshArgs && !!plainResume && !plainResume.includes("-m") && plainResume.at(-1) === "check_for_update_on_startup=false" && resolveCalls[0]?.pane.cur === "01a26240-bbbb-7000-8000-00000000000b",
+      `${freshArgs?.slice(0, 2).join(" ")} ${plainResume?.slice(-2).join(" ")} ${JSON.stringify(resolveCalls[0])}`,
+    );
+
+    // 창 안 목록에서 "새 대화로 시작": 새 세대의 창 표시로, cur는 지운다
+    devHooks.codexResolve = async () => ask(["01a26240-dddd-7000-8000-00000000000d"]);
+    const markBefore = (await savedOf("cx"))?.codexMark;
+    devHooks.relaunchActiveTab?.();
+    const newBtn = await waitFor("새로 시작 단추", () => paneOf("cx")?.querySelector<HTMLElement>("[data-convo=new]"), 5000).catch(() => null);
+    newBtn?.click();
+    const startedNew = await waitFor("새 대화", () => argsOf("cx")?.[1] === "-s" && argsOf("cx"), 8000).catch(() => null);
+    const afterNew = await waitAsync("새 세대 저장", async () => ((x) => x?.codexMark !== markBefore && x)(await savedOf("cx")), 5000).catch(() => undefined);
+    check(
+      "세션 CLI: 창에서 새 대화를 고르면 처음 인자로, 새 세대 표시·cur 지움",
+      !!startedNew && !!afterNew && !afterNew.cur && !!afterNew.codexMark?.startsWith(`${afterNew.sid}.`) && !!startedNew.find((a) => a.startsWith("developer_instructions="))?.includes(markLine(afterNew.codexMark!)),
+      `${startedNew?.slice(0, 2).join(" ")} ${afterNew?.codexMark} ${markBefore}`,
+    );
+
+    // 요청을 올린 응답보다 폰의 답이 먼저 와도 그 답으로 띄운다 (코드 리뷰 R2)
+    devHooks.codexResolve = async () => ask(["01a26240-ffff-7000-8000-00000000000f", "01a26240-9999-7000-8000-000000000009"]);
+    devHooks.paneAskOpenDelay = 2000;
+    const beforeR2 = new Set(await prompts());
+    devHooks.relaunchActiveTab?.();
+    const earlyId = await waitAsync("일찍 답할 요청", async () => (await prompts()).find((id) => !beforeR2.has(id)), 5000).catch(() => undefined);
+    const earlyAnswer = earlyId ? await invoke("chat_answer", { project: root, prompt: earlyId, option: 1 }).then(() => "ok", (e) => String(e)) : "none";
+    const early = await waitFor("일찍 온 답", () => argsOf("cx")?.[2] === "01a26240-9999-7000-8000-000000000009" && argsOf("cx"), 8000).catch(() => null);
+    devHooks.paneAskOpenDelay = undefined;
+    check("세션 CLI: 요청을 올린 응답보다 먼저 온 폰의 답도 받음", !!early && earlyAnswer === "ok", `${earlyAnswer} ${argsOf("cx")?.slice(0, 3).join(" ")}`);
+    // 같은 틱에 창과 채팅이 함께 답하면 처음 답만 (모델을 늦게 읽어 와도 띄우는 대화와 저장하는 대화가 같다, 코드 리뷰 R1)
+    const [ra, rb] = ["01a26240-1111-7000-8000-000000000001", "01a26240-2222-7000-8000-000000000002"];
+    devHooks.codexResolve = async () => ask([ra, rb]);
+    devHooks.codexModelOf = async (id) => (await sleep(id === ra ? 1200 : 100), { model: id === ra ? "model-a" : "model-b", effort: null });
+    const beforeR1 = new Set(await prompts());
+    devHooks.relaunchActiveTab?.();
+    const twoId = await waitAsync("두 답 요청", async () => (await prompts()).find((id) => !beforeR1.has(id)), 5000).catch(() => undefined);
+    const btnA = await waitFor("A 단추", () => paneOf("cx")?.querySelector<HTMLElement>(`[data-convo="${ra}"]`), 5000).catch(() => null);
+    const btnB = paneOf("cx")?.querySelector<HTMLElement>(`[data-convo="${rb}"]`);
+    // 같은 틱에 두 답 (화면이 다시 그려지기 전), 그리고 채팅의 답
+    btnA?.click();
+    btnB?.click();
+    const second = twoId ? await invoke("chat_answer", { project: root, prompt: twoId, option: 1 }).then(() => "ok", (e) => String(e)) : "none";
+    const one = await waitFor("처음 답으로 띄움", () => argsOf("cx")?.[2] === ra && argsOf("cx"), 8000).catch(() => null);
+    await sleep(500);
+    const keptA = argsOf("cx")?.[2] === ra && (await savedOf("cx"))?.cur === ra;
+    devHooks.codexModelOf = async () => ({ model: "gpt-6-luna", effort: "medium" });
+    check("세션 CLI: 창과 채팅이 함께 답하면 처음 답만 (띄운 대화 = 저장한 대화)", !!one && one.slice(-2).join(" ") === "-m model-a" && keptA, `${second} ${argsOf("cx")?.slice(0, 3).join(" ")} ${(await savedOf("cx"))?.cur}`);
+
+    // 묻는 중에 창을 닫으면 요청도 닫힌다
+    devHooks.codexResolve = async () => ask(["01a26240-eeee-7000-8000-00000000000e"]);
+    const before2 = new Set(await prompts());
+    devHooks.relaunchActiveTab?.();
+    const askId2 = await waitAsync("두 번째 요청", async () => (await prompts()).find((id) => !before2.has(id)), 5000).catch(() => undefined);
+    paneOf("cx")?.querySelector<HTMLElement>("[data-action=pane-close]")?.click();
+    const closed = await waitAsync("요청 닫힘", async () => !(await prompts()).includes(askId2 ?? ""), 5000).then(() => true, () => false);
+    check("세션 CLI: 묻는 중에 창을 닫으면 창 선택 요청도 닫힘", !!askId2 && closed && !paneOf("cx"), `${askId2} ${closed}`);
+  } finally {
+    devHooks.spawnCommand = undefined;
+    devHooks.codexResolve = undefined;
+    devHooks.claudeConvo = undefined;
+    devHooks.codexModelOf = undefined;
+    devHooks.paneAskOpenDelay = undefined;
+    // 이 탭을 닫고 테스트 설정으로 되돌린다
+    const tab = [...ws().querySelectorAll<HTMLElement>(".tab")].find((el) => el.querySelector(".tab-title")?.textContent?.startsWith("cli-"));
+    tab?.querySelector<HTMLElement>(".tab-close")?.click();
+    await sleep(300);
+    await run(first, `printf '%s' '${TEST_GROUPS}' > "${file}"`);
+    await waitFor("테스트 설정 복귀", () => devHooks.groups?.default === "test" && !devHooks.groups.groups.some((g) => g.id === "cli"), 3000).catch(() => {});
+  }
+}
+
 async function testGroupKinds(root: string, first: Terminal) {
   // (명령이 있어야 채팅에 들어간다: 그냥 셸 대신 sh)
   const sess = (extra = "") => `{"name":"s","command":"sh"${extra}}`;
@@ -7578,6 +7758,7 @@ export async function runSelftest(root: string, scenario: string, only: string[]
     ["projects", () => testProjects(root, t())],
     ["groupPick", () => testGroupPick(root, t())],
     ["groupKinds", () => testGroupKinds(root, t())],
+    ["sessionCli", () => testSessionCli(root, t())],
     ["groupErrorClear", () => testGroupErrorClear(root, t())],
     ["chatFilter", () => testChatFilter(root)],
     ["chatLinks", () => testChatLinks(root)],
