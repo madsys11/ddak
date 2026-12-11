@@ -1,5 +1,5 @@
 import { type Layout, paneIds, remove } from "./layout";
-import type { Session } from "./useGroups";
+import type { Cli, Session } from "./useGroups";
 
 // cwd: 이 탭의 터미널들이 뜨는 폴더 (원본 프로젝트 폴더 또는 작업그룹의 worktree 폴더).
 // group: 작업그룹으로 연 탭이면 그 그룹 이름. worktree: 새 worktree로 만든 작업그룹이면 그 이름 (탭 제목).
@@ -23,7 +23,9 @@ export const isViewer = (t: Tab) => !!(t.git || t.doc);
 // 인자로 띄운다.
 // curAt: cur를 받은 시각 (ISO). codexMark: codex 창 표시 `<sid>.<세대>` (역할 글 끝에 붙여 기록 파일에서 이 창이 만든 대화를
 // 찾는다), codexSince: 그 세대를 시작한 시각 (src-tauri/src/convo.rs, docs/session-cli-plan.md "codex 대화 찾기")
-export type PaneSession = Session & { setup?: boolean; sid?: string; cur?: string; curAt?: string; prompt?: string; resumed?: boolean; codexMark?: string; codexSince?: string };
+// fresh: 이름 줄에서 CLI를 바꿔 새 대화로 시작한 창 (docs/session-cli-plan.md 3단계). 대화 근거(claude 훅·codex 대화 ID)가 오기
+// 전에 앱을 다시 켜도 이어서 하기로 옛 대화를 열지 않게 저장한다. claude는 미리 정한 cur의 기록이 없으면 그 ID로 새로 시작한다
+export type PaneSession = Session & { setup?: boolean; sid?: string; cur?: string; curAt?: string; prompt?: string; resumed?: boolean; codexMark?: string; codexSince?: string; fresh?: boolean };
 
 // 새 창의 세션: 창마다 새 sid, codex면 새 세대의 창 표시
 export function newPaneSession(session: Session, extra: Partial<PaneSession> = {}): PaneSession {
@@ -31,6 +33,21 @@ export function newPaneSession(session: Session, extra: Partial<PaneSession> = {
   const codex = session.cli === "codex" ? { codexMark: `${sid}.${crypto.randomUUID().slice(0, 8)}`, codexSince: new Date().toISOString() } : {};
   return { ...session, ...extra, sid, ...codex };
 }
+
+// 이름 줄에서 CLI를 바꾼 창의 세션 (docs/session-cli-plan.md 3단계): 새 CLI 틀의 인자로 새 대화를 시작한다. 이전 CLI용 추가
+// 인자는 버리고 ⇧↩은 틀의 값으로. 채팅 키 sid·역할 글(prompt)·이름은 그대로. claude는 새 대화 ID를 cur로 미리 정해
+// --session-id로 띄우고, codex는 cur를 비우고 새 세대의 창 표시를 둔다 (돌아와도 옛 codex 대화를 잇지 않게)
+export type CliTemplate = { args: string[]; resume: string[]; shiftEnter: string };
+export function switchedSession(session: PaneSession, cli: Cli, t: CliTemplate): PaneSession {
+  const { cur: _c, curAt: _a, codexMark: _m, codexSince: _s, ...rest } = session;
+  const base: PaneSession = { ...rest, cli, command: cli, args: t.args, resume: t.resume, shiftEnter: t.shiftEnter, resumed: false, fresh: true };
+  if (cli === "claude") return { ...base, cur: crypto.randomUUID() };
+  return { ...base, codexMark: `${session.sid}.${crypto.randomUUID().slice(0, 8)}`, codexSince: new Date().toISOString() };
+}
+
+// 다시 시작 잠금을 풀어도 되는지: 기다리는 새 세대(want, 넘기기 전이면 null)의 창 실행 번호 이상인 터미널이 떴거나 띄우지
+// 못했을 때만 (옛 세대의 늦은 알림은 풀지 않는다, docs/session-cli-plan.md 3단계)
+export const restartReleasedBy = (want: number | null | undefined, run: number) => want != null && run >= want;
 
 // codex 창 표시 줄 (convo.rs mark_line과 같아야 한다)
 export const markLine = (mark: string) => `ddak pane: ${mark}`;
@@ -104,7 +121,8 @@ function isSession(v: unknown): v is PaneSession {
     isOptString(v.prompt) &&
     (v.cli === undefined || v.cli === "claude" || v.cli === "codex") &&
     isOptString(v.codexMark) &&
-    isOptString(v.codexSince)
+    isOptString(v.codexSince) &&
+    (v.fresh === undefined || typeof v.fresh === "boolean")
   );
 }
 
@@ -254,6 +272,12 @@ export function commandOf(
 // 받은 시각(curAt)도 둔다: codex 대화 찾기에서 창 표시로 찾은 대화와 어느 쪽이 나중인지 본다 (convo.rs)
 export function followSession(sessions: Record<number, PaneSession>, key: string, id: string, at = new Date().toISOString()): Record<number, PaneSession> {
   const hit = Object.entries(sessions).find(([, x]) => x.sid === key && !x.setup);
-  if (!hit || (hit[1].cur ?? hit[1].sid) === id) return sessions;
+  if (!hit) return sessions;
+  // CLI를 바꾼 창(fresh)은 근거가 오면 표시를 지운다. claude는 미리 정한 cur와 같은 ID가 오므로 같은지 보기 전에 (3단계 리뷰 #670)
+  if (hit[1].fresh) {
+    const { fresh: _, ...rest } = hit[1];
+    return { ...sessions, [hit[0]]: rest.cur === id ? rest : { ...rest, cur: id, curAt: at } };
+  }
+  if ((hit[1].cur ?? hit[1].sid) === id) return sessions;
   return { ...sessions, [hit[0]]: { ...hit[1], cur: id, curAt: at } };
 }

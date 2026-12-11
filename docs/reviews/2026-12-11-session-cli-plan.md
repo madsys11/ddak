@@ -129,3 +129,20 @@ R1~R5 해결, 차단 없음. 재리뷰 중 질문(#630·#632)에 답한 규칙(#
 - 확인 질문 (`opens` 없는 예전 그룹): 화면은 `upgrade` 뒤 유효값을 보이고, 고친 그룹은 유효값으로 쓴다 (`opens` 명시).
 - "몇 ms" 문구를 "해시 비교와 바꿔치우기 사이"로 고쳤다.
 - 1차 재리뷰 #654: R1·R2 해결. R3(P3) 시험 문구를 파일 원문과 `groups_load` 결과로 나눠 적었다.
+
+## 3단계 계획 (이름 줄 CLI 칩)
+
+사용자 결정 #667: 칩은 이름 뒤에 늘 보이고, 읽기 전용 세션 메뉴에서는 claude를 고를 수 없게 한다 (시안에서 둘 다 추천안).
+
+리뷰 요청 #668. 리뷰 중 확인 질문 #669, 답 #670. 리뷰 결과 #671: 차단 없음.
+
+- 질문 1 (같은 ID 알림의 `fresh` 해제, `exists` 연결): 타당. `followSession`이 같은 ID면 그대로 돌려주는 분기
+  (workspaceState.ts `followSession`)보다 먼저 `fresh`를 지우고, `resolveLaunch`의 claude 쪽이 `claude_convo.exists`로
+  `Launch.fresh`를 정한다 (지금은 exists를 쓰지 않음, Workspace.tsx `resolveLaunch`).
+- 질문 2 (다시 시작 잠금): 타당. `restartPane`은 dispatch 직후 `finally`에서 `restartBusy`를 푼다. 그 뒤는 key가 바뀐 다음
+  `ptyNow`가 undefined라 막히지만, dispatch부터 다음 그리기 전까지는 `keyOf`가 옛 값이라 옛 pty가 보인다. 폰 요청은
+  `restart_take`가 끝난 pty에 false를 돌려줘 괜찮지만 업데이트 재시작은 막히지 않는다. 잠금을 새 세대의 `onPty`/`onSpawnError`
+  까지 유지하고 세대 key를 검사하도록 계획에 적었다.
+- 질문 3 (codex 툴팁): 타당. `cur`만 읽으면 `/new` 뒤 도구 없이 대화한 경우 옛 대화의 모델을 보인다. 띄울 때와 같은
+  `codex_resolve`를 쓰고 `ask`는 선택 요청 없이 문구만 보인다.
+- R1 (P3) 세 규칙과 시험, 툴팁 결과의 무효화 조건을 계획 본문에 명시: 반영.

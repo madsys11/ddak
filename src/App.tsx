@@ -167,6 +167,12 @@ function App() {
       unlisten.then((f) => f());
     };
   }, []);
+  // 세션 이름 줄의 CLI 칩 메뉴 "기본값은 작업그룹 설정…" (Workspace.tsx)
+  useEffect(() => {
+    const open = () => setGroupsOpen(true);
+    window.addEventListener("ddak-edit-groups", open);
+    return () => window.removeEventListener("ddak-edit-groups", open);
+  }, []);
   const mobileDialog = (
     <>
       {mobileOpen && <MobileDialog onClose={() => setMobileOpen(false)} />}

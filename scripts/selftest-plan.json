@@ -172,12 +172,12 @@
     },
     { "files": ["src/EndGroupDialog.tsx"], "steps": ["groupEnd"] },
     { "files": ["src/AddSessionDialog.tsx"], "steps": ["addSession"] },
-    { "files": ["src-tauri/src/convo.rs"], "steps": ["sessionCli"] },
+    { "files": ["src-tauri/src/convo.rs"], "steps": ["sessionCli", "cliChip"] },
     { "files": ["src/GroupPickDialog.tsx"], "steps": ["groupPick"] },
     { "files": ["src/GroupsDialog.tsx"], "steps": ["groupsDialog"] },
     {
       "files": ["src-tauri/src/groups.rs"],
-      "steps": ["groups", "groupWorktree", "groupClone", "groupEnd", "addSession", "sessionFollow", "shiftEnterProgram", "sessionCli", "groupsDialog"],
+      "steps": ["groups", "groupWorktree", "groupClone", "groupEnd", "addSession", "sessionFollow", "shiftEnterProgram", "sessionCli", "cliChip", "groupsDialog"],
       "scenarios": ["restart", "corrupt", "resume"]
     },
     {

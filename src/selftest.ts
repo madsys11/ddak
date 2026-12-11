@@ -37,7 +37,7 @@ import { DEFAULT_SETTINGS as DEFAULT_PHONE_SETTINGS, parseSettings as parsePhone
 import { API_VERSION as PHONE_API, ApiError as PhoneApiError, api as phoneApi } from "./mobile/api";
 import type { Info, PushInfo } from "./mobile/api";
 import { en } from "./i18n/en";
-import { type PaneSession, commandOf, followSession, fromSaved, markLine, newPaneSession, withModel } from "./workspaceState";
+import { type PaneSession, commandOf, followSession, fromSaved, markLine, newPaneSession, restartReleasedBy, switchedSession, withModel } from "./workspaceState";
 import { screenPixelRatio, setZoomFactor } from "./zoom";
 import { involved as chatInvolved, NO_FILTER, applyFilter, chipMembers, everyoneMention, groupOf, groupsIn, loadFilter, saveFilter } from "./chatFilter";
 import { ChatText } from "./ChatText";
@@ -285,7 +285,8 @@ function visiblePanes() {
 // 창 이름 줄의 글 (오른쪽 끝 단추 ↻·×는 빼고). 이름 줄이 없으면 undefined
 const paneLabel = (pane: Element) => {
   const label = pane.querySelector(".pane-label");
-  return label ? [...label.childNodes].filter((n) => !(n instanceof Element && n.classList.contains("pane-actions"))).map((n) => n.textContent).join("") : undefined;
+  // 오른쪽 창 단추와 CLI 칩은 이름에 넣지 않는다
+  return label ? [...label.childNodes].filter((n) => !(n instanceof Element && (n.classList.contains("pane-actions") || n.classList.contains("pane-cli-wrap")))).map((n) => n.textContent).join("") : undefined;
 };
 // 터미널이 없는 창(작업그룹 준비를 기다리는 세션)까지 포함한 보이는 창
 const paneEls = () => [...document.querySelectorAll<HTMLElement>(".pane")].filter((el) => el.offsetParent !== null);
@@ -5697,6 +5698,290 @@ async function testSessionCli(root: string, first: Terminal) {
   }
 }
 
+// 세션 이름 줄의 CLI 칩 (docs/session-cli-plan.md 3단계): 메뉴, 바꾸기(새 대화로), 다시 켤 때 새 시작, 툴팁, 다시 시작 잠금
+async function testCliChip(root: string, first: Terminal) {
+  const locales = Object.keys(LOCALES) as Locale[];
+  const both = (key: MessageKey) => locales.map((l) => translate(l, key));
+  // 단위: 바꾼 세션, 같은 ID 알림의 fresh 지움, 저장 검사, 잠금 풀기
+  const tpl = { args: ["--session-id", "{session}"], resume: ["--resume", "{session}"], shiftEnter: "\u001b\r" };
+  const cx0 = newPaneSession({ name: "x", cli: "codex", command: "codex", args: ["-s", "w", "--foo"], resume: ["resume", "{thread}", "--foo"], readOnly: false, shiftEnter: null }, { prompt: "R" });
+  const toClaude = switchedSession({ ...cx0, cur: "OLD", curAt: "t" }, "claude", tpl);
+  const toCodex = switchedSession(toClaude, "codex", { args: ["-s", "w"], resume: ["resume", "{thread}"], shiftEnter: "\u001b\r" });
+  const cleared = followSession({ 1: toClaude }, toClaude.sid!, toClaude.cur!)[1];
+  const moved = followSession({ 1: toClaude }, toClaude.sid!, "OTHER")[1];
+  const restored = fromSaved(JSON.stringify({ version: 1, active: 1, tabs: [{ id: 1, title: "t", cwd: root, layout: { pane: 2 }, focus: 2 }], sessions: { 2: toClaude } }), root);
+  check(
+    "CLI 칩: 바꾼 세션은 새 틀·새 대화(claude는 새 cur, codex는 새 세대 표시·cur 없음), 추가 인자 지움, sid·역할 그대로",
+    toClaude.command === "claude" && toClaude.args.join(" ") === "--session-id {session}" && toClaude.fresh === true && toClaude.resumed === false &&
+      !!toClaude.cur && toClaude.cur !== "OLD" && !toClaude.codexMark && toClaude.sid === cx0.sid && toClaude.prompt === "R" && toClaude.shiftEnter === "\u001b\r" &&
+      toCodex.cli === "codex" && !toCodex.cur && !!toCodex.codexMark && toCodex.codexMark !== cx0.codexMark && toCodex.fresh === true,
+    JSON.stringify({ toClaude, toCodex }).slice(0, 300),
+  );
+  check(
+    "CLI 칩: 미리 정한 cur와 같은 ID가 와도 fresh를 지우고(3단계 리뷰 #670), 다른 ID면 cur도 옮김. fresh는 저장되고 되살아남",
+    cleared.fresh === undefined && cleared.cur === toClaude.cur && moved.fresh === undefined && moved.cur === "OTHER" && restored?.sessions[2]?.fresh === true,
+    JSON.stringify({ cleared: cleared.fresh, moved: moved.cur, restored: restored?.sessions[2]?.fresh }),
+  );
+  check(
+    "CLI 칩: 다시 시작 잠금은 기다리는 새 세대 이상이 떠야 풀림 (옛 세대의 늦은 알림·넘기기 전은 풀지 않음)",
+    restartReleasedBy(3, 3) && restartReleasedBy(3, 4) && !restartReleasedBy(3, 2) && !restartReleasedBy(null, 5) && !restartReleasedBy(undefined, 5),
+  );
+
+  const file = await groupsFile();
+  const content = TEST_GROUPS.replace(
+    /]}$/,
+    `,{"id":"chip","name":"Chip","opens":"project","sessions":[{"name":"cc","cli":"claude"},{"name":"cx","cli":"codex","args":["--foo"]},{"name":"rx","cli":"codex","readOnly":true},{"name":"plain","command":"cat"}]}]}`,
+  );
+  const ws = () => document.querySelector<HTMLElement>(`.project-workspace[data-project="${CSS.escape(root)}"]`)!;
+  const paneOf = (name: string) => paneEls().find((el) => paneLabel(el)?.startsWith(name));
+  const chipOf = (name: string) => paneOf(name)?.querySelector<HTMLButtonElement>(".pane-cli");
+  const argsOf = (name: string) => {
+    const term = visiblePanes().find((p) => p.el === paneOf(name))?.term;
+    const line = term ? screen(term).join("").match(/ARGS\[(.*?)\]END/) : null;
+    return line ? line[1].split("|") : null;
+  };
+  const saved = async () => JSON.parse((await invoke<string | null>("workspace_load", { project: root })) ?? "{}").sessions as Record<string, PaneSession>;
+  const savedOf = async (name: string) => Object.values(await saved()).find((x) => x.name === name);
+  const menuItem = (id: string) => document.querySelector<HTMLElement>(`.context-menu [data-menu="${id}"]`);
+  const openMenu = async (name: string) => {
+    chipOf(name)?.click();
+    return waitFor("CLI 메뉴", () => menuItem("cli-codex"), 3000).then(() => true, () => false);
+  };
+  const hover = (name: string) => chipOf(name)?.dispatchEvent(new MouseEvent("mouseover", { bubbles: true, relatedTarget: document.body }));
+  const unhover = (name: string) => chipOf(name)?.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: document.body }));
+  const tipOf = (name: string) => paneOf(name)?.querySelector("[data-cli-tip]")?.textContent ?? null;
+  // 실제로 띄운 횟수: 뜬 프로세스가 파일에 한 줄씩 남긴다 (spawnCommand는 StrictMode가 띄우기 전에 거두는 것에도 불린다)
+  const spawnLog = `${root}/.cli-chip-spawns`;
+  const spawnCount = async () => (await run(first, `cat "${spawnLog}" 2>/dev/null | wc -l`)).map((l) => parseInt(l.trim(), 10)).find((n) => !Number.isNaN(n)) ?? -1;
+  const spawns: string[][] = [];
+  devHooks.spawnCommand = (command) => (
+    spawns.push(command),
+    ["sh", "-c", `echo "$1" >> "${spawnLog}"; printf "ARGS[%s" "$1"; shift; for a in "$@"; do printf "|%s" "$a"; done; printf "]END\\n"; exec cat`, "x", ...command]
+  );
+  const realConfirm = devHooks.confirm;
+  const box: { asked: string | null } = { asked: null };
+  const prompts = () => invoke<string[]>("chat_prompts", { project: root });
+  try {
+    await run(first, `: > "${file}.part"`);
+    for (let i = 0; i < content.length; i += 500) await run(first, `printf '%s' '${content.slice(i, i + 500)}' >> "${file}.part"`);
+    await run(first, `mv "${file}.part" "${file}"`);
+    await waitFor("칩 설정", () => devHooks.groups?.groups.some((g) => g.id === "chip"), 3000);
+    await openGroupFromBar(ws(), "chip");
+    await waitFor("처음 인자", () => argsOf("cc") && argsOf("cx") && argsOf("rx") && argsOf("plain"), 8000).catch(() => null);
+    await waitFor("칩 활성", () => chipOf("cc") && !chipOf("cc")!.disabled && chipOf("cx") && !chipOf("cx")!.disabled && chipOf("rx") && !chipOf("rx")!.disabled, 5000).catch(() => null);
+    check(
+      "CLI 칩: 잘 아는 CLI 세션에만 칩(claude ▾ / codex ▾), 직접 입력 세션에는 없음",
+      chipOf("cc")?.dataset.cli === "claude" && chipOf("cx")?.dataset.cli === "codex" && !!chipOf("cc")?.textContent?.includes("▾") && !!paneOf("plain") && !chipOf("plain"),
+      `${chipOf("cc")?.textContent} ${chipOf("cx")?.textContent} ${!!chipOf("plain")}`,
+    );
+
+    // 읽기 전용 창: claude는 흐리게, 눌러도 아무 일 없음 (#667). 같은 CLI는 확인 없이 무시
+    devHooks.confirm = async (m) => ((box.asked = m), false);
+    const rxMenu = await openMenu("rx");
+    const rxClaude = menuItem("cli-claude");
+    const blocked = rxClaude?.getAttribute("aria-disabled") === "true" && both("pane.cliNoReadOnly").some((x) => rxClaude.textContent?.includes(x));
+    rxClaude?.click();
+    await sleep(300);
+    const rxAsked = box.asked;
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await sleep(100);
+    await openMenu("cx");
+    menuItem("cli-codex")?.click();
+    await sleep(300);
+    const sameAsked = box.asked;
+    check(
+      "CLI 칩: 읽기 전용 창의 메뉴에서 claude는 흐리고 눌러도 묻지 않음, 같은 CLI 고르기도 묻지 않음, 메뉴에 작업그룹 설정",
+      rxMenu && blocked && rxAsked === null && sameAsked === null,
+      `${rxMenu} ${blocked} ${rxAsked} ${sameAsked}`,
+    );
+
+    // 취소: 그대로
+    const cxArgsBefore = argsOf("cx")?.join("|");
+    const spawnsBefore = spawns.length;
+    await openMenu("cx");
+    const settingsItem = !!menuItem("cli-settings");
+    menuItem("cli-claude")?.click();
+    await waitFor("확인", () => box.asked !== null, 3000).catch(() => null);
+    await sleep(500);
+    check(
+      "CLI 칩: 다른 CLI를 고르면 확인(새 대화, 추가 인자 1개 지움), 취소하면 그대로",
+      settingsItem && !!box.asked && box.asked.includes("claude") && locales.some((l) => box.asked!.includes(translate(l, "pane.switchExtra", { count: 1, cli: "codex" }))) &&
+        spawns.length === spawnsBefore && argsOf("cx")?.join("|") === cxArgsBefore && (await savedOf("cx"))?.cli === "codex",
+      `${settingsItem} ${box.asked} ${spawns.length - spawnsBefore}`,
+    );
+
+    // 툴팁 (바꾸기 전): codex는 띄울 때와 같은 판단으로. /new 뒤 도구 없이 대화한 새 대화(창 표시로 찾음)의 모델
+    let resolves = 0;
+    devHooks.codexResolve = async () => (resolves++, { kind: "resume", id: "01a26240-aaaa-7000-8000-00000000000a", model: "gpt-new", effort: "low" });
+    hover("cx");
+    const tipResume = await waitFor("codex 툴팁", () => tipOf("cx") === "gpt-new · low" && tipOf("cx"), 3000).catch(() => tipOf("cx"));
+    unhover("cx");
+    hover("cx");
+    await sleep(200);
+    const cached = resolves === 1 && tipOf("cx") === "gpt-new · low";
+    unhover("cx");
+    const beforeAsk = new Set(await prompts());
+    devHooks.codexResolve = async () => ({ kind: "ask", candidates: [{ id: "a", first: "", lastAt: 0, chosen: false }], error: null });
+    hover("rx");
+    const tipAsk = await waitFor("ask 툴팁", () => both("pane.cliUnknown").includes(tipOf("rx") ?? "") && tipOf("rx"), 3000).catch(() => tipOf("rx"));
+    unhover("rx");
+    await sleep(300);
+    const noAskPrompt = (await prompts()).every((id) => beforeAsk.has(id));
+    devHooks.claudeConvo = async () => ({ exists: true, model: "claude-haiku-5-5", effort: null });
+    hover("cc");
+    const tipClaude = await waitFor("claude 툴팁", () => tipOf("cc") === "claude-haiku-5-5" && tipOf("cc"), 3000).catch(() => tipOf("cc"));
+    unhover("cc");
+    check(
+      "CLI 칩 툴팁: codex는 판단 결과의 모델·effort(5초 둠), 정할 수 없으면 묻지 않고 문구만, claude는 기록의 모델",
+      tipResume === "gpt-new · low" && cached && !!tipAsk && noAskPrompt && tipClaude === "claude-haiku-5-5",
+      `${tipResume} ${cached}(${resolves}) ${tipAsk} ${noAskPrompt} ${tipClaude}`,
+    );
+
+    // 떠 있는 툴팁: 같은 CLI에서 대화가 바뀌면(훅 알림) 옛 모델을 보이지 않고 다시 읽는다 (3단계 코드 리뷰 R1)
+    const ccSid = (await savedOf("cc"))?.sid ?? "";
+    devHooks.claudeConvo = async (id) => ({ exists: true, model: `m-${id.slice(0, 8)}`, effort: null });
+    hover("cc");
+    const firstTip = await waitFor("첫 툴팁", () => tipOf("cc")?.startsWith("m-") && tipOf("cc"), 3000).catch(() => tipOf("cc"));
+    const nextId = crypto.randomUUID();
+    await emit("session-id", { key: ccSid, id: nextId });
+    const nextTip = await waitFor("바뀐 대화의 툴팁", () => tipOf("cc") === `m-${nextId.slice(0, 8)}` && tipOf("cc"), 3000).catch(() => tipOf("cc"));
+    unhover("cc");
+    check(
+      "CLI 칩 툴팁: 떠 있는 동안 대화가 바뀌면 옛 모델을 버리고 새 대화의 모델로",
+      !!firstTip && firstTip !== nextTip && nextTip === `m-${nextId.slice(0, 8)}`,
+      `${firstTip} → ${nextTip}`,
+    );
+
+    // codex → claude: 확인 뒤 새 대화 (--session-id <새 cur>, 이어서 하기 없음), 추가 인자 지움, 저장에 fresh
+    devHooks.confirm = async (m) => ((box.asked = m), true);
+    const cxSid = (await savedOf("cx"))?.sid;
+    await openMenu("cx");
+    menuItem("cli-claude")?.click();
+    const switched = await waitFor("claude로 바뀜", () => argsOf("cx")?.[0] === "claude" && argsOf("cx"), 10000).catch(() => null);
+    const sw = await waitAsync("바꾼 저장", async () => ((x) => x?.cli === "claude" && x)(await savedOf("cx")), 5000).catch(() => undefined);
+    check(
+      "CLI 칩: codex→claude는 새 대화(--session-id 새 cur), 추가 인자 지움, 칩·저장이 claude, fresh 표시, 채팅 키 그대로",
+      !!switched && switched[1] === "--session-id" && switched[2] === sw?.cur && !switched.includes("--resume") && !switched.includes("--foo") &&
+        chipOf("cx")?.dataset.cli === "claude" && sw?.fresh === true && sw.sid === cxSid && !sw.codexMark,
+      `${switched?.slice(0, 3).join(" ")} ${JSON.stringify(sw && { cli: sw.cli, fresh: sw.fresh, cur: sw.cur, sid: sw.sid === cxSid })}`,
+    );
+    // 툴팁: 바꾼 뒤 옛 결과를 보이지 않는다 (claude 기록 없음 → 새 대화)
+    devHooks.claudeConvo = async () => ({ exists: false, model: null, effort: null });
+    hover("cx");
+    const tipAfter = await waitFor("바꾼 뒤 툴팁", () => both("pane.cliNew").includes(tipOf("cx") ?? "") && tipOf("cx"), 3000).catch(() => tipOf("cx"));
+    unhover("cx");
+    check("CLI 칩 툴팁: CLI를 바꾸면 옛 결과를 버리고 다시 읽음 (claude 기록 없음 → 새 대화)", !!tipAfter, `${tipAfter}`);
+
+    // 다시 켜기(복원)에서 fresh: 기록이 없으면 --session-id <cur>, 있으면 --resume <cur>
+    const cur = sw?.cur ?? "";
+    // 다시 띄운 뒤의 인자 (새 터미널이 실제로 떠서 찍을 때까지. 앞 터미널의 화면을 읽지 않게)
+    const relaunched = async (name: string) => {
+      const n = await spawnCount();
+      const old = visiblePanes().find((p) => p.el === paneOf(name))?.term;
+      devHooks.relaunchActiveTab?.();
+      await waitAsync("다시 띄움", async () => (await spawnCount()) > n, 10000).catch(() => null);
+      return waitFor("새 인자", () => {
+        const term = visiblePanes().find((p) => p.el === paneOf(name))?.term;
+        return term !== old && argsOf(name);
+      }, 10000).catch(() => null);
+    };
+    const freshAgain = await relaunched("cx");
+    devHooks.claudeConvo = async () => ({ exists: true, model: "claude-haiku-5-5", effort: "low" });
+    const resumeAgain = await relaunched("cx");
+    check(
+      "CLI 칩: 바꾼 뒤 다시 켜면 그 cur의 기록이 없으면 --session-id <cur>, 있으면 --resume <cur> (모델 보충)",
+      freshAgain?.[1] === "--session-id" && freshAgain[2] === cur && resumeAgain?.[1] === "--resume" && resumeAgain[2] === cur && resumeAgain.slice(-4).join(" ") === "--model claude-haiku-5-5 --effort low",
+      `${freshAgain?.slice(0, 3).join(" ")} / ${resumeAgain?.slice(0, 3).join(" ")} ${resumeAgain?.slice(-4).join(" ")}`,
+    );
+    // 훅이 같은 cur를 알리면 fresh가 지워진다
+    await emit("session-id", { key: cxSid, id: cur });
+    const unfresh = await waitAsync("fresh 지움", async () => ((x) => x && !x.fresh && x)(await savedOf("cx")), 5000).catch(() => undefined);
+    check("CLI 칩: claude 훅이 미리 정한 cur를 알리면 fresh 표시를 지움", !!unfresh && unfresh.cur === cur, JSON.stringify(unfresh && { fresh: unfresh.fresh, cur: unfresh.cur }));
+
+    // claude → codex → claude → codex: codex로 돌아올 때마다 새 세대 표시 (옛 codex 대화를 잇지 않음), claude로 돌아와도 새 cur
+    const marks: string[] = [];
+    const curs: string[] = [cur];
+    for (const to of ["codex", "claude", "codex"] as const) {
+      const before = spawns.length;
+      await waitFor("칩 활성", () => chipOf("cx") && !chipOf("cx")!.disabled, 8000).catch(() => null);
+      await openMenu("cx");
+      menuItem(`cli-${to}`)?.click();
+      await waitFor(`${to}로 바뀜`, () => spawns.length > before && argsOf("cx")?.[0] === to, 10000).catch(() => null);
+      const x = await waitAsync("저장", async () => ((y) => y?.cli === to && y)(await savedOf("cx")), 5000).catch(() => undefined);
+      if (to === "codex") marks.push(x?.codexMark ?? "");
+      else curs.push(x?.cur ?? "");
+    }
+    const lastArgs = argsOf("cx");
+    const dev = lastArgs?.find((a) => a.startsWith("developer_instructions=")) ?? "";
+    check(
+      "CLI 칩: claude→codex→claude→codex 때마다 새 대화 (codex 새 세대 표시·역할 글 끝, claude 새 cur), 이어서 하기 인자 없음",
+      marks.length === 2 && marks.every(Boolean) && marks[0] !== marks[1] && curs.length === 2 && !!curs[1] && curs[1] !== curs[0] &&
+        lastArgs?.[1] === "-s" && !lastArgs.includes("resume") && dev.includes(markLine(marks[1])),
+      `${marks.join(",")} ${curs.join(",")} ${lastArgs?.slice(0, 3).join(" ")}`,
+    );
+    // codex로 바꾼 뒤 다시 켜기: 새 세대 표시로 판단 (fresh면 처음 인자)
+    // (다시 띄우기는 탭의 창을 모두 띄우므로 rx의 판단도 온다: 이 창의 표시가 있는지 본다)
+    const resolvedMarks: string[] = [];
+    devHooks.codexResolve = async (a) => (resolvedMarks.push((a as { pane: { mark?: string } }).pane.mark ?? ""), { kind: "fresh" });
+    devHooks.relaunchActiveTab?.();
+    const codexFresh = await waitFor("codex 새 시작", () => argsOf("cx")?.[0] === "codex" && argsOf("cx")?.[1] === "-s" && resolvedMarks.includes(marks[1]) && argsOf("cx"), 10000).catch(() => null);
+    check("CLI 칩: codex로 바꾼 뒤 다시 켜면 새 세대 표시로 판단하고, 대화가 없었으면 새로 시작", !!codexFresh && resolvedMarks.includes(marks[1]) && !resolvedMarks.includes(marks[0]), `${resolvedMarks.join(",")} ${marks[1]}`);
+
+    // 잠금: 넘긴 바로 뒤(그리기 전) 같은 창의 업데이트 재시작은 막힌다 (두 번째 다시 띄우기 없음, 3단계 리뷰 #669)
+    await waitFor("칩 활성", () => chipOf("cc") && !chipOf("cc")!.disabled, 8000).catch(() => null);
+    // 앞의 다시 띄우기로 다른 창이 뜨는 것이 끝날 때까지 (1초 동안 새로 띄움 없음)
+    let ccBefore = -2;
+    for (let n = await spawnCount(); n !== ccBefore; ) {
+      ccBefore = n;
+      await sleep(1000);
+      n = await spawnCount();
+    }
+    let injected = 0;
+    devHooks.afterRestartHandoff = (pane) => {
+      if (injected++) return;
+      void devHooks.restartPane?.(pane, { update: true });
+    };
+    devHooks.claudeConvo = async () => ({ exists: false, model: null, effort: null });
+    await openMenu("cc");
+    menuItem("cli-codex")?.click();
+    await waitFor("cc codex로", () => argsOf("cc")?.[0] === "codex", 10000).catch(() => null);
+    await sleep(2500);
+    const ccSpawned = (await spawnCount()) - ccBefore;
+    devHooks.afterRestartHandoff = undefined;
+    check("CLI 칩: 바꾼 직후 같은 창의 업데이트 재시작을 넣어도 한 번만 띄움 (잠금은 새 세대가 뜰 때까지)", injected === 1 && ccSpawned === 1, `${injected} ${ccSpawned}`);
+
+    // 옛 프로세스를 기다리는 동안 창을 닫으면 띄우지 않고 잠금도 남기지 않는다 (3단계 코드 리뷰 R2)
+    await waitFor("칩 활성", () => chipOf("cc") && !chipOf("cc")!.disabled, 8000).catch(() => null);
+    let finishWait: (ended: boolean) => void = () => {};
+    devHooks.paneWaitClosed = () => new Promise<boolean>((r) => (finishWait = r));
+    await openMenu("cc");
+    menuItem("cli-claude")?.click();
+    await waitFor("기다리는 안내", () => paneOf("cc")?.querySelector("[data-restarting=waiting]"), 5000).catch(() => null);
+    const lockedWhileWaiting = (devHooks.restartLocks?.() ?? []).length === 1;
+    paneOf("cc")?.querySelector<HTMLElement>("[data-action=pane-close]")?.click();
+    await waitFor("창 닫힘", () => !paneOf("cc"), 3000).catch(() => null);
+    finishWait(true);
+    await sleep(800);
+    devHooks.paneWaitClosed = undefined;
+    const locksAfter = devHooks.restartLocks?.() ?? ["?"];
+    check("CLI 칩: 기다리는 동안 창을 닫으면 띄우지 않고 잠금도 남지 않음", lockedWhileWaiting && !paneOf("cc") && locksAfter.length === 0, `${lockedWhileWaiting} ${locksAfter.join(",")}`);
+  } finally {
+    devHooks.spawnCommand = undefined;
+    devHooks.codexResolve = undefined;
+    devHooks.claudeConvo = undefined;
+    devHooks.afterRestartHandoff = undefined;
+    devHooks.paneWaitClosed = undefined;
+    devHooks.confirm = realConfirm;
+    await run(first, `rm -f "${spawnLog}"`);
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    const tab = [...ws().querySelectorAll<HTMLElement>(".tab")].find((el) => el.querySelector(".tab-title")?.textContent?.startsWith("chip-"));
+    tab?.querySelector<HTMLElement>(".tab-close")?.click();
+    await sleep(300);
+    await run(first, `printf '%s' '${TEST_GROUPS}' > "${file}"`);
+    await waitFor("테스트 설정 복귀", () => devHooks.groups?.default === "test" && !devHooks.groups.groups.some((g) => g.id === "chip"), 3000).catch(() => {});
+  }
+}
+
 async function testGroupKinds(root: string, first: Terminal) {
   // (명령이 있어야 채팅에 들어간다: 그냥 셸 대신 sh)
   const sess = (extra = "") => `{"name":"s","command":"sh"${extra}}`;
@@ -7986,6 +8271,7 @@ export async function runSelftest(root: string, scenario: string, only: string[]
     ["groupPick", () => testGroupPick(root, t())],
     ["groupKinds", () => testGroupKinds(root, t())],
     ["sessionCli", () => testSessionCli(root, t())],
+    ["cliChip", () => testCliChip(root, t())],
     ["groupErrorClear", () => testGroupErrorClear(root, t())],
     ["chatFilter", () => testChatFilter(root)],
     ["chatLinks", () => testChatLinks(root)],

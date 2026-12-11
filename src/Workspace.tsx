@@ -16,11 +16,11 @@ import { Terminal } from "./Terminal";
 import type { ProgramStatus } from "./programStatus";
 import { type ProjectStatus, countStatuses, sameStatus } from "./projectStatus";
 import { useT } from "./prefs";
-import { type Group, groupChoices, isGroupTabOf, nextInstance, opensMany, promptOf } from "./useGroups";
+import { type Cli, type Group, groupChoices, isGroupTabOf, nextInstance, opensMany, promptOf } from "./useGroups";
 import { openLink } from "./terminalLinks";
 import { codexUpdated } from "./sessionRestart";
 import { cmdKey, keyLabels, otherKey, relativeTo } from "./platform";
-import { type Launch, type PaneSession, type Setup, type State, type Tab, commandOf, followSession, fromSaved, isViewer, newPaneSession, toSaved } from "./workspaceState";
+import { type CliTemplate, type Launch, type PaneSession, type Setup, type State, type Tab, commandOf, followSession, fromSaved, isViewer, newPaneSession, restartReleasedBy, switchedSession, toSaved } from "./workspaceState";
 
 // 새로 만든 worktree 작업그룹 (src-tauri/src/worktrees.rs Created). setup: 준비 창에서 돌릴 명령 (복제 + 준비 스크립트)
 type Created = { name: string; path: string; setup: string[] | null };
@@ -32,6 +32,16 @@ type Resolve =
   | { kind: "fresh" }
   | { kind: "ask"; candidates: Candidate[]; error: string | null };
 type ClaudeConvo = { exists: boolean; model: string | null; effort: string | null };
+// CLI 틀 인자 (groups.rs groups_templates). 앱이 도는 동안 바뀌지 않아 한 번만 읽는다
+type Templates = { claude: [string[], string[]]; codex: [string[], string[]]; codexReadOnly: [string[], string[]]; shiftEnter: string };
+let templates: Promise<Templates> | null = null;
+const cliTemplates = () => {
+  templates ??= invoke<Templates>("groups_templates").catch((e) => {
+    templates = null;
+    throw e;
+  });
+  return templates;
+};
 type Launching =
   | { key: string; state: "pending"; choice?: string }
   | { key: string; state: "ready"; launch: Launch }
@@ -53,6 +63,7 @@ type Action =
   | { type: "closePane"; pane?: number; ask?: boolean }
   | { type: "askCloseDone" }
   | { type: "restartPane"; pane: number }
+  | { type: "switchCli"; pane: number; cli: Cli; template: CliTemplate }
   | { type: "sessionId"; key: string; id: string }
   | { type: "chooseConvo"; pane: number; id?: string }
   | { type: "focus"; pane: number }
@@ -204,6 +215,12 @@ function step(s: State, a: Action): State {
       if (!session?.command || session.setup) return s;
       return { ...s, sessions: { ...s.sessions, [a.pane]: { ...session, resumed: true } } };
     }
+    // 이름 줄에서 CLI 바꾸기: 그 창만 새 CLI의 틀로 새 대화를 시작한다 (docs/session-cli-plan.md 3단계)
+    case "switchCli": {
+      const session = s.sessions[a.pane];
+      if (!session?.cli || session.setup || session.cli === a.cli) return s;
+      return { ...s, sessions: { ...s.sessions, [a.pane]: switchedSession(session, a.cli, a.template) } };
+    }
     // CLI가 대화 ID를 바꿈 (claude /clear·/background 등): 그 창의 이어서 하기 ID(cur)를 옮긴다. 떠 있는 터미널은 그대로
     // (띄울 때만 명령을 읽는다)
     case "sessionId": {
@@ -216,9 +233,10 @@ function step(s: State, a: Action): State {
       const session = s.sessions[a.pane];
       if (!session) return s;
       const now = new Date().toISOString();
+      const { fresh: _, ...rest } = session;
       const next: PaneSession = a.id
-        ? { ...session, cur: a.id, curAt: now }
-        : { ...session, cur: undefined, curAt: undefined, codexMark: `${session.sid}.${crypto.randomUUID().slice(0, 8)}`, codexSince: now };
+        ? { ...rest, cur: a.id, curAt: now }
+        : { ...rest, cur: undefined, curAt: undefined, codexMark: `${session.sid}.${crypto.randomUUID().slice(0, 8)}`, codexSince: now };
       return { ...s, sessions: { ...s.sessions, [a.pane]: next } };
     }
     // 세션 추가: 그 탭의 포커스된 창 오른쪽에 새 창을 두고 그 세션을 띄운다 (창마다 새 세션 ID)
@@ -423,6 +441,9 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
   const [runs, setRuns] = useState<Record<number, number>>({});
   // 창마다 세션을 다시 시작한 횟수 (세션 다시 시작). 터미널 key에 넣어 그 창의 터미널만 새로 띄운다
   const [paneRuns, setPaneRuns] = useState<Record<number, number>>({});
+  // 다시 시작이 다음 실행 번호를 정할 때 (그리기 전에도 최신)
+  const paneRunsRef = useRef(paneRuns);
+  paneRunsRef.current = paneRuns;
   // 창마다 터미널의 PTY 번호 (Terminal onPty): 그 터미널의 key와 함께 둔다. 지금 터미널(keyOf)의 것이 아니면 아직 만드는 중으로
   // 본다 — 작업그룹 끝내기 실패 뒤 다시 띄우기처럼 ↻가 아닌 길로 터미널이 바뀌어도 옛 번호를 쓰지 않게 (재리뷰 2회 R4).
   // pty null은 만들지 못함. 만드는 중에는 다시 시작을 막는다 (재리뷰 R1: 번호가 오기 전에는 이미 떠 있을 수 있는 옛 프로세스를
@@ -433,8 +454,14 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
   const ptyNow = (pane: number, all = ptys) => (all[pane] && all[pane].key === keyOf.current[pane] ? all[pane].pty : undefined);
   const ptyOf = useRef(ptys);
   ptyOf.current = ptys;
-  // 다시 시작을 처리하는 창 (확인을 묻는 동안 포함). 창마다 하나만 (재리뷰 R1: 겹친 두 번째 요청이 기다림을 건너뛰었다)
-  const restartBusy = useRef(new Set<number>());
+  // 다시 시작을 처리하는 창 (확인을 묻는 동안 포함). 창마다 하나만 (재리뷰 R1: 겹친 두 번째 요청이 기다림을 건너뛰었다).
+  // ↻·폰·업데이트·CLI 바꾸기가 함께 쓴다. 값: 기다리는 새 세대의 창 실행 번호(paneRuns), 넘기기 전이면 null.
+  // 새 세대의 onPty·onSpawnError까지 잡아 둔다 (3단계 리뷰 #669: dispatch부터 다음 그리기 전까지 ptyNow가 옛 pty를 보여
+  // 업데이트 재시작이 겹칠 수 있었다). 옛 세대의 늦은 알림은 풀지 않는다. 창이 닫히면 지운다
+  const restartBusy = useRef(new Map<number, number | null>());
+  const releaseRestart = (pane: number, run: number) => {
+    if (restartReleasedBy(restartBusy.current.get(pane), run)) restartBusy.current.delete(pane);
+  };
   // 다시 시작하는 창: 옛 터미널이 다 끝나기를 기다리는 중(waiting) / 끝나지 않아 띄우지 않음(failed). 그동안 터미널 대신 안내
   const [restarting, setRestarting] = useState<Record<number, "waiting" | "failed">>({});
   const without = <T,>(all: Record<number, T>, pane: number) => {
@@ -478,22 +505,99 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
     if (l === null) putLaunches(all[pane]?.key === key ? without(all, pane) : all);
     else putLaunches(all[pane] && all[pane].key !== key && l.state !== "pending" ? all : { ...all, [pane]: l });
   };
+  // 이 codex 창이 이을 대화 (convo.rs codex_resolve). 같은 폴더의 다른 codex 창이 지금 쓰는 대화는 설명된 기록이다
+  const codexResolve = async (pane: number, session: PaneSession, tab: Tab): Promise<Resolve> => {
+    const all = latest.current;
+    const ref = (x: PaneSession, cwd: string) => ({ cwd, mark: x.codexMark ?? null, since: x.codexSince ?? null, cur: x.cur ?? null, curAt: x.curAt ?? null });
+    const others = all.tabs.flatMap((t) =>
+      t.cwd === tab.cwd ? paneIds(t.layout).filter((p) => p !== pane && all.sessions[p]?.cli === "codex" && !all.sessions[p].setup).map((p) => ref(all.sessions[p], t.cwd)) : [],
+    );
+    const run = (import.meta.env.DEV && devHooks.codexResolve) || ((args: { pane: unknown; others: unknown[] }) => invoke<Resolve>("codex_resolve", args));
+    return (await run({ pane: ref(session, tab.cwd), others }).catch((e) => ({ kind: "ask", candidates: [], error: String(e) }))) as Resolve;
+  };
+  // CLI 칩 툴팁: 그 창의 지금 대화의 모델·effort를 마우스를 올릴 때 읽는다 (docs/session-cli-plan.md 3단계, 리뷰 #670).
+  // 띄울 때와 같은 판단(claude_convo, codex_resolve)을 쓰고 묻지는 않는다. 결과는 5초 두고, CLI·대화·창 표시·터미널 세대가
+  // 바뀌면 버린다. 조회 중에 이것들이 바뀌었으면 늦게 온 결과도 버린다
+  const cliInfo = useRef<Record<number, { sig: string; at: number; text: string }>>({});
+  // sig: 그 결과를 읽은 때의 서명. 지금 서명과 다르면 보이지 않고 다시 읽는다 (3단계 코드 리뷰 R1: 대화·세대가 바뀌어도 떠 있던
+  // 툴팁에 옛 대화의 모델이 남았다)
+  const [cliTip, setCliTip] = useState<{ pane: number; sig: string; text: string | null } | null>(null);
+  const cliSig = (pane: number, x: PaneSession) => [x.cli, x.cur ?? "", x.codexMark ?? "", keyOf.current[pane] ?? ""].join("|");
+  const modelText = (model: string | null | undefined, effort: string | null | undefined) =>
+    model ? [model, effort].filter(Boolean).join(" · ") : t("pane.cliNoModel");
+  const readCli = async (pane: number, session: PaneSession, tab: Tab): Promise<string> => {
+    if (session.cli === "claude") {
+      const get = (import.meta.env.DEV && devHooks.claudeConvo) || ((id: string) => invoke<ClaudeConvo>("claude_convo", { id }));
+      const c = (await get(session.cur ?? session.sid ?? "").catch(() => null)) as ClaudeConvo | null;
+      if (!c) return t("pane.cliNoModel");
+      return c.exists ? modelText(c.model, c.effort) : t("pane.cliNew");
+    }
+    const r = await codexResolve(pane, session, tab);
+    if (r.kind === "resume") return modelText(r.model, r.effort);
+    if (r.kind === "fresh") return t("pane.cliNew");
+    return r.error ? `${t("pane.cliUnknown")} (${r.error})` : t("pane.cliUnknown");
+  };
+  const showCliTip = async (pane: number, tab: Tab) => {
+    const session = latest.current.sessions[pane];
+    if (!session?.cli) return;
+    const sig = cliSig(pane, session);
+    const hit = cliInfo.current[pane];
+    if (hit && hit.sig === sig && Date.now() - hit.at < 5000) {
+      setCliTip({ pane, sig, text: hit.text });
+      return;
+    }
+    setCliTip({ pane, sig, text: null });
+    const text = await readCli(pane, session, tab);
+    const now = latest.current.sessions[pane];
+    if (!mounted.current || !now || cliSig(pane, now) !== sig) return;
+    cliInfo.current[pane] = { sig, at: Date.now(), text };
+    setCliTip((c) => (c?.pane === pane && c.sig === sig ? { pane, sig, text } : c));
+  };
+  // 떠 있는 툴팁의 대화·세대가 바뀌면 다시 읽는다 (창이 없어졌거나 잘 아는 CLI가 아니면 닫는다)
+  useEffect(() => {
+    if (!cliTip) return;
+    const session = s.sessions[cliTip.pane];
+    const tab = s.tabs.find((x) => paneIds(x.layout).includes(cliTip.pane));
+    if (!session?.cli || session.setup || !tab) setCliTip(null);
+    else if (cliSig(cliTip.pane, session) !== cliTip.sig) void showCliTip(cliTip.pane, tab);
+  });
+  // CLI 칩 메뉴: claude / codex (읽기 전용 창은 claude를 고를 수 없다, #667), 아래에 작업그룹 설정
+  const openCliMenu = (e: React.MouseEvent, pane: number, session: PaneSession) => {
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    setCliTip(null);
+    const item = (cli: Cli) => {
+      const cur = cli === session.cli;
+      const blocked = cli === "claude" && session.readOnly;
+      return {
+        id: `cli-${cli}`,
+        label: `${cur ? "✓ " : ""}${cli}`,
+        note: cur ? t("pane.cliCurrent") : blocked ? t("pane.cliNoReadOnly") : t("pane.cliFresh"),
+        disabled: blocked,
+        title: blocked ? t("pane.cliNoReadOnlyHint") : undefined,
+        action: () => {
+          if (!cur && !blocked) void restartPane(pane, session.name, { switchTo: cli });
+        },
+      };
+    };
+    setMenu({
+      x: r.left,
+      y: r.bottom + 2,
+      items: [{ header: t("pane.cliMenu") }, item("claude"), item("codex"), "separator", { id: "cli-settings", label: t("pane.cliSettings"), action: () => window.dispatchEvent(new Event("ddak-edit-groups")) }],
+    });
+  };
   const resolveLaunch = async (pane: number, key: string, session: PaneSession, tab: Tab) => {
     const still = () => mounted.current && launchesRef.current[pane]?.key === key;
     if (session.cli === "claude") {
       const get = (import.meta.env.DEV && devHooks.claudeConvo) || ((id: string) => invoke<ClaudeConvo>("claude_convo", { id }));
       const c = (await get(session.cur ?? session.sid ?? "").catch(() => null)) as ClaudeConvo | null;
-      if (still()) setLaunch(pane, key, { key, state: "ready", launch: { model: c?.model ?? undefined, effort: c?.effort ?? undefined } });
+      // CLI를 바꿔 새로 시작한 창(fresh)은 미리 정한 cur의 기록이 아직 없으면 그 ID로 새로 시작한다 (3단계 리뷰 #670.
+      // 기록이 있는 ID의 --session-id는 오류라 있으면 잇는다)
+      if (!still()) return;
+      if (session.fresh && c && !c.exists) setLaunch(pane, key, { key, state: "ready", launch: { fresh: true } });
+      else setLaunch(pane, key, { key, state: "ready", launch: { model: c?.model ?? undefined, effort: c?.effort ?? undefined } });
       return;
     }
-    const all = latest.current;
-    const ref = (x: PaneSession, cwd: string) => ({ cwd, mark: x.codexMark ?? null, since: x.codexSince ?? null, cur: x.cur ?? null, curAt: x.curAt ?? null });
-    // 같은 폴더의 다른 codex 창 (그 창이 지금 쓰는 대화는 설명된 기록이다)
-    const others = all.tabs.flatMap((t) =>
-      t.cwd === tab.cwd ? paneIds(t.layout).filter((p) => p !== pane && all.sessions[p]?.cli === "codex" && !all.sessions[p].setup).map((p) => ref(all.sessions[p], t.cwd)) : [],
-    );
-    const run = (import.meta.env.DEV && devHooks.codexResolve) || ((args: { pane: unknown; others: unknown[] }) => invoke<Resolve>("codex_resolve", args));
-    const r = ((await run({ pane: ref(session, tab.cwd), others }).catch((e) => ({ kind: "ask", candidates: [], error: String(e) }))) as Resolve);
+    const r = await codexResolve(pane, session, tab);
     if (!still()) return;
     if (r.kind === "resume") setLaunch(pane, key, { key, state: "ready", launch: { thread: r.id, model: r.model ?? undefined, effort: r.effort ?? undefined } });
     else if (r.kind === "fresh") setLaunch(pane, key, { key, state: "ready", launch: { fresh: true } });
@@ -583,15 +687,32 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
   // - ↻: 확인을 받는다. 기록하지 않는다.
   // - request (폰, restarts.rs): 확인 없이. 옛 터미널은 restart_take가 요청을 검사하며 끝낸다 (리뷰 R2). 결과를 기록한다.
   // - update (codex 업데이트를 마치고 끝남): 확인 없이. 참여자를 restart_track으로 잡아 두고 결과를 기록한다.
-  const restartPane = async (pane: number, name: string, how: { request?: number; update?: boolean } = {}) => {
+  // - switchTo (이름 줄의 CLI 칩): 확인을 받은 뒤 새 CLI의 틀로 새 대화를 시작한다 (docs/session-cli-plan.md 3단계)
+  const restartPane = async (pane: number, name: string, how: { request?: number; update?: boolean; switchTo?: Cli } = {}) => {
     if (restartBusy.current.has(pane) || ptyNow(pane, ptyOf.current) === undefined) {
       report(how.request, "busy");
       return;
     }
-    restartBusy.current.add(pane);
+    restartBusy.current.set(pane, null);
+    let handed = false;
     let request: number | null | undefined = how.request;
     try {
-      if (how.request === undefined && !how.update) {
+      let template: CliTemplate | undefined;
+      if (how.switchTo) {
+        const session = latest.current.sessions[pane];
+        if (!session?.cli || session.cli === how.switchTo || (how.switchTo === "claude" && session.readOnly)) return;
+        const all = await cliTemplates().catch(() => null);
+        if (!all) return;
+        const [args, resume] = how.switchTo === "claude" ? all.claude : session.readOnly ? all.codexReadOnly : all.codex;
+        template = { args, resume, shiftEnter: all.shiftEnter };
+        // 추가 인자: 지금 CLI 틀 뒤에 붙은 것 (이전 CLI용이라 지운다)
+        const [now] = session.cli === "claude" ? all.claude : session.readOnly ? all.codexReadOnly : all.codex;
+        const extra = session.args.length > now.length && now.every((a, i) => session.args[i] === a) ? session.args.length - now.length : 0;
+        const lines = [t("pane.switchConfirm", { name, cli: how.switchTo }), t("pane.switchKeeps")];
+        if (extra) lines.push(t("pane.switchExtra", { count: extra, cli: session.cli }));
+        const ok = await devHooks.confirm(lines.join("\n\n"), { okLabel: t("pane.switchOk", { cli: how.switchTo }), cancelLabel: t("common.cancel") });
+        if (!ok) return;
+      } else if (how.request === undefined && !how.update) {
         const ok = await devHooks.confirm(t("pane.restartConfirm", { name }), { okLabel: t("pane.restart"), cancelLabel: t("common.cancel") });
         if (!ok) return;
       }
@@ -625,19 +746,40 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
         report(request, "failed", "the project was closed");
         return;
       }
+      // 기다리는 동안 창이 닫혔으면 띄우지 않는다 (3단계 코드 리뷰 R2: 닫힌 창으로 dispatch하고 풀 수 없는 잠금을 남겼다)
+      if (!latest.current.tabs.some((tab) => paneIds(tab.layout).includes(pane))) {
+        report(request, "failed", "the pane was closed");
+        return;
+      }
       if (!ended) {
         setRestarting((all) => ({ ...all, [pane]: "failed" }));
         report(request, "failed", "the previous program did not end");
         return;
       }
       if (request != null) pendingResult.current[pane] = request;
-      dispatch({ type: "restartPane", pane });
-      setPaneRuns((r) => ({ ...r, [pane]: (r[pane] ?? 0) + 1 }));
+      if (how.switchTo && template) dispatch({ type: "switchCli", pane, cli: how.switchTo, template });
+      else dispatch({ type: "restartPane", pane });
+      // 잠금은 새 세대가 뜨거나 띄우지 못할 때 푼다 (releaseRestart)
+      const run = (paneRunsRef.current[pane] ?? 0) + 1;
+      restartBusy.current.set(pane, run);
+      paneRunsRef.current = { ...paneRunsRef.current, [pane]: run };
+      handed = true;
+      setPaneRuns((r) => ({ ...r, [pane]: run }));
       setRestarting((all) => without(all, pane));
+      // 자체 테스트: finally 뒤, 다음 그리기 전에 같은 창의 다른 다시 시작을 넣어 본다
+      if (import.meta.env.DEV && devHooks.afterRestartHandoff) {
+        const hook = devHooks.afterRestartHandoff;
+        queueMicrotask(() => hook(pane));
+      }
     } finally {
-      restartBusy.current.delete(pane);
+      if (!handed) restartBusy.current.delete(pane);
     }
   };
+  // 닫힌 창의 다시 시작 잠금은 지운다 (새 세대가 뜨지 않으므로)
+  useEffect(() => {
+    const open = new Set(s.tabs.flatMap((tab) => paneIds(tab.layout)));
+    for (const p of [...restartBusy.current.keys()]) if (!open.has(p)) restartBusy.current.delete(p);
+  }, [s.tabs]);
   const restartRef = useRef(restartPane);
   restartRef.current = restartPane;
   // 폰의 다시 시작 (restarts.rs): 그 터미널이 이 프로젝트 화면의 지금 터미널일 때만 처리한다. 아니면 답하지 않는다 (리뷰 R3:
@@ -663,6 +805,8 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
   };
   // 자체 테스트: 지금 탭을 위처럼 다시 띄운다 (↻가 아닌 길로 터미널이 바뀌는 경우, 재리뷰 2회 R4)
   if (import.meta.env.DEV && visible) devHooks.relaunchActiveTab = () => relaunchTabs([s.active]);
+  if (import.meta.env.DEV && visible) devHooks.restartPane = (pane, how) => restartRef.current(pane, "", how);
+  if (import.meta.env.DEV && visible) devHooks.restartLocks = () => [...restartBusy.current.keys()];
   // 탭·창 닫기 요청 (탭의 ×, 창의 ×, ⌘W: ask). 작업그룹의 마지막 탭이 닫히게 되면 리듀서가 닫지 않고 askClose를 남기고, 여기서
   // 작업그룹 끝내기 창을 열어 끝낼지("작업그룹 끝내기") 탭만 닫을지("탭만 닫기") 고르게 한다. 닫으면 작업그룹 폴더·브랜치가 남아
   // 쌓이므로 (사용자 결정 2026-10-29). 판단은 리듀서가 그때의 상태로 한다 (⌘W가 빠르게 이어져도). 같은 폴더를 쓰는 다른 탭이
@@ -1198,6 +1342,26 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
                     {session.setup ? t("session.setup") : session.name}
                     {session.readOnly && <span className="pane-badge">{t("session.readOnly")}</span>}
                     {statuses[id] && <StatusBadge {...statuses[id]} />}
+                    {/* CLI 칩: 잘 아는 CLI 세션만 (직접 입력 세션은 없음). 다시 시작·바꾸기 중에는 누를 수 없다 */}
+                    {session.cli && !session.setup && (
+                      <span className="pane-cli-wrap">
+                        <button
+                          className="pane-cli"
+                          data-cli={session.cli}
+                          disabled={!!waiting || restarting[id] === "waiting" || ptyNow(id) === undefined}
+                          onMouseEnter={() => void showCliTip(id, tab)}
+                          onMouseLeave={() => setCliTip((c) => (c?.pane === id ? null : c))}
+                          onClick={(e) => openCliMenu(e, id, session)}
+                        >
+                          {session.cli} <span className="pane-cli-caret">▾</span>
+                        </button>
+                        {cliTip?.pane === id && cliTip.sig === cliSig(id, session) && (
+                          <span className="pane-cli-tip" data-cli-tip>
+                            {cliTip.text ?? "…"}
+                          </span>
+                        )}
+                      </span>
+                    )}
                     {waking[id] && (
                       <button className="pane-badge wake" data-wake title={t("chat.wakeHint")} onClick={waking[id]}>
                         {t("chat.wakePending")}
@@ -1323,6 +1487,7 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
                     // 준비 창을 띄우지 못하면 준비 실패로 (세션이 계속 기다리지 않게)
                     onPty={(pty) => {
                       setPtys((all) => ({ ...all, [id]: { key: termKey, pty } }));
+                      releaseRestart(id, paneRuns[id] ?? 0);
                       // 새 세대가 떴으면 옛 세대의 종료 보류를 지운다 (옛 Terminal은 그 전에 정리됐다. 그때까지는 언제 온 종료도 버린다)
                       if (exitHold.current[id] && exitHold.current[id].key !== termKey) delete exitHold.current[id];
                       // 다시 시작(폰·업데이트)으로 띄운 터미널이면 결과를 알린다
@@ -1338,6 +1503,7 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
                         ? () => dispatch({ type: "setupExit", tab: tab.id, run: setup.run, code: null, spawnFailed: true })
                         : (error) => {
                             setPtys((all) => ({ ...all, [id]: { key: termKey, pty: null } }));
+                            releaseRestart(id, paneRuns[id] ?? 0);
                             const request = pendingResult.current[id];
                             if (request !== undefined) {
                               delete pendingResult.current[id];

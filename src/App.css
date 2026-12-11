@@ -510,6 +510,51 @@ button:hover {
   color: var(--fg);
   background: var(--hover);
 }
+/* 세션 이름 줄의 CLI 칩 (claude ▾ / codex ▾): 눌러서 그 창의 CLI를 바꾼다. 마우스를 올리면 지금 대화의 모델·effort */
+.pane-cli-wrap {
+  position: relative;
+  display: inline-flex;
+}
+.pane-cli {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 16px;
+  padding: 0 5px;
+  font-size: 10px;
+  color: inherit;
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  cursor: pointer;
+}
+.pane-cli:hover:not(:disabled) {
+  color: var(--fg);
+  background: var(--hover);
+}
+.pane-cli:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.pane-cli-caret {
+  font-size: 9px;
+  opacity: 0.75;
+}
+.pane-cli-tip {
+  position: absolute;
+  top: 19px;
+  left: 0;
+  z-index: 15;
+  padding: 4px 8px;
+  font-size: 11px;
+  color: var(--fg);
+  white-space: nowrap;
+  background: var(--widget-bg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  box-shadow: 0 4px 12px var(--overlay);
+  pointer-events: none;
+}
 .pane-badge.error {
   color: var(--error);
   border-color: var(--error);

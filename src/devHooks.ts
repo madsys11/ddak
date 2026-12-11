@@ -39,6 +39,10 @@ export const devHooks: {
   restartTake?: (request: number, pty: number) => Promise<boolean>;
   // 보이는 프로젝트의 지금 탭 세션을 다시 띄운다 (작업그룹 끝내기 실패 뒤와 같은 길, 자체 테스트. Workspace가 채운다)
   relaunchActiveTab?: () => void;
+  // 자체 테스트: 보이는 프로젝트 화면의 다시 시작 (Workspace restartPane), 다시 시작이 새 세대를 넘긴 바로 뒤 (그리기 전)
+  restartPane?: (pane: number, how: { update?: boolean }) => Promise<void>;
+  afterRestartHandoff?: (pane: number) => void;
+  restartLocks?: () => number[];
   // 작업그룹 준비 창이 설정을 읽을 때마다 불러서, 그 응답을 돌려준 값(ms)만큼 늦게 받은 것처럼 한다 (자체 테스트)
   setupLoadDelay?: () => number;
   // 작업 화면 상태 읽기·저장 (자체 테스트): load가 있으면 읽기를 이것으로 바꾼다 (실패·늦게 오기), saveDelay는 저장할
