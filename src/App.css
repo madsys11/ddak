@@ -2040,3 +2040,12 @@ body.resizing {
 .doc-body .doc-task {
   margin: 0 0.4em 0 -1.3em;
 }
+
+/* 옛 터미널이 끝나지 않아 세션을 띄우지 않은 화면 (main.tsx settlePage) */
+.page-blocked {
+  max-width: 520px;
+  margin: 80px auto;
+  padding: 0 24px;
+  color: var(--fg);
+  line-height: 1.5;
+}

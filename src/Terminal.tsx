@@ -20,6 +20,7 @@ import { alignToPixels } from "./zoom";
 import { MONO_FONT } from "./monoFont";
 import { lastLogicalLine } from "./sessionRestart";
 import { guardAtlasUpload } from "./atlasFix";
+import { PAGE } from "./page";
 
 // xterm이 따로 보내지 않는 키 조합을 셸·CLI가 아는 입력으로 바꾼다.
 // - ⌘⌫ → Ctrl+U (커서 앞 지우기, zsh는 줄 전체). VS Code 터미널과 같은 값.
@@ -249,7 +250,7 @@ export function Terminal({ cwd, command, fallback, vars, fallbackVars, shiftEnte
     const { fallback, vars, fallbackVars, shellAfter, chat } = latest.current;
     // 자체 테스트: 띄울 명령을 바꿔 끼운다 (진짜 claude·codex를 띄우지 않고 받은 인자를 화면에 보이게)
     const command = import.meta.env.DEV && devHooks.spawnCommand && latest.current.command ? devHooks.spawnCommand(latest.current.command) : latest.current.command;
-    const args = { cwd, cols: term.cols, rows: term.rows, onData, command: command ?? null, fallback: fallback ?? null, vars: vars ?? null, fallbackVars: fallbackVars ?? null, shellAfter: shellAfter ?? null, chat: chat ?? null };
+    const args = { cwd, cols: term.cols, rows: term.rows, onData, command: command ?? null, fallback: fallback ?? null, vars: vars ?? null, fallbackVars: fallbackVars ?? null, shellAfter: shellAfter ?? null, chat: chat ?? null, page: PAGE };
     // 등록에 실패해도 터미널은 띄운다 (깨우기 배지만 못 본다)
     Promise.allSettled([wakes, turns]).then(() => (disposed ? new Promise<number>(() => {}) : invoke<number>("pty_spawn", args))).then(
       async (newId) => {

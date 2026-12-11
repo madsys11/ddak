@@ -173,6 +173,7 @@
     { "files": ["src/EndGroupDialog.tsx"], "steps": ["groupEnd"] },
     { "files": ["src/AddSessionDialog.tsx"], "steps": ["addSession"] },
     { "files": ["src-tauri/src/convo.rs"], "steps": ["sessionCli", "cliChip"] },
+    { "files": ["src/page.ts"], "steps": ["pageReload"] },
     { "files": ["src/GroupPickDialog.tsx"], "steps": ["groupPick"] },
     { "files": ["src/GroupsDialog.tsx"], "steps": ["groupsDialog"] },
     {

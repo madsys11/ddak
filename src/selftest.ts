@@ -1,6 +1,7 @@
 // 실제 앱 안에서 도는 자체 테스트. scripts/selftest.sh로 실행한다.
 // 테스트용 폴더 구조는 그 스크립트가 만든다.
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
+import { PAGE, settlePage } from "./page";
 import { emit, listen } from "@tauri-apps/api/event";
 import { createElement } from "react";
 import { createRoot } from "react-dom/client";
@@ -5982,6 +5983,68 @@ async function testCliChip(root: string, first: Terminal) {
   }
 }
 
+// 웹 화면이 다시 읽히면 (WebKit 내용 프로세스가 끝나 Tauri가 다시 읽음) 옛 페이지가 띄운 터미널을 닫는다 (src/page.ts, pty.rs new_page).
+// 다시 읽기를 흉내 낸다: 다른 페이지 ID로 터미널을 띄우고, 이 페이지가 뜬 것처럼 pty_page를 다시 부른다
+async function testPageReload(root: string, first: Terminal) {
+  // 단위: 확인하지 못하면(부르기 실패) 또는 끝나지 않으면 돌아오지 않고 알림과 다시 해 보기. 다시 해 보기로 끝나면 돌아옴 (재리뷰 R1)
+  const box = document.createElement("div");
+  const answers: (() => Promise<{ closed: number; ended: boolean }>)[] = [
+    () => Promise.reject(new Error("ipc")),
+    () => Promise.resolve({ closed: 1, ended: false }),
+    () => Promise.resolve({ closed: 0, ended: true }),
+  ];
+  let calls = 0;
+  let settled = false;
+  const settling = settlePage(box, () => answers[calls++]()).then(() => (settled = true));
+  await sleep(50);
+  const blockedOnError = !settled && !!box.querySelector("[data-page-blocked]");
+  box.querySelector("button")?.click();
+  await sleep(50);
+  const blockedOnRunning = !settled && calls === 2 && !!box.querySelector("[data-page-blocked]");
+  box.querySelector("button")?.click();
+  await Promise.race([settling, sleep(1000)]);
+  check(
+    "페이지: 부르기가 실패하거나 옛 터미널이 끝나지 않으면 화면을 그리지 않고 알림·다시 해 보기, 끝나면 그때 진행",
+    blockedOnError && blockedOnRunning && settled && calls === 3 && !box.querySelector("[data-page-blocked]"),
+    `error=${blockedOnError} running=${blockedOnRunning} settled=${settled} calls=${calls}`,
+  );
+
+  const marker = `ddak-old-page-${Date.now()}`;
+  // (SIGHUP을 받고 1초 뒤에 끝난다: pty_page가 끝날 때까지 기다리는지 본다)
+  // page 없는 터미널은 옛 페이지 것으로 본다 (다른 페이지 ID로 띄우면 거절된다)
+  const spawnOld = (page: string | null) =>
+    invoke<number>("pty_spawn", {
+      cwd: root,
+      cols: 80,
+      rows: 24,
+      onData: new Channel<ArrayBuffer>(),
+      command: ["sh", "-c", `trap 'sleep 1; exit' HUP; exec -a ${marker} sh -c 'trap "sleep 1; exit" HUP; while :; do sleep 0.05; done'`],
+      fallback: null,
+      vars: null,
+      fallbackVars: null,
+      shellAfter: false,
+      chat: null,
+      page,
+    });
+  const old = await spawnOld(null);
+  const running = async () => (await run(first, `pgrep -f ${marker} >/dev/null && echo UP || echo DOWN`)).some((l) => l.trim() === "UP");
+  const before = await waitAsync("옛 페이지 터미널", async () => (await running()) || undefined, 5000).catch(() => false);
+  // 이 페이지가 다시 뜬 것처럼: 돌아오면 옛 터미널은 이미 끝나 있어야 한다 (따로 기다리지 않는다, 리뷰 R1)
+  const result = await invoke<{ closed: number; ended: boolean }>("pty_page", { page: PAGE });
+  // 돌아온 바로 그때 닫는 중으로도 남아 있지 않아야 한다 (기다림 0)
+  const gone = await invoke<boolean>("pty_wait_closed", { id: old, timeoutMs: 0 });
+  const after = await running();
+  // 옛 페이지가 늦게 보낸 띄우기는 거절
+  const stale = await spawnOld("old-page").then(() => "spawned", (e) => String(e));
+  // 이 페이지의 터미널은 그대로 (첫 터미널이 명령을 받는다)
+  const alive = (await run(first, "echo PAGE_OK")).some((l) => l.trim() === "PAGE_OK");
+  check(
+    "페이지: 웹 화면이 다시 읽히면 옛 페이지의 터미널을 닫고 끝날 때까지 기다림, 옛 페이지의 늦은 띄우기는 거절, 이 페이지 것은 그대로",
+    !!before && result.closed === 1 && result.ended && gone && !after && stale !== "spawned" && alive,
+    `before=${before} ${JSON.stringify(result)} gone=${gone} after=${after} stale=${stale} alive=${alive}`,
+  );
+}
+
 async function testGroupKinds(root: string, first: Terminal) {
   // (명령이 있어야 채팅에 들어간다: 그냥 셸 대신 sh)
   const sess = (extra = "") => `{"name":"s","command":"sh"${extra}}`;
@@ -8203,6 +8266,7 @@ export async function runSelftest(root: string, scenario: string, only: string[]
     ["terminalReady", async () => (first = await openFirstTerminal())],
     ["limitsStartup", testLimitsStartup],
     ["terminal", () => testTerminal(root, t())],
+    ["pageReload", () => testPageReload(root, t())],
     ["watch", () => testWatch(root, t())],
     ["treeGit", () => testTreeGit(t())],
     ["repos", () => testRepos(root, t())],

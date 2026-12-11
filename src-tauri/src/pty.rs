@@ -49,6 +49,8 @@ struct Proc {
 
 struct Session {
     master: Box<dyn MasterPty + Send>,
+    // 띄운 프론트 페이지 (pty_page). 웹 화면이 다시 읽히면 옛 페이지의 터미널을 닫는다
+    page: Option<String>,
     writer: Box<dyn Write + Send>,
     proc: Arc<Mutex<Proc>>,
     // 띄운 폴더 (실제 경로). 작업그룹을 끝낼 때 그 폴더의 세션을 찾는다 (stop_under).
@@ -177,6 +179,9 @@ pub struct Ptys {
     // 깨우기 상태 변경 번호. wakes를 잡은 채 매긴다. 이벤트는 잠금 밖에서 보내 순서가 바뀔 수 있어서, 프론트가 터미널마다
     // 더 오래된 번호를 버린다 (리뷰 P2: 앞 깨우기의 해제가 새 대기를 지웠다).
     wake_seq: AtomicU64,
+    // 지금 프론트 페이지 (pty_page). 띄우기는 읽기로 잡은 채 확인·띄우기·등록을 하고, 페이지 바꾸기는 쓰기로 잡고 바꾼 뒤 옛
+    // 터미널을 모은다 (ending과 같음. 재리뷰 R2: 확인과 등록 사이에 페이지가 바뀌면 옛 페이지 터미널을 모으지 못하고 남겼다)
+    page: RwLock<Option<String>>,
 }
 
 // 세션 명령의 종료 알림을 보내기 전에 기다리는 출력의 조용함과 그 한도 (command_exit)
@@ -422,7 +427,7 @@ fn spawn(
         let _ = output_ended.recv_timeout(Duration::from_millis(500));
         exited(code);
     });
-    Ok(Session { master, writer, proc, cwd: real, leave: None, chat_token: None, input: Input::NONE, awaiting: false, awaiting_kind: String::new(), awaiting_changed: None, awaiting_changes: 0, enter: None, hook_attention: None, working: false, mode: None, argv, command_exit: None, drain })
+    Ok(Session { master, page: None, writer, proc, cwd: real, leave: None, chat_token: None, input: Input::NONE, awaiting: false, awaiting_kind: String::new(), awaiting_changed: None, awaiting_changes: 0, enter: None, hook_attention: None, working: false, mode: None, argv, command_exit: None, drain })
 }
 
 // 이 세션(setsid로 만든 세션, ID = 자식 PID)에 남은 프로세스. 좀비는 아무것도 못 하니 뺀다.
@@ -507,6 +512,63 @@ fn terminate(proc: &Mutex<Proc>) -> bool {
 
 // 터미널을 닫는다: 목록에서 닫는 중으로 옮기고 (빠지는 틈이 없게 두 목록을 함께 잡는다) 따로 끝낸다. 다 끝나면
 // 닫는 중에서 뺀다. 터미널(master)은 끝낼 때까지 들고 있는다.
+// 프론트 페이지가 새로 떴다 (앱을 켬, 또는 웹 화면이 다시 읽힘: WebKit 내용 프로세스가 끝나면 Tauri가 화면을 다시 읽는다).
+// 다시 읽힌 화면은 옛 터미널을 모른 채 저장된 상태로 세션을 새로 띄우므로, 옛 페이지가 띄운 터미널은 닫는다 (2026-12-11:
+// 옛 dev·reviewer가 화면 밖에서 계속 돌며 같은 채팅 이름으로 알림을 받아 새 세션과 같은 파일을 고쳤다). 닫은 터미널 번호
+pub fn new_page(ptys: &Ptys, page: &str) -> Vec<u32> {
+    let ids: Vec<u32> = {
+        let mut current = ptys.page.write().unwrap();
+        *current = Some(page.to_string());
+        let sessions = ptys.sessions.lock().unwrap();
+        sessions.iter().filter(|(_, s)| s.page.as_deref() != Some(page)).map(|(id, _)| *id).collect()
+    };
+    for id in &ids {
+        close(ptys, *id);
+    }
+    ids
+}
+
+// 닫는 중인 터미널이 모두 끝날 때까지 기다린다 (새 페이지가 세션을 띄우기 전에). 끝나지 않은 것이 남으면 false
+pub fn wait_all_closed(ptys: &Ptys, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if ptys.closing.lock().unwrap().is_empty() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+// closed: 닫은 옛 터미널 수, ended: 닫는 중인 터미널이 모두 끝났다. 끝나지 않았으면 프론트는 세션을 띄우지 않는다
+// (리뷰 R1: 옛 CLI가 대화를 쥔 채 남아 있는 동안 같은 대화로 새 CLI를 띄울 수 있었다. 세션 다시 시작이 pty_wait_closed를
+// 기다리는 것과 같은 이유)
+#[derive(serde::Serialize)]
+pub struct PageResult {
+    closed: u32,
+    ended: bool,
+}
+
+#[tauri::command]
+pub async fn pty_page(app: tauri::AppHandle, page: String) -> PageResult {
+    use tauri::Manager;
+    let app2 = app.clone();
+    let (ids, ended) = tauri::async_runtime::spawn_blocking(move || {
+        let ptys = app2.state::<Ptys>();
+        let ids = new_page(&ptys, &page);
+        (ids, wait_all_closed(&ptys, Duration::from_secs(8)))
+    })
+    .await
+    .unwrap_or((Vec::new(), false));
+    // 닫은 터미널의 열린 선택 창도 닫는다 (pty_kill과 같음)
+    for id in &ids {
+        crate::prompts::pty_gone(&app, *id);
+    }
+    PageResult { closed: ids.len() as u32, ended }
+}
+
 fn close(ptys: &Ptys, id: u32) {
     let mut session = {
         let mut sessions = ptys.sessions.lock().unwrap();
@@ -595,6 +657,7 @@ fn open(
     exited: impl FnOnce(Option<u32>) + Send + 'static,
     joined: Option<Joined>,
     command_exit: Option<CommandExit>,
+    page: Option<String>,
 ) -> Result<u32, String> {
     let (leave, chat_token, exit_url): (Leave, _, _) = match joined {
         Some(j) => (Some(j.leave), Some(j.token), Some(j.exit_url)),
@@ -602,9 +665,16 @@ fn open(
     };
     // 종료 알림을 받을 곳이 없으면 셸에 알림을 붙이지 않는다
     let exit_url = exit_url.filter(|_| command_exit.is_some());
+    // 옛 페이지(다시 읽히기 전의 화면)가 늦게 보낸 띄우기는 거절한다 (새 페이지가 이미 정리했으므로)
+    let current = ptys.page.read().unwrap();
+    let stale = page.as_ref().is_some_and(|p| current.as_ref().is_some_and(|now| now != p));
     let ending = ptys.ending.read().unwrap();
     let refuse = crate::platform::canonical(cwd).is_ok_and(|real| ending.iter().any(|d| real.starts_with(d)));
-    let spawned = if refuse { Err(format!("{cwd}: this work group is ending")) } else { spawn(cwd, command, fallback, shell_after, exit_url.as_deref(), size, output, exited) };
+    let spawned = if stale {
+        Err("this terminal belongs to a page that was reloaded".to_string())
+    } else if refuse {
+        Err(format!("{cwd}: this work group is ending"))
+    } else { spawn(cwd, command, fallback, shell_after, exit_url.as_deref(), size, output, exited) };
     let mut session = match spawned {
         Ok(session) => session,
         Err(e) => {
@@ -617,10 +687,18 @@ fn open(
     session.leave = leave;
     session.chat_token = chat_token;
     session.command_exit = command_exit;
+    session.page = page;
+    #[cfg(test)]
+    std::thread::sleep(Duration::from_millis(OPEN_DELAY_MS.load(Ordering::Relaxed)));
     let id = ptys.next_id.fetch_add(1, Ordering::Relaxed);
     ptys.sessions.lock().unwrap().insert(id, session);
+    drop(current);
     Ok(id)
 }
+
+// 시험: 띄운 뒤 등록하기 전에 멈추는 시간 (그 사이 페이지가 바뀌는 순서를 만든다)
+#[cfg(test)]
+static OPEN_DELAY_MS: AtomicU64 = AtomicU64::new(0);
 
 // 종료는 출력과 같은 채널로 보낸다 ({"exit": 코드}). 채널은 보낸 순서대로 전달되고 프론트가 spawn을 부르기 전에
 // 만들어 두므로, 생성 응답(id)보다 먼저 끝나도 잃지 않는다 (리뷰 P2: 전역 이벤트는 id를 받기 전이면 버려졌다).
@@ -738,6 +816,7 @@ pub fn pty_spawn(
     shell_after: Option<bool>,
     vars: Option<HashMap<String, String>>,
     fallback_vars: Option<HashMap<String, String>>,
+    page: Option<String>,
 ) -> Result<u32, String> {
     let on_exit = on_data.clone();
     let on_command_exit = on_data.clone();
@@ -766,6 +845,7 @@ pub fn pty_spawn(
         },
         joined,
         Some(command_exit),
+        page,
     )
 }
 
@@ -1664,6 +1744,50 @@ mod tests {
         assert!(wait_closed(&ptys, 99, Duration::ZERO), "없는 터미널은 바로 끝난 것");
     }
 
+    // 웹 화면이 다시 읽혀 새 페이지가 뜨면 옛 페이지(또는 페이지를 모르는)의 터미널을 세션째 닫는다. 새 페이지의 것은 그대로
+    #[test]
+    fn new_page_closes_terminals_of_old_pages() {
+        // SIGHUP을 받고 정리하느라 늦게 끝나는 프로세스: 끝날 때까지 기다리는지 본다
+        let argv: Vec<String> = ["/bin/sh", "-c", "trap 'sleep 0.2; exit' HUP; while :; do sleep 0.05; done"].iter().map(|a| a.to_string()).collect();
+        let ptys = Ptys::default();
+        let start = |page: Option<&str>| open(&ptys, "/", Some(&argv), None, false, SIZE, |_| true, |_| (), None, None, page.map(str::to_string)).unwrap();
+        let (old, unknown, new) = (start(Some("A")), start(None), start(Some("B")));
+        let pid = |id: u32| ptys.sessions.lock().unwrap()[&id].proc.lock().unwrap().child.process_id().unwrap() as i32;
+        let old_pid = pid(old);
+        std::thread::sleep(Duration::from_millis(200));
+        let mut closed = new_page(&ptys, "B");
+        closed.sort();
+        assert_eq!(closed, [old, unknown]);
+        assert!(!ptys.closing.lock().unwrap().is_empty(), "닫자마자 끝난 것으로 빠짐 (기다림을 시험하지 못함)");
+        assert!(wait_all_closed(&ptys, Duration::from_secs(5)), "옛 페이지의 터미널이 끝나지 않음");
+        assert_eq!(unsafe { libc::kill(old_pid, 0) }, -1, "옛 페이지의 프로세스가 남음");
+        assert!(ptys.sessions.lock().unwrap().contains_key(&new), "새 페이지의 터미널까지 닫음");
+        assert!(new_page(&ptys, "B").is_empty(), "같은 페이지를 다시 알려도 닫지 않음");
+        // 옛 페이지가 늦게 보낸 띄우기는 거절
+        assert!(open(&ptys, "/", Some(&argv), None, false, SIZE, |_| true, |_| (), None, None, Some("A".into())).is_err());
+        close(&ptys, new);
+        assert!(wait_all_closed(&ptys, Duration::from_secs(5)));
+    }
+
+    // 재리뷰 R2: 띄우기가 페이지를 확인한 뒤 등록하기 전에 새 페이지가 떠도, 그 터미널을 놓치지 않는다 (페이지 바꾸기는 등록이
+    // 끝날 때까지 기다렸다가 모은다)
+    #[test]
+    fn new_page_waits_for_spawns_in_flight() {
+        let argv: Vec<String> = ["/bin/sh", "-c", "while :; do sleep 0.05; done"].iter().map(|a| a.to_string()).collect();
+        let ptys = Arc::new(Ptys::default());
+        new_page(&ptys, "A");
+        OPEN_DELAY_MS.store(300, Ordering::Relaxed);
+        let (p, a) = (ptys.clone(), argv.clone());
+        let spawning = std::thread::spawn(move || open(&p, "/", Some(&a), None, false, SIZE, |_| true, |_| (), None, None, Some("A".into())).unwrap());
+        std::thread::sleep(Duration::from_millis(100));
+        let closed = new_page(&ptys, "B");
+        OPEN_DELAY_MS.store(0, Ordering::Relaxed);
+        let id = spawning.join().unwrap();
+        assert_eq!(closed, [id], "확인과 등록 사이에 바뀐 페이지가 그 터미널을 놓침");
+        assert!(wait_all_closed(&ptys, Duration::from_secs(5)));
+        assert!(ptys.sessions.lock().unwrap().is_empty());
+    }
+
     // 먼저 닫은 터미널(일반 닫기 경로)의 백그라운드 작업도 끝내기가 기다린다 (리뷰 후속 P1: 닫으면 목록에서 바로 빠지고
     // 그룹만 끝내서, 그 뒤 stop_under가 못 찾았고 작업이 계속 썼다). 닫기만 해도 결국 세션 전체가 끝난다.
     #[test]
@@ -1678,7 +1802,7 @@ mod tests {
         let start = |name: &str| {
             let script = format!("set -m; (trap '' HUP; while :; do echo t >> '{}'; sleep 0.05; done) & wait", log(name).display());
             let argv: Vec<String> = ["/bin/sh", "-c", &script].iter().map(|a| a.to_string()).collect();
-            let id = open(&ptys, &dir.to_string_lossy(), Some(&argv), None, false, SIZE, |_| true, |_| (), None, None).unwrap();
+            let id = open(&ptys, &dir.to_string_lossy(), Some(&argv), None, false, SIZE, |_| true, |_| (), None, None, None).unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(20);
             while size(name) == 0 {
                 assert!(std::time::Instant::now() < deadline, "작업이 쓰지 않음");
@@ -1714,7 +1838,7 @@ mod tests {
         let dir = std::fs::canonicalize(&dir).unwrap();
         let ptys = Ptys::default();
         let argv = vec!["/bin/sh".to_string(), "-c".to_string(), "sleep 30".to_string()];
-        let try_open = |cwd: &Path| open(&ptys, &cwd.to_string_lossy(), Some(&argv), None, false, SIZE, |_| true, |_| (), None, None).is_ok();
+        let try_open = |cwd: &Path| open(&ptys, &cwd.to_string_lossy(), Some(&argv), None, false, SIZE, |_| true, |_| (), None, None, None).is_ok();
         let held = hold(&ptys, &dir);
         let (inside, sub, other) = (try_open(&dir), try_open(&dir.join("sub")), try_open(&std::env::temp_dir()));
         drop(held);
@@ -1744,7 +1868,7 @@ mod tests {
         let ptys = Ptys::default();
         let out = Arc::new(Mutex::new(Vec::new()));
         let sink = out.clone();
-        let id = open(&ptys, "/", command.as_deref(), None, false, SIZE, move |b| { sink.lock().unwrap().extend(b); true }, |_| (), leave, None).unwrap();
+        let id = open(&ptys, "/", command.as_deref(), None, false, SIZE, move |b| { sink.lock().unwrap().extend(b); true }, |_| (), leave, None, None).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         while !String::from_utf8_lossy(&out.lock().unwrap()).contains(&format!("URL={url} S")) {
             assert!(std::time::Instant::now() < deadline, "주소가 인자로 가지 않음");
@@ -1778,7 +1902,7 @@ mod tests {
         let sink = out.clone();
         let argv: Vec<String> = ["/bin/sh", "-c", "stty -echo; while read l; do echo \"GOT:$l\"; done"].iter().map(|a| a.to_string()).collect();
         let joined = Joined { leave: Box::new(|| ()), token: "tok".into(), exit_url: "http://127.0.0.1:1/exit/tok".into() };
-        let id = open(&ptys, "/", Some(&argv), None, false, SIZE, move |b| { sink.lock().unwrap().extend(b); true }, |_| (), Some(joined), None).unwrap();
+        let id = open(&ptys, "/", Some(&argv), None, false, SIZE, move |b| { sink.lock().unwrap().extend(b); true }, |_| (), Some(joined), None, None).unwrap();
         let text = || String::from_utf8_lossy(&out.lock().unwrap()).to_string();
         // 기다리는 동안 확인을 돌린다 (Enter는 알림을 쓴 뒤 WAKE_GAP이 지난 확인에서 간다)
         let wait = |what: &str| {
@@ -1854,8 +1978,8 @@ mod tests {
         let ptys = Ptys::default();
         let argv: Vec<String> = ["/bin/sh", "-c", "sleep 5"].iter().map(|a| a.to_string()).collect();
         let joined = Joined { leave: Box::new(|| ()), token: "tok".into(), exit_url: "http://127.0.0.1:1/exit/tok".into() };
-        let id = open(&ptys, "/", Some(&argv), None, false, SIZE, |_| true, |_| (), Some(joined), None).unwrap();
-        let other = open(&ptys, "/", Some(&argv), None, false, SIZE, |_| true, |_| (), None, None).unwrap();
+        let id = open(&ptys, "/", Some(&argv), None, false, SIZE, |_| true, |_| (), Some(joined), None, None).unwrap();
+        let other = open(&ptys, "/", Some(&argv), None, false, SIZE, |_| true, |_| (), None, None, None).unwrap();
         assert!(ptys.statuses().is_empty());
         ptys.sessions.lock().unwrap().get_mut(&id).unwrap().working = true;
         ptys.sessions.lock().unwrap().get_mut(&other).unwrap().working = true;
@@ -1883,7 +2007,7 @@ mod tests {
         let sink = out.clone();
         let argv: Vec<String> = ["/bin/sh", "-c", "stty -echo; while read l; do echo \"GOT:$l\"; done"].iter().map(|a| a.to_string()).collect();
         let joined = Joined { leave: Box::new(|| ()), token: "tok".into(), exit_url: "http://127.0.0.1:1/exit/tok".into() };
-        let id = open(&ptys, "/", Some(&argv), None, false, SIZE, move |b| { sink.lock().unwrap().extend(b); true }, |_| (), Some(joined), None).unwrap();
+        let id = open(&ptys, "/", Some(&argv), None, false, SIZE, move |b| { sink.lock().unwrap().extend(b); true }, |_| (), Some(joined), None, None).unwrap();
         let text = || String::from_utf8_lossy(&out.lock().unwrap()).to_string();
         let tick = || wake_tick(&ptys, Instant::now() + WAKE_IDLE + WAKE_GAP);
         let wait = |what: &str| {
@@ -1989,7 +2113,7 @@ mod tests {
     fn keeps_awake_while_working() {
         let ptys = Ptys::default();
         let argv: Vec<String> = ["/bin/sh", "-c", "sleep 30"].iter().map(|a| a.to_string()).collect();
-        let id = open(&ptys, "/", Some(&argv), None, false, SIZE, |_| true, |_| (), None, None).unwrap();
+        let id = open(&ptys, "/", Some(&argv), None, false, SIZE, |_| true, |_| (), None, None, None).unwrap();
         let set = |w: bool| ptys.sessions.lock().unwrap().get_mut(&id).unwrap().working = w;
         let held = || ptys.awake.lock().unwrap().as_ref().map(|c| c.id());
         ptys.keep_awake();
@@ -2051,7 +2175,7 @@ mod tests {
     fn foreground_names_the_running_program() {
         let ptys = Ptys::default();
         let argv: Vec<String> = ["/bin/sh", "-c", "exec cat"].iter().map(|a| a.to_string()).collect();
-        let id = open(&ptys, "/", Some(&argv), None, false, SIZE, |_| true, |_| (), None, None).unwrap();
+        let id = open(&ptys, "/", Some(&argv), None, false, SIZE, |_| true, |_| (), None, None, None).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while foreground(&ptys, id) != ["cat"] {
             assert!(Instant::now() < deadline, "{:?}", foreground(&ptys, id));
@@ -2072,7 +2196,7 @@ mod tests {
         std::os::unix::fs::symlink("/bin/cat", &link).unwrap();
         let ptys = Ptys::default();
         let argv = vec!["/bin/sh".to_string(), "-c".to_string(), format!("exec '{}'", link.display())];
-        let id = open(&ptys, "/", Some(&argv), None, false, SIZE, |_| true, |_| (), None, None).unwrap();
+        let id = open(&ptys, "/", Some(&argv), None, false, SIZE, |_| true, |_| (), None, None, None).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while foreground(&ptys, id) != ["claude", "cat"] {
             assert!(Instant::now() < deadline, "{:?}", foreground(&ptys, id));

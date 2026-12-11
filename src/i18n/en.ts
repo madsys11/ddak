@@ -312,6 +312,8 @@ export const en = {
   "pane.restartConfirm": "Restart {name}? The program running in this pane ends, and the session starts again with its work group settings (continuing the previous conversation, with the chat connected).",
   "pane.restarting": "Waiting for the previous program to end…",
   "pane.restartFailed": "The previous program did not end, so the session was not started again. Press ↻ to try again, or close the pane.",
+  "page.blocked": "Terminals from before the screen reloaded have not ended yet, so ddak did not start sessions (they could continue the same conversations twice). Try again, or quit and reopen ddak.",
+  "page.retry": "Try Again",
   "pane.cliMenu": "Switch CLI · this pane only",
   "pane.cliCurrent": "current",
   "pane.cliFresh": "starts a new conversation",

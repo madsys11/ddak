@@ -312,6 +312,8 @@ export const ko: Messages = {
   "pane.restartConfirm": "{name}을(를) 다시 시작할까요? 이 창에서 도는 프로그램이 끝나고, 작업그룹 설정대로 다시 띄웁니다 (이전 대화를 이어 가고 채팅도 연결됩니다).",
   "pane.restarting": "이전 프로그램이 끝나기를 기다리는 중…",
   "pane.restartFailed": "이전 프로그램이 끝나지 않아 세션을 다시 띄우지 않았습니다. ↻로 다시 해 보거나 창을 닫으세요.",
+  "page.blocked": "화면이 다시 읽히기 전의 터미널이 아직 끝나지 않아 세션을 띄우지 않았습니다 (같은 대화를 두 번 이어 갈 수 있어서). 다시 해 보거나 ddak을 끄고 다시 여세요.",
+  "page.retry": "다시 해 보기",
   "pane.cliMenu": "CLI 바꾸기 · 이 창만",
   "pane.cliCurrent": "지금",
   "pane.cliFresh": "새 대화로 시작",
