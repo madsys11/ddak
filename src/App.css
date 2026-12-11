@@ -693,6 +693,237 @@ button.secondary {
   justify-content: flex-end;
   gap: 8px;
 }
+/* 작업그룹 설정 창 (src/GroupsDialog.tsx): 왼쪽 그룹 목록, 오른쪽 고른 그룹의 칸 */
+.modal.groups-modal {
+  width: min(940px, 94vw);
+  max-height: 84vh;
+}
+.groups-fieldset .groups-row > .groups-check {
+  color: var(--fg-dim);
+}
+/* 저장하는 동안 칸을 막는 fieldset (테두리·여백 없이 창의 세로 배치를 그대로) */
+.groups-fieldset {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.groups-modal:focus {
+  outline: none;
+}
+.groups-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.groups-file {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--fg-dim);
+}
+.groups-changed {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--git-modified);
+  border-radius: 4px;
+}
+.groups-changed span {
+  flex: 1;
+}
+.groups-body {
+  display: grid;
+  grid-template-columns: 200px minmax(0, 1fr);
+  gap: 12px;
+  min-height: 0;
+  flex: 1;
+  overflow: hidden;
+}
+.groups-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-right: 8px;
+  border-right: 1px solid var(--border);
+  overflow: auto;
+}
+.groups-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.groups-item:hover {
+  background: var(--hover);
+}
+.groups-item.active {
+  background: var(--row-active);
+}
+.groups-grip {
+  color: var(--fg-dim);
+  font-size: 11px;
+  cursor: grab;
+}
+.groups-item-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.groups-star {
+  color: var(--accent);
+  font-size: 11px;
+}
+.groups-bad {
+  color: var(--error);
+  font-weight: 700;
+}
+.groups-list-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.groups-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow: auto;
+  padding-right: 4px;
+}
+.groups-section {
+  margin-top: 4px;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--fg-dim);
+}
+.groups-row {
+  display: grid;
+  grid-template-columns: 120px minmax(0, 1fr);
+  align-items: center;
+  gap: 4px 10px;
+}
+.groups-label {
+  color: var(--fg-dim);
+}
+.groups-row.invalid input,
+.groups-session.invalid > .groups-session-head input[data-field="sessionName"] {
+  border-color: var(--error);
+}
+.groups-field-error {
+  grid-column: 2;
+  color: var(--error);
+  font-size: 12px;
+}
+.groups-edit textarea {
+  width: 100%;
+  font: 12px/1.5 ui-monospace, Menlo, monospace;
+  color: var(--fg);
+  background: var(--input-bg);
+  border: 1px solid var(--input-border);
+  border-radius: 4px;
+  padding: 4px 6px;
+  resize: vertical;
+  outline: none;
+}
+.groups-edit textarea:focus {
+  border-color: var(--focus-border);
+}
+.groups-seg {
+  display: inline-flex;
+  justify-self: start;
+  border: 1px solid var(--input-border);
+  border-radius: 4px;
+  overflow: hidden;
+}
+.groups-seg button {
+  border: 0;
+  border-right: 1px solid var(--input-border);
+  border-radius: 0;
+  color: var(--fg);
+  background: var(--input-bg);
+  padding: 2px 10px;
+}
+.groups-seg button:last-child {
+  border-right: 0;
+}
+.groups-seg button[aria-pressed="true"] {
+  color: var(--menu-hover-fg);
+  background: var(--accent);
+}
+.groups-session {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+}
+.groups-session-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.groups-session-head input[data-field="sessionName"] {
+  flex: 0 1 160px;
+  font-weight: 600;
+}
+/* .modal label의 세로 배치·흐린 글자를 덮는다 */
+.modal label.groups-check {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  color: var(--fg);
+}
+.modal label.groups-check.disabled {
+  color: var(--fg-dim);
+}
+.modal label.groups-check input {
+  flex: none;
+  margin: 0;
+  padding: 0;
+}
+.groups-icon {
+  margin-left: auto;
+  border: 0;
+  background: transparent;
+  color: var(--fg-dim);
+  padding: 0 4px;
+}
+.groups-hint,
+.groups-note {
+  font-size: 12px;
+  color: var(--fg-dim);
+}
+.groups-note {
+  color: var(--git-modified);
+}
+.groups-fold {
+  align-self: flex-start;
+  border: 0;
+  background: transparent;
+  color: var(--fg-dim);
+  padding: 0;
+  font-size: 12px;
+}
+.groups-fold:hover {
+  color: var(--fg);
+}
+.groups-grow {
+  flex: 1;
+}
 .setup-section {
   display: flex;
   flex-direction: column;

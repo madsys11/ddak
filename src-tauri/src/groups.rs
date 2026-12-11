@@ -288,11 +288,11 @@ pub fn cli_template(cli: &str, read_only: bool) -> Option<(Vec<String>, Vec<Stri
 
 // cli가 있는 세션의 명령·인자를 틀로 채운다. 파일의 args는 추가 인자라 처음과 이어서 하기 인자 뒤에 붙인다.
 // cli와 command·resume을 함께 적었거나 지킬 수 없는 조합이면 오류
-fn expand(g: &mut Groups) -> Result<(), CodeError> {
-    for group in g.groups.iter_mut() {
-        for s in group.sessions.iter_mut() {
+fn expand(g: &mut Groups) -> Result<(), Invalid> {
+    for (i, group) in g.groups.iter_mut().enumerate() {
+        for (j, s) in group.sessions.iter_mut().enumerate() {
             let Some(cli) = s.cli.clone() else { continue };
-            let bad = || code_err("badCli", format!("{}/{}", group.id, s.name));
+            let bad = || Invalid::new("badCli", format!("{}/{}", group.id, s.name)).at(i, Some(j), "cli");
             if !s.command.is_empty() || s.resume.is_some() {
                 return Err(bad());
             }
@@ -414,42 +414,74 @@ pub fn upgrade_saved(text: &str) -> Option<String> {
     changed.then(|| state.to_string())
 }
 
-fn validate(g: &Groups) -> Result<(), CodeError> {
+// 검증 오류와 그 자리 (설정 화면이 칸 옆에 보인다, docs/session-cli-plan.md 2단계). group·session은 파일 안의 순서(0부터),
+// field는 칸 이름 (id·name·opens·sessions·cli·default). 파일을 읽을 때는 CodeError로 바꿔 지금 문구 그대로 보인다.
+#[derive(Debug, serde::Serialize)]
+pub struct Invalid {
+    code: &'static str,
+    detail: String,
+    group: Option<usize>,
+    session: Option<usize>,
+    field: Option<&'static str>,
+}
+
+impl Invalid {
+    fn new(code: &'static str, detail: impl ToString) -> Self {
+        Invalid { code, detail: detail.to_string(), group: None, session: None, field: None }
+    }
+    fn at(mut self, group: usize, session: Option<usize>, field: &'static str) -> Self {
+        (self.group, self.session, self.field) = (Some(group), session, Some(field));
+        self
+    }
+}
+
+impl From<Invalid> for CodeError {
+    fn from(e: Invalid) -> Self {
+        code_err(e.code, e.detail)
+    }
+}
+
+fn validate(g: &Groups) -> Result<(), Invalid> {
     if g.groups.is_empty() {
-        return Err(code_err("noGroups", ""));
+        return Err(Invalid::new("noGroups", ""));
     }
     let mut ids = HashSet::new();
-    for group in &g.groups {
+    for (i, group) in g.groups.iter().enumerate() {
         if group.id.trim().is_empty() {
-            return Err(code_err("emptyId", &group.name));
+            return Err(Invalid::new("emptyId", &group.name).at(i, None, "id"));
         }
         if !ids.insert(group.id.as_str()) {
-            return Err(code_err("duplicateGroup", &group.id));
+            return Err(Invalid::new("duplicateGroup", &group.id).at(i, None, "id"));
         }
         if group.sessions.is_empty() {
-            return Err(code_err("emptyGroup", &group.id));
+            return Err(Invalid::new("emptyGroup", &group.id).at(i, None, "sessions"));
         }
-        if group.sessions.iter().any(|s| s.name.trim().is_empty()) {
-            return Err(code_err("emptyName", &group.id));
+        if let Some(j) = group.sessions.iter().position(|s| s.name.trim().is_empty()) {
+            return Err(Invalid::new("emptyName", &group.id).at(i, Some(j), "name"));
         }
         if group.opens.as_deref().is_some_and(|o| o != "worktree" && o != "project") {
-            return Err(code_err("badOpens", &group.id));
+            return Err(Invalid::new("badOpens", &group.id).at(i, None, "opens"));
         }
     }
-    if g.groups.iter().filter(|g| g.orchestration).count() > 1 {
-        return Err(code_err("duplicateOrchestration", ""));
+    // 오케스트레이션이 둘 이상이면 둘째 그룹에 (그룹마다의 검사 뒤에, 지금 순서 그대로)
+    if let Some(i) = g.groups.iter().enumerate().filter(|(_, g)| g.orchestration).nth(1).map(|(i, _)| i) {
+        return Err(Invalid::new("duplicateOrchestration", "").at(i, None, "id"));
     }
     if !ids.contains(g.default.as_str()) {
-        return Err(code_err("unknownDefault", &g.default));
+        return Err(Invalid { field: Some("default"), ..Invalid::new("unknownDefault", &g.default) });
     }
     Ok(())
 }
 
-fn parse(bytes: &[u8]) -> Result<Groups, CodeError> {
-    let mut groups: Groups = serde_json::from_slice(bytes).map_err(|e| code_err("badJson", e))?;
+fn parse_at(bytes: &[u8]) -> Result<Groups, Invalid> {
+    let mut groups: Groups = serde_json::from_slice(bytes).map_err(|e| Invalid::new("badJson", e))?;
     validate(&groups)?;
     expand(&mut groups)?;
     Ok(groups)
+}
+
+fn parse(bytes: &[u8]) -> Result<Groups, CodeError> {
+    Ok(parse_at(bytes)?)
 }
 
 // 설정 파일 경로. 없으면 기본 설정을 써 둔다 (메뉴로 열었을 때 고칠 내용이 있도록).
@@ -481,6 +513,133 @@ pub fn groups_load(app: AppHandle) -> Result<Groups, CodeError> {
 #[tauri::command]
 pub fn groups_dir(app: AppHandle) -> Result<String, String> {
     Ok(data_dir(&app)?.to_string_lossy().into_owned())
+}
+
+// ---- 작업그룹 설정 화면 (src/GroupsDialog.tsx, docs/session-cli-plan.md 2단계) ----
+
+// 파일 내용의 해시. 화면을 연 뒤 밖에서 바뀌었는지 저장할 때 견준다 (같은 앱 안에서만 쓰는 값)
+fn content_hash(bytes: &[u8]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+// 화면이 보일 유효값: 읽을 때(groups_load) 실제로 쓰는 값 = 메모리 안 upgrade 뒤 (리뷰 확인 질문: opens가 없는 예전 그룹 등).
+// 세션은 알아본 CLI와 틀 뒤의 추가 인자, 역할
+#[derive(serde::Serialize)]
+pub struct SessionView {
+    cli: Option<String>,
+    extra: Vec<String>,
+    role: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+pub struct GroupView {
+    opens: String,
+    output: Option<String>,
+    rules: Option<String>,
+    sessions: Vec<SessionView>,
+}
+
+// value: 파일 원문(JSON 값, 깨졌으면 없음). 화면은 이 원문을 고친다 (펼친 값이 아니라). view: 원문과 같은 순서의 유효값
+// (검증에 실패하면 없음, error에 그 오류)
+#[derive(serde::Serialize)]
+pub struct EditDoc {
+    value: Option<serde_json::Value>,
+    hash: String,
+    view: Option<Vec<GroupView>>,
+    error: Option<Invalid>,
+}
+
+fn view_of(g: &Groups) -> Vec<GroupView> {
+    g.groups
+        .iter()
+        .map(|group| GroupView {
+            opens: group.opens.clone().unwrap_or_else(|| "worktree".into()),
+            output: group.output.clone(),
+            rules: group.rules.clone(),
+            sessions: group
+                .sessions
+                .iter()
+                .map(|s| {
+                    let extra = s
+                        .cli
+                        .as_deref()
+                        .and_then(|cli| cli_template(cli, s.read_only))
+                        .and_then(|(args, _)| s.args.strip_prefix(args.as_slice()).map(<[String]>::to_vec))
+                        .unwrap_or_default();
+                    SessionView { cli: s.cli.clone(), extra, role: s.role.clone() }
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+fn edit_doc(bytes: &[u8]) -> EditDoc {
+    let value = serde_json::from_slice(bytes).ok();
+    let (view, error) = match parse_at(bytes) {
+        Ok(mut g) => {
+            upgrade(&mut g);
+            (Some(view_of(&g)), None)
+        }
+        Err(e) => (None, Some(e)),
+    };
+    EditDoc { value, hash: content_hash(bytes), view, error }
+}
+
+#[tauri::command]
+pub fn groups_edit_load(app: AppHandle) -> Result<EditDoc, CodeError> {
+    let path = ensure_file(&app)?;
+    Ok(edit_doc(&std::fs::read(&path).map_err(|e| code_err("io", e))?))
+}
+
+// 틀 인자 (args, resume)와 cli 세션의 ⇧↩ 기본값. 화면이 cli가 없던 예전 세션을 명령 형식으로 다시 쓸 때 쓴다 (리뷰 R1)
+#[tauri::command]
+pub fn groups_templates() -> serde_json::Value {
+    let pair = |(args, resume): (Vec<String>, Vec<String>)| serde_json::json!([args, resume]);
+    serde_json::json!({
+        "claude": pair(claude_template(CLAUDE_SETTINGS)),
+        "codex": pair(codex_template(false)),
+        "codexReadOnly": pair(codex_template(true)),
+        "shiftEnter": SHIFT_ENTER,
+    })
+}
+
+// 저장 요청끼리 해시 비교부터 바꿔치우기까지 차례로 (리뷰 Q2: 같은 base의 두 요청이 둘 다 통과해 뒤 것이 앞 것을 덮었다).
+// 앱 밖 편집기가 해시 비교와 바꿔치우기 사이에 쓴 것은 막지 못한다 (docs/spec.md)
+static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+// 검증을 통과하면 쓴다. base(화면을 열거나 마지막으로 저장한 때의 해시)가 있고 지금 파일과 다르면 "changed"로 거절한다 (덮어쓰기는
+// base 없이). 같은 폴더의 임시 파일에 쓴 뒤 바꿔치워서 실패해도 원본은 그대로다. 돌려주는 값은 새 해시 (다음 base)
+fn save_to(path: &std::path::Path, text: &str, base: Option<&str>) -> Result<String, Invalid> {
+    parse_at(text.as_bytes())?;
+    let _lock = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(base) = base {
+        let now = std::fs::read(path).map_err(|e| Invalid::new("io", e))?;
+        if content_hash(&now) != base {
+            return Err(Invalid::new("changed", ""));
+        }
+    }
+    let tmp = path.with_file_name(format!("groups.json.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path)).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        Invalid::new("io", e)
+    })?;
+    Ok(content_hash(text.as_bytes()))
+}
+
+#[tauri::command]
+pub fn groups_save(app: AppHandle, text: String, base: Option<String>) -> Result<String, Invalid> {
+    let path = ensure_file(&app).map_err(|e| Invalid::new("io", e.detail))?;
+    save_to(&path, &text, base.as_deref())
+}
+
+// "파일로 열기": 기본 텍스트 편집기로 연다 (platform::edit_text)
+#[tauri::command]
+pub fn groups_open_file(app: AppHandle) -> Result<(), CodeError> {
+    let path = ensure_file(&app)?;
+    crate::platform::edit_text(&path).map_err(|e| code_err("io", e))
 }
 
 #[cfg(test)]
@@ -812,5 +971,81 @@ mod tests {
         assert_eq!(cli_of("codex", &t_args, Some(&t_resume), false), None, "읽기 전용이 다르면 다른 틀");
         assert_eq!(cli_of("codex", &t_args, None, true), None);
         assert_eq!(cli_of("bash", &t_args, Some(&t_resume), true), None);
+    }
+
+    // 설정 화면: 오류 자리, 예전 세션·그룹의 유효값, 저장의 해시 비교·차례·실패 뒤 원본 (docs/session-cli-plan.md 2단계)
+    #[test]
+    fn edit_doc_and_errors() {
+        let at = |text: &str| parse_at(text.as_bytes()).err().map(|e| (e.code, e.group, e.session, e.field));
+        let one = |sessions: &str| format!(r#"{{"default":"a","groups":[{{"id":"a","name":"A","sessions":[{sessions}]}},{{"id":"b","name":"B","sessions":[{{"name":"x"}}]}}]}}"#);
+        assert_eq!(at(&one(r#"{"name":"s"},{"name":" "}"#)), Some(("emptyName", Some(0), Some(1), Some("name"))));
+        assert_eq!(at(&one(r#"{"name":"s","cli":"claude","readOnly":true}"#)), Some(("badCli", Some(0), Some(0), Some("cli"))));
+        assert_eq!(at(&one(r#"{"name":"s"}"#).replace(r#""id":"b""#, r#""id":"a""#)), Some(("duplicateGroup", Some(1), None, Some("id"))));
+        assert_eq!(at(&one(r#"{"name":"s"}"#).replace(r#""default":"a""#, r#""default":"z""#)), Some(("unknownDefault", None, None, Some("default"))));
+        assert_eq!(at("{"), Some(("badJson", None, None, None)));
+
+        // 예전 형식: claude 예전 기본 + 추가 인자 없음, codex 예전 기본(resume --last) + 읽기 전용, opens 없는 design
+        let (c_args, c_resume) = claude_template(OLD_CLAUDE_SETTINGS[0]);
+        let (x_args, x_resume) = codex_template(true);
+        let x_old: Vec<String> = x_resume.iter().map(|a| if a == "{thread}" { "--last".into() } else { a.clone() }).collect();
+        let text = serde_json::json!({
+            "default": "design",
+            "shiftEnterFor": {"codex": "\r"},
+            "groups": [{"id": "design", "name": "D", "sessions": [
+                {"name": "dev", "command": "claude", "args": c_args, "resume": c_resume},
+                {"name": "rev", "command": "codex", "args": x_args, "resume": x_old, "readOnly": true},
+                {"name": "mine", "command": "aider", "args": ["--x"]},
+                {"name": "new", "cli": "codex", "args": ["--search"]}
+            ]}]
+        })
+        .to_string();
+        let doc = edit_doc(text.as_bytes());
+        assert!(doc.error.is_none());
+        let v = &doc.view.unwrap()[0];
+        assert_eq!(v.opens, "project", "opens가 없는 예전 design은 프로젝트 폴더 (upgrade와 같음)");
+        let clis: Vec<_> = v.sessions.iter().map(|s| (s.cli.as_deref(), s.extra.clone())).collect();
+        assert_eq!(
+            clis,
+            [(Some("claude"), vec![]), (Some("codex"), vec![]), (None, vec![]), (Some("codex"), vec!["--search".to_string()])],
+            "예전 claude 기본·예전 codex --last 기본은 그 CLI로, 모르는 명령은 직접 입력, cli 세션은 추가 인자만"
+        );
+        assert_eq!(doc.value.unwrap(), serde_json::from_str::<serde_json::Value>(&text).unwrap(), "value는 원문 그대로");
+        let bad = edit_doc(one(r#"{"name":""}"#).as_bytes());
+        assert!(bad.view.is_none() && bad.value.is_some() && bad.error.map(|e| e.code) == Some("emptyName"));
+    }
+
+    #[test]
+    fn save_checks_base_and_keeps_original() {
+        let dir = std::env::temp_dir().join(format!("ddak-groups-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("groups.json");
+        let a = r#"{"default":"a","groups":[{"id":"a","name":"A","sessions":[{"name":"s"}]}]}"#;
+        std::fs::write(&path, a).unwrap();
+        let h0 = content_hash(a.as_bytes());
+        // 검증 실패: 원본 그대로
+        let bad = save_to(&path, r#"{"default":"z","groups":[{"id":"a","name":"A","sessions":[{"name":"s"}]}]}"#, Some(&h0));
+        assert_eq!(bad.err().map(|e| e.code), Some("unknownDefault"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), a);
+        // 같은 base로 동시에 둘: 하나만 성공, 다른 하나는 changed (리뷰 Q2)
+        let texts: Vec<String> = (0..2).map(|n| a.replace(r#""name":"A""#, &format!(r#""name":"A{n}""#))).collect();
+        let results: Vec<_> = std::thread::scope(|sc| {
+            let hs: Vec<_> = texts.iter().map(|t| sc.spawn(|| save_to(&path, t, Some(&h0)).map_err(|e| e.code))).collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "{results:?}");
+        assert!(results.iter().any(|r| *r == Err("changed")), "{results:?}");
+        let now = std::fs::read_to_string(&path).unwrap();
+        let won = results.iter().position(|r| r.is_ok()).unwrap();
+        assert_eq!(now, texts[won]);
+        // 돌려받은 해시가 다음 base, 덮어쓰기는 base 없이
+        let next = results[won].clone().unwrap();
+        let h1 = save_to(&path, a, Some(&next)).unwrap();
+        assert_eq!(h1, h0);
+        std::fs::write(&path, texts[0].as_str()).unwrap();
+        assert_eq!(save_to(&path, a, Some(&h1)).err().map(|e| e.code), Some("changed"), "밖에서 바뀌면 거절");
+        assert!(save_to(&path, a, None).is_ok() && std::fs::read_to_string(&path).unwrap() == a, "덮어쓰기");
+        let leftovers = std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().file_name() != "groups.json").count();
+        assert_eq!(leftovers, 0, "임시 파일이 남지 않음");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

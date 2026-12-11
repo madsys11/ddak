@@ -30,6 +30,7 @@ import { Chat, ComputerList, KeyProblem, ProjectList, Settings as PhoneSettingsV
 import { DEFAULT_LIMITS, currentLimits, devResetLimits, fillRules, saveLimits } from "./limits";
 import { DESIGN_RULES_HEAD, fixedRuleGroups } from "./LimitsDialog";
 import { promptOf } from "./useGroups";
+import { ArgsError, joinArgs, splitArgs } from "./GroupsDialog";
 import { IS_WINDOWS } from "./platform";
 import { locale as phoneLocale, t as phoneT } from "./mobile/i18n";
 import { DEFAULT_SETTINGS as DEFAULT_PHONE_SETTINGS, parseSettings as parsePhoneSettings, resolveLocale as resolvePhoneLocale, resolveTheme as resolvePhoneTheme, type PhoneSettings } from "./mobile/settings";
@@ -5292,6 +5293,232 @@ async function testGroupPick(root: string, first: Terminal) {
 // 하나만 연다 (리뷰 R1·R8). opensMany 판정은 단위로 본다
 // 세션 CLI 1단계 (docs/session-cli-plan.md): 잘 아는 CLI(cli)의 틀, codex 창 표시, 복원 창을 띄우기 전에 이을 대화·모델을 정하기,
 // 정할 수 없으면 묻기 (창 안 목록과 채팅·폰의 창 선택 요청). 진짜 claude·codex는 띄우지 않는다 (spawnCommand로 받은 인자를 찍는다)
+// 앱 메뉴 "작업그룹 설정…" 창 (src/GroupsDialog.tsx, docs/session-cli-plan.md 2단계). 파일 준비·읽기는 groups_save(base 없이)·fs_read_text로.
+// 예전 형식 세션(cli 없음)은 화면에 CLI로 보이고 고쳐도 명령 형식으로 쓰여 ⇧↩ 설정이 그대로 (리뷰 R1), 고치지 않은 그룹·세션은
+// 원문 그대로, opens가 없던 예전 design의 id만 바꿔도 project가 쓰임 (확인 질문), 읽기 전용 codex → claude는 해제 (Q3), 검증 오류는
+// 그 칸에, 밖에서 바뀐 파일은 저장 때 알림, 저장하지 않은 변경은 닫을 때 확인
+async function testGroupsDialog() {
+  type Pair = [string[], string[]];
+  const tpl = await invoke<{ claude: Pair; codex: Pair; codexReadOnly: Pair; shiftEnter: string }>("groups_templates");
+  const file = await groupsFile();
+  const read = async () => JSON.parse(await invoke<string>("fs_read_text", { path: file }));
+  const put = (value: unknown) => invoke<string>("groups_save", { text: JSON.stringify(value, null, 2), base: null });
+  const old = tpl.codexReadOnly[1].map((a) => (a === "{thread}" ? "--last" : a));
+  const start = {
+    default: "test",
+    shiftEnterFor: { cat: "\u001b\r", codex: "\r" },
+    groups: [
+      JSON.parse(TEST_GROUPS).groups[0],
+      {
+        id: "design",
+        name: "Old Design",
+        sessions: [
+          { name: "rev", command: "codex", args: tpl.codexReadOnly[0], resume: old, readOnly: true },
+          { name: "cxn", command: "codex", args: tpl.codex[0], resume: tpl.codex[1], shiftEnter: null },
+          { name: "cxe", command: "codex", args: tpl.codex[0], resume: tpl.codex[1], shiftEnter: "" },
+          { name: "mine", command: "sh", args: ["-c", "echo 'a b' \"c\\d\""], resume: [] },
+          { name: "cus", command: "sh", args: ["-x"], resume: ["-r"] },
+        ],
+      },
+    ],
+  };
+  const dialog = () => document.querySelector<HTMLElement>("[data-dialog=groups]");
+  const open = async () => {
+    if (IS_WINDOWS) await emit("menu", "edit_groups");
+    else await clickMenu("ddak", "Work Groups…");
+    await waitFor("작업그룹 창", () => dialog()?.querySelector(".groups-item"), 3000);
+  };
+  const item = (i: number) => dialog()!.querySelectorAll<HTMLElement>(".groups-item")[i];
+  const sess = (j: number) => dialog()!.querySelector<HTMLElement>(`[data-session="${j}"]`)!;
+  const pressed = (el: ParentNode, seg: string) => el.querySelector<HTMLElement>(`[data-seg=${seg}][aria-pressed=true]`)?.dataset.value;
+  const press = (el: ParentNode, seg: string, value: string) => el.querySelector<HTMLButtonElement>(`[data-seg=${seg}][data-value=${value}]`)!.click();
+  const input = (el: ParentNode, name: string) => el.querySelector<HTMLInputElement>(`[data-field=${name}]`)!;
+  const act = (name: string) => dialog()!.querySelector<HTMLButtonElement>(`[data-action=${name}]`)!;
+  const saveAndClose = async (what: string) => {
+    act("groups-save").click();
+    return waitFor(what, () => !dialog(), 3000).then(() => true, () => false);
+  };
+  const realConfirm = devHooks.confirm;
+  try {
+    await put(start);
+    await waitFor("준비한 설정", () => devHooks.groups?.groups.some((g) => g.id === "design"), 3000);
+    await open();
+    item(1).click();
+    await sleep(50);
+    const shown =
+      pressed(dialog()!, "opens") === "project" &&
+      pressed(sess(0), "cli") === "codex" && input(sess(0), "readOnly").checked &&
+      pressed(sess(1), "cli") === "codex" && input(sess(1), "extra").value === "" &&
+      pressed(sess(3), "cli") === "custom" && input(sess(3), "args").value === `-c "echo 'a b' \\"c\\\\d\\""` && input(sess(3), "resumeOn").checked;
+    check("작업그룹 창: 예전 세션은 CLI로(--last 포함), 모르는 명령은 직접 입력, opens 없는 예전 design은 프로젝트 폴더", shown, dialog()!.innerText.slice(0, 300));
+
+    // 저장하지 않은 변경은 닫을 때 묻는다 (아니오면 그대로)
+    setInput(input(dialog()!, "id"), "design2");
+    devHooks.confirm = async () => false;
+    act("cancel").click();
+    await sleep(100);
+    const kept = !!dialog();
+
+    // id만 바꾸고(그룹), cxn에 추가 인자만 더해 저장
+    setInput(input(sess(1), "extra"), "--search");
+    const saved1 = await saveAndClose("저장");
+    const f1 = await read();
+    const d = f1.groups[1];
+    const cxn = d.sessions[1];
+    check("작업그룹 창: 닫을 때 저장하지 않은 변경을 물음", kept, "");
+    check(
+      "작업그룹 창: id만 바꿔도 opens:project가 쓰이고, 고치지 않은 그룹·세션·shiftEnterFor는 원문 그대로",
+      saved1 && d.id === "design2" && d.opens === "project" && f1.default === "test" &&
+        JSON.stringify(f1.groups[0]) === JSON.stringify(start.groups[0]) && JSON.stringify(f1.shiftEnterFor) === JSON.stringify(start.shiftEnterFor) &&
+        JSON.stringify(d.sessions[0]) === JSON.stringify(start.groups[1].sessions[0]) && JSON.stringify(d.sessions[3]) === JSON.stringify(start.groups[1].sessions[3]),
+      JSON.stringify(f1).slice(0, 400),
+    );
+    await waitFor("다시 읽은 설정", () => devHooks.groups?.groups.some((g) => g.id === "design2"), 3000).catch(() => null);
+    const loaded = devHooks.groups?.groups.find((g) => g.id === "design2")?.sessions[1];
+    check(
+      "작업그룹 창: 예전 세션에 추가 인자만 더하면 파일은 cli 없는 명령 형식, shiftEnter null 그대로, 읽으면 codex로 알아봄 (리뷰 R1)",
+      cxn.cli === undefined && cxn.command === "codex" && JSON.stringify(cxn.args) === JSON.stringify([...tpl.codex[0], "--search"]) &&
+        JSON.stringify(cxn.resume) === JSON.stringify([...tpl.codex[1], "--search"]) && "shiftEnter" in cxn && cxn.shiftEnter === null &&
+        loaded?.cli === "codex" && loaded.shiftEnter === null && loaded.args.at(-1) === "--search",
+      `${JSON.stringify(cxn)} ${JSON.stringify(loaded)}`,
+    );
+
+    // 읽기 전용 codex → claude: 해제하고 알림, 빈 문자열 shiftEnter 세션도 고쳐 그대로, 새 세션은 cli 형식
+    await open();
+    item(1).click();
+    await sleep(50);
+    press(sess(0), "cli", "claude");
+    await sleep(50);
+    const note = !!sess(0).querySelector("[data-note=ro-cleared]") && input(sess(0), "readOnly").disabled && !input(sess(0), "readOnly").checked;
+    setInput(input(sess(2), "extra"), "--x");
+    // 직접 입력 세션: 이름을 바꾸고 따옴표 두 종류·역슬래시가 든 인자 뒤에 옵션을 덧붙임 (코드 리뷰 R1·R2)
+    setInput(input(sess(3), "sessionName"), "mine2");
+    setInput(input(sess(3), "args"), input(sess(3), "args").value + " --x");
+    // CLI 종류를 바꿔 직접 입력이 되면 원문의 이어서 하기 인자를 쓰지 않음 (코드 리뷰 R4): 예전 명령 형식 codex → 직접 입력,
+    // 직접 입력 → claude → 직접 입력
+    press(sess(1), "cli", "custom");
+    await sleep(50);
+    setInput(input(sess(1), "command"), "cat");
+    press(sess(4), "cli", "claude");
+    await sleep(50);
+    press(sess(4), "cli", "custom");
+    await sleep(50);
+    setInput(input(sess(4), "command"), "sh2");
+    const resumeOff = !input(sess(1), "resumeOn").checked && !input(sess(4), "resumeOn").checked;
+    act("add-session").click();
+    await sleep(50);
+    setInput(input(sess(5), "sessionName"), "fresh");
+    const saved2 = await saveAndClose("둘째 저장");
+    const f2 = (await read()).groups[1].sessions;
+    check(
+      "작업그룹 창: 읽기 전용 codex를 claude로 바꾸면 해제 알림, 명령 형식 claude로 readOnly 없이 저장 (리뷰 Q3)",
+      note && saved2 && f2[0].command === "claude" && !f2[0].readOnly && f2[0].cli === undefined && JSON.stringify(f2[0].args) === JSON.stringify(tpl.claude[0]),
+      JSON.stringify(f2[0]).slice(0, 300),
+    );
+    check(
+      "작업그룹 창: 빈 문자열 shiftEnter는 그대로, 새로 더한 세션만 cli 형식",
+      f2[2].shiftEnter === "" && f2[2].cli === undefined && f2[2].args.at(-1) === "--x" && f2[5].name === "fresh" && f2[5].cli === "claude" && f2[5].command === undefined,
+      `${JSON.stringify(f2[2]).slice(0, 120)} ${JSON.stringify(f2[5])}`,
+    );
+    check(
+      "작업그룹 창: 직접 입력 세션의 이름을 바꿔도 resume [] 그대로, 따옴표 두 종류·역슬래시 인자 뒤에 덧붙인 옵션이 따로 (코드 리뷰 R1·R2)",
+      f2[3].name === "mine2" && JSON.stringify(f2[3].args) === JSON.stringify([...start.groups[1].sessions[3].args, "--x"]) && Array.isArray(f2[3].resume) && f2[3].resume.length === 0,
+      JSON.stringify(f2[3]),
+    );
+    const loadedCus = await waitFor("다시 읽은 직접 입력", () => devHooks.groups?.groups.find((g) => g.id === "design2")?.sessions.find((x) => x.name === "cus" && x.command === "sh2"), 3000).catch(() => null);
+    const loadedCat = devHooks.groups?.groups.find((g) => g.id === "design2")?.sessions.find((x) => x.name === "cxn");
+    check(
+      "작업그룹 창: CLI 종류를 바꿔 직접 입력이 되면 체크가 꺼진 채 저장되고 원문 이어서 하기 인자가 되살아나지 않음 (코드 리뷰 R4)",
+      resumeOff && f2[1].command === "cat" && !("resume" in f2[1]) && f2[1].args.length === 0 && f2[4].command === "sh2" && !("resume" in f2[4]) &&
+        !!loadedCus && loadedCus.resume === null && loadedCat?.command === "cat" && loadedCat.resume === null && !loadedCat.cli,
+      `${resumeOff} ${JSON.stringify(f2[1])} ${JSON.stringify(f2[4])} ${JSON.stringify(loadedCat)}`,
+    );
+    const cases = [["--config", `greeting="don't"`], ["a\\b", "", "x y", "'q'", `"d"`, "\\", "탭\tx"], []];
+    const roundTrip = cases.every((c) => JSON.stringify(splitArgs(joinArgs(c))) === JSON.stringify(c));
+    const appended = JSON.stringify(splitArgs(joinArgs(cases[0]) + " --search")) === JSON.stringify([...cases[0], "--search"]);
+    const rejects = [`"x`, "'y", "z\\"].every((bad) => {
+      try {
+        splitArgs(bad);
+        return false;
+      } catch (e) {
+        return e instanceof ArgsError;
+      }
+    });
+    check("작업그룹 창: 인자 글 나누기·잇기는 어떤 배열도 되돌리고, 닫히지 않은 따옴표·끝의 역슬래시는 오류 (코드 리뷰 R1)", roundTrip && appended && rejects, `${roundTrip} ${appended} ${rejects}`);
+
+    // 검증 오류는 그 칸에, 파일은 그대로
+    const before = await invoke<string>("fs_read_text", { path: file });
+    await open();
+    item(1).click();
+    await sleep(50);
+    // 닫히지 않은 따옴표는 그 칸에 오류, 파일은 그대로
+    setInput(input(sess(2), "extra"), `--y "oops`);
+    act("groups-save").click();
+    await waitFor("인자 오류", () => sess(2)?.querySelector("[data-invalid=extra]"), 3000).catch(() => null);
+    const argsError = !!sess(2).querySelector("[data-invalid=extra]") && !!dialog() && (await invoke<string>("fs_read_text", { path: file })) === before;
+    check("작업그룹 창: 인자에 닫히지 않은 따옴표면 그 칸에 오류, 파일은 그대로", argsError, dialog()?.innerText.slice(-200) ?? "");
+    setInput(input(sess(2), "extra"), "--x");
+    setInput(input(sess(1), "sessionName"), " ");
+    act("groups-save").click();
+    await waitFor("검증 오류", () => sess(1)?.querySelector("[data-invalid=name]"), 3000).catch(() => null);
+    const shownError = !!sess(1).querySelector("[data-invalid=name]") && !!item(1).querySelector(".groups-bad") && !!dialog();
+    check("작업그룹 창: 검증 오류는 그 세션 칸과 목록에, 파일은 그대로", shownError && (await invoke<string>("fs_read_text", { path: file })) === before, dialog()?.innerText.slice(-200) ?? "");
+
+    // 밖에서 바뀌면 저장 때 알림, 덮어쓰기
+    setInput(input(sess(1), "sessionName"), "cxn");
+    const outside = await read();
+    outside.groups[0].name = "Outside";
+    await put(outside);
+    act("groups-save").click();
+    await waitFor("밖에서 바뀜", () => dialog()?.querySelector("[data-changed]"), 3000).catch(() => null);
+    const warned = !!dialog()?.querySelector("[data-changed]") && (await read()).groups[0].name === "Outside";
+    act("overwrite").click();
+    await waitFor("덮어쓰기", () => !dialog(), 3000).catch(() => null);
+    const after = await read();
+    check("작업그룹 창: 연 뒤 밖에서 바뀐 파일은 저장 때 알리고, 덮어쓰기를 고르면 씀", warned && !dialog() && after.groups[0].name === "Test", `${warned} ${after.groups[0].name}`);
+
+    // 메뉴로 열면 창에 포커스: 터미널에 있던 포커스가 옮겨 와 Esc가 창으로 (코드 리뷰 확인 질문)
+    visiblePanes()[0]?.term.focus();
+    await open();
+    const focused = !!dialog()?.contains(document.activeElement);
+    item(1).click();
+    await sleep(50);
+    setInput(input(dialog()!, "name"), "Before");
+    let asked = 0;
+    devHooks.confirm = async () => (asked++, false);
+    (document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await sleep(100);
+    check("작업그룹 창: 메뉴로 열면 창에 포커스, Esc는 버릴지 물음", focused && asked === 1 && !!dialog(), `${focused} ${asked} ${document.activeElement?.tagName}`);
+
+    // 저장하는 동안에는 칸이 막혀 고친 것이 사라지지 않음 (코드 리뷰 R3)
+    let release = () => {};
+    devHooks.groupsSaveGate = new Promise<void>((r) => (release = r));
+    act("groups-save").click();
+    await sleep(50);
+    const nameInput = input(dialog()!, "name");
+    const blocked = nameInput.matches(":disabled");
+    setInput(nameInput, "During save");
+    await sleep(50);
+    const unchanged = input(dialog()!, "name").value === "Before";
+    release();
+    await waitFor("저장 끝", () => !dialog(), 3000).catch(() => null);
+    devHooks.groupsSaveGate = undefined;
+    const busySaved = (await read()).groups[1].name;
+    check("작업그룹 창: 저장하는 동안 칸이 막히고, 그동안의 입력은 받지 않음 (저장한 값 = 화면 값)", blocked && unchanged && !dialog() && busySaved === "Before", `${blocked} ${unchanged} ${busySaved}`);
+  } finally {
+    devHooks.confirm = realConfirm;
+    devHooks.groupsSaveGate = undefined;
+    if (dialog()) {
+      devHooks.confirm = async () => true;
+      act("cancel").click();
+      await sleep(100);
+      devHooks.confirm = realConfirm;
+    }
+    await put(JSON.parse(TEST_GROUPS));
+    await waitFor("설정 되돌림", () => devHooks.groups?.groups.length === 1, 3000).catch(() => null);
+  }
+}
+
 async function testSessionCli(root: string, first: Terminal) {
   // 단위: 새 창 세션의 창 표시, 띄울 명령 (모델 인자, 새로 시작, 창 표시를 역할 글 끝에), 대화 ID를 받은 시각
   const base = { name: "x", command: "codex", args: ["-c", "developer_instructions={prompt:toml}"], resume: ["resume", "{thread}", "-c", "developer_instructions={prompt:toml}"], readOnly: false, shiftEnter: null };
@@ -7763,6 +7990,7 @@ export async function runSelftest(root: string, scenario: string, only: string[]
     ["chatFilter", () => testChatFilter(root)],
     ["chatLinks", () => testChatLinks(root)],
     ["limitsDialog", () => testLimitsDialog(root)],
+    ["groupsDialog", testGroupsDialog],
     ["lastExit", () => testLastExit(t())],
   ];
   const order = steps.map(([n]) => n);

@@ -5,33 +5,19 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { ChatPanel } from "./ChatPanel";
 import { MobileDialog } from "./MobileDialog";
 import { LimitsDialog } from "./LimitsDialog";
+import { GROUP_ERRORS, GroupsDialog } from "./GroupsDialog";
 import { currentLimits, loadLimits } from "./limits";
 import { Sidebar } from "./Sidebar";
 import { Workspace } from "./Workspace";
 import { StoreBroken, baseName, normalize, useProjects } from "./useProjects";
 import { groupChoices, useGroups } from "./useGroups";
 import { GroupPickDialog } from "./GroupPickDialog";
-import type { MessageKey } from "./i18n";
 import { devHooks } from "./devHooks";
 import { onOpenDoc } from "./docs";
 import { projectForClick } from "./notifyClick";
 import { useT } from "./prefs";
 import { EMPTY_PROJECT_STATUS, type ProjectStatus, sameStatus, topState } from "./projectStatus";
 import "./App.css";
-
-// Rust(groups.rs)가 돌려주는 오류 코드 → 문구. "io" 등 나머지는 원문을 그대로 보인다.
-const GROUP_ERRORS: Record<string, MessageKey> = {
-  badJson: "groups.error.badJson",
-  noGroups: "groups.error.noGroups",
-  emptyId: "groups.error.emptyId",
-  duplicateGroup: "groups.error.duplicateGroup",
-  emptyGroup: "groups.error.emptyGroup",
-  emptyName: "groups.error.emptyName",
-  unknownDefault: "groups.error.unknownDefault",
-  badCli: "groups.error.badCli",
-  badOpens: "groups.error.badOpens",
-  duplicateOrchestration: "groups.error.duplicateOrchestration",
-};
 
 function App() {
   const t = useT();
@@ -173,9 +159,18 @@ function App() {
       unlisten.then((f) => f());
     };
   }, []);
+  // 앱 메뉴 "작업그룹 설정…" (src-tauri/src/menu.rs, src/GroupsDialog.tsx)
+  const [groupsOpen, setGroupsOpen] = useState(false);
+  useEffect(() => {
+    const unlisten = listen<string>("menu", ({ payload }) => payload === "edit_groups" && setGroupsOpen(true));
+    return () => {
+      unlisten.then((f) => f());
+    };
+  }, []);
   const mobileDialog = (
     <>
       {mobileOpen && <MobileDialog onClose={() => setMobileOpen(false)} />}
+      {groupsOpen && <GroupsDialog onClose={() => setGroupsOpen(false)} />}
       {limitsOpen && <LimitsDialog groups={groups?.groups ?? null} onClose={() => setLimitsOpen(false)} />}
       {picking && groupsReady && choices.length > 1 && (
         <GroupPickDialog

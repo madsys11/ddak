@@ -42,6 +42,7 @@ const TOGGLE_SIDEBAR_KEY: &str = "CmdOrCtrl+B";
 const TOGGLE_CHAT: &str = "toggle_chat";
 const TOGGLE_CHAT_KEY: &str = "CmdOrCtrl+Alt+B";
 const RESET_PANELS: &str = "reset_panels";
+// 앱 메뉴: 작업그룹 설정 창 (프론트 src/GroupsDialog.tsx, src-tauri/src/groups.rs groups_edit_load·groups_save)
 const EDIT_GROUPS: &str = "edit_groups";
 // 앱 메뉴: 모바일 연결 창 (프론트 src/MobileDialog.tsx, src-tauri/src/mobile.rs)
 const MOBILE: &str = "mobile";
@@ -181,20 +182,12 @@ pub fn shortcuts() -> impl Iterator<Item = (&'static str, &'static str)> {
 
 // 메뉴 항목 실행 (메뉴 클릭과 Windows 단축키가 같이 쓴다)
 pub fn run<R: Runtime>(app: &AppHandle<R>, id: &str) {
-    if id == EDIT_GROUPS {
-        // 편집 화면이 생기기 전까지는 기본 텍스트 편집기로 연다 (platform::edit_text).
-        match crate::groups::ensure_file(app) {
-            Ok(path) => {
-                let _ = crate::platform::edit_text(&path);
-            }
-            Err(e) => eprintln!("작업그룹 설정 파일 실패: {e:?}"),
-        }
-    } else if id == CLOSE_WINDOW {
+    if id == CLOSE_WINDOW {
         if let Some(window) = app.get_webview_window("main") {
             let _ = window.close();
         }
     } else if TERMINAL_ITEMS.iter().map(|(item, _)| *item).chain(ZOOM_ITEMS.iter().map(|(item, _)| *item)).any(|item| item == id)
-        || [GIT_GRAPH, TOGGLE_SIDEBAR, TOGGLE_CHAT, RESET_PANELS, MOBILE, LIMITS].contains(&id)
+        || [GIT_GRAPH, TOGGLE_SIDEBAR, TOGGLE_CHAT, RESET_PANELS, MOBILE, LIMITS, EDIT_GROUPS].contains(&id)
         || id.starts_with(THEME_PREFIX)
         || id.starts_with(LOCALE_PREFIX)
         || id.starts_with(SOUND_PREFIX)

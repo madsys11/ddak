@@ -108,3 +108,24 @@ codex 창별 대화 id를 MCP `tools/call`의 대화 ID(`chat.rs` codex_thread �
 R1~R5 해결, 차단 없음. 재리뷰 중 질문(#630·#632)에 답한 규칙(#631·#633)을 R6(P3)에 따라 본문에 적었다: 날짜 폴더 제한은 근거 A에만,
 다른 창 예외는 그 창이 최종 고른 파일 하나, 새 창·예전 창의 "기록 있음" 범위. 시험에 "Q가 `/new`로 옮긴 뒤 이 창이 C를 이어 씀"과
 "예전 날짜 파일을 `/resume`"을 더했다.
+
+## 2단계 보강 (작업그룹 설정 화면, 사용자 A안 #648) 리뷰 #650 확인 질문
+
+- Q1 예전 세션 판별과 ⇧↩: 타당. `groups_load`의 `upgrade`는 `upgrade_args` 뒤 `cli_of`라 codex의 예전 `--last` resume은
+  `upgrade_args`가 있어야 틀과 맞는다(groups.rs `codex_upgrade`). 또 `expand`는 `cli` 세션에 `shiftEnter`가 없으면 ESC CR을
+  넣는데(groups.rs `expand`), 메모리 안 `upgrade`는 `cli`만 달고 `expand`를 돌리지 않아 지금 예전 세션은 `shiftEnterFor`를 따른다.
+  수정: 판별은 `upgrade`와 같은 순서. 고치지 않은 예전 세션은 원본 그대로 쓰고, 사용자가 고친 세션만 `cli` 형식으로 바꾸며
+  `shiftEnter`가 없었으면 동작이 바뀐다고 칸 옆에 알린다.
+- Q2 저장끼리의 경쟁: 타당. 해시 비교부터 바꿔치우기까지 프로세스 안 잠금 하나로 묶는다. 앱 밖 편집기가 그 몇 ms 사이에 쓴 것은
+  막지 못한다는 한계를 spec에 적는다.
+- Q3 읽기 전용 codex → claude: 타당. 체크만 흐리게 하면 true가 남아 `badCli`. claude로 바꾸면 `readOnly`를 false로 바꾸고 알린다.
+
+### 2단계 보강 리뷰 #652
+
+- R1 (P2) 추가 인자·읽기 전용만 고쳐도 `cli` 형식으로 바꿔 ⇧↩이 ESC CR로 바뀜: 타당. groups.rs `expand`가 `shiftEnter` 없음에
+  ESC CR을 넣고, `upgrade`는 `cli`만 달아 지금은 `shiftEnterFor`를 따른다. 수정: 원본에 `cli`가 없던 세션은 고쳐도 명령 형식으로
+  쓴다 (틀 인자 + 추가 인자, `shiftEnter`는 원래대로). 새로 더한 세션만 `cli` 형식.
+- R2 (P3) 시험 목록 구체화: 반영.
+- 확인 질문 (`opens` 없는 예전 그룹): 화면은 `upgrade` 뒤 유효값을 보이고, 고친 그룹은 유효값으로 쓴다 (`opens` 명시).
+- "몇 ms" 문구를 "해시 비교와 바꿔치우기 사이"로 고쳤다.
+- 1차 재리뷰 #654: R1·R2 해결. R3(P3) 시험 문구를 파일 원문과 `groups_load` 결과로 나눠 적었다.

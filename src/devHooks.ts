@@ -33,6 +33,8 @@ export const devHooks: {
   codexModelOf?: (id: string) => Promise<unknown>;
   // 창 선택 요청을 올린 응답을 이만큼(ms) 늦게 받는다
   paneAskOpenDelay?: number;
+  // 작업그룹 설정 창의 저장(groups_save)을 이 약속이 풀릴 때까지 늦춘다 (저장 중 편집 막기, 자체 테스트)
+  groupsSaveGate?: Promise<void>;
   // 폰의 세션 다시 시작에서 restart_take 대신 쓴다: 응답을 늦게 받음 (옛 터미널의 종료 알림이 먼저 옴, 자체 테스트)
   restartTake?: (request: number, pty: number) => Promise<boolean>;
   // 보이는 프로젝트의 지금 탭 세션을 다시 띄운다 (작업그룹 끝내기 실패 뒤와 같은 길, 자체 테스트. Workspace가 채운다)
