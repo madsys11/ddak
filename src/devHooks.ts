@@ -43,6 +43,16 @@ export const devHooks: {
   restartPane?: (pane: number, how: { update?: boolean }) => Promise<void>;
   afterRestartHandoff?: (pane: number) => void;
   restartLocks?: () => number[];
+  // 하위 그룹 자리의 결과 알리기를 이것이 풀릴 때까지 늦춘다 (Workspace seatResults)
+  seatGate?: Promise<void>;
+  // 하위 그룹 자리 알림 줄(Workspace.tsx orchInOrder)에 이때 넣은 알림을 이 약속이 풀릴 때까지 붙잡는다 (재리뷰 R11, 자체 테스트)
+  orchSendGate?: Promise<void>;
+  // 자체 테스트: 보이는 프로젝트 화면에서 오케스트레이션 아래에 그 그룹을 연다 (같은 틱에 두 번 부르는 경합 시험)
+  openChild?: (groupId: string) => Promise<void>;
+  // 자체 테스트: 보이는 프로젝트 화면에서 그 그룹을 단독으로 연다 (＋ 메뉴의 그룹 항목과 같음)
+  openGroup?: (groupId: string) => void;
+  // 자체 테스트: 프로젝트 폴더 하위 열기가 예약을 시작한 뒤 이름을 고르기 전에 기다린다 (같은 틱의 단독 열기 경합)
+  childStartGate?: Promise<void>;
   // 작업그룹 준비 창이 설정을 읽을 때마다 불러서, 그 응답을 돌려준 값(ms)만큼 늦게 받은 것처럼 한다 (자체 테스트)
   setupLoadDelay?: () => number;
   // 작업 화면 상태 읽기·저장 (자체 테스트): load가 있으면 읽기를 이것으로 바꾼다 (실패·늦게 오기), saveDelay는 저장할

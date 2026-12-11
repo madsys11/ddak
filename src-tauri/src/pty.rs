@@ -558,6 +558,8 @@ pub async fn pty_page(app: tauri::AppHandle, page: String) -> PageResult {
     let (ids, ended) = tauri::async_runtime::spawn_blocking(move || {
         let ptys = app2.state::<Ptys>();
         let ids = new_page(&ptys, &page);
+        // 옛 페이지가 잡아 둔 하위 그룹 자리 예약도 돌려준다 (orch.rs)
+        app2.state::<crate::orch::Orchs>().new_page();
         (ids, wait_all_closed(&ptys, Duration::from_secs(8)))
     })
     .await

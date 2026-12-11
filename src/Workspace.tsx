@@ -1,8 +1,8 @@
-import { useEffect, useReducer, useRef, useState } from "react";
+import { Fragment, useEffect, useReducer, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { AddSessionDialog, type PickedSession, isWriter } from "./AddSessionDialog";
-import { ContextMenu, type MenuState } from "./ContextMenu";
+import { ContextMenu, type MenuItem, type MenuState } from "./ContextMenu";
 import { EndGroupDialog } from "./EndGroupDialog";
 import { devHooks } from "./devHooks";
 import { codeError } from "./errors";
@@ -20,7 +20,25 @@ import { type Cli, type Group, groupChoices, isGroupTabOf, nextInstance, opensMa
 import { openLink } from "./terminalLinks";
 import { codexUpdated } from "./sessionRestart";
 import { cmdKey, keyLabels, otherKey, relativeTo } from "./platform";
-import { type CliTemplate, type Launch, type PaneSession, type Setup, type State, type Tab, commandOf, followSession, fromSaved, isViewer, newPaneSession, restartReleasedBy, switchedSession, toSaved } from "./workspaceState";
+import {
+  type CliTemplate,
+  type Launch,
+  type PaneSession,
+  type Setup,
+  type State,
+  type Tab,
+  bundled,
+  chatGroupOf,
+  childKey,
+  commandOf,
+  followSession,
+  fromSaved,
+  isViewer,
+  newPaneSession,
+  restartReleasedBy,
+  switchedSession,
+  toSaved,
+} from "./workspaceState";
 
 // 새로 만든 worktree 작업그룹 (src-tauri/src/worktrees.rs Created). setup: 준비 창에서 돌릴 명령 (복제 + 준비 스크립트)
 type Created = { name: string; path: string; setup: string[] | null };
@@ -32,6 +50,9 @@ type Resolve =
   | { kind: "fresh" }
   | { kind: "ask"; candidates: Candidate[]; error: string | null };
 type ClaudeConvo = { exists: boolean; model: string | null; effort: string | null };
+// 오케스트레이션 아래에 여는 하위 그룹 (Workspace openChild): 머리의 orchId, 만들기 바로 전의 시작(예약이 지났으면 false), 결과
+// seat: 자리 예약 번호 (newGroupTab에 실어 리듀서가 결과를 적는다)
+type Child = { parent: string; seat: number; start: () => Promise<boolean>; fail: () => void };
 // CLI 틀 인자 (groups.rs groups_templates). 앱이 도는 동안 바뀌지 않아 한 번만 읽는다
 type Templates = { claude: [string[], string[]]; codex: [string[], string[]]; codexReadOnly: [string[], string[]]; shiftEnter: string };
 let templates: Promise<Templates> | null = null;
@@ -54,7 +75,10 @@ const candidateLabel = (c: Candidate) => `${c.first || c.id.slice(0, 13)} · ${n
 type Action =
   | { type: "loaded"; saved: State | null; group: Group | null; blocked: boolean }
   | { type: "newTab" }
-  | { type: "newGroupTab"; group: Group | null; cwd: string; made?: Created; instance?: string }
+  | { type: "newGroupTab"; group: Group | null; cwd: string; made?: Created; instance?: string; orchId?: string; parent?: string; seat?: number }
+  | { type: "seatsDone"; seats: number[] }
+  | { type: "closeTabs"; ids: number[] }
+  | { type: "detachChildren"; orchId: string }
   | { type: "selectTab"; id: number }
   | { type: "selectTabAt"; index: number }
   | { type: "cycleTab"; delta: number }
@@ -85,7 +109,7 @@ type Action =
 // 새 worktree에 준비 스크립트가 있으면 세션 아래에 setup 창을 하나 더 두고 거기서 돌린다.
 // 세션은 준비가 성공한 뒤에 뜬다 (의존성이 없는 폴더에서 CLI가 먼저 일을 시작하지 않게). 그동안 포커스는 준비 창.
 // instance: 프로젝트 폴더에 연 작업그룹 탭의 이름 (design-1 등). 채팅 그룹 이름과 결과물 폴더({output})의 {name}이 된다
-function addGroupTab(s: State, group: Group | null, cwd: string, made?: Created, instance?: string): State {
+function addGroupTab(s: State, group: Group | null, cwd: string, made?: Created, instance?: string, orch: { orchId?: string; parent?: string } = {}): State {
   const id = s.nextId;
   const sessions: PaneSession[] = group?.sessions ?? [];
   const panes = sessions.length ? sessions.map((_, i) => id + 1 + i) : [id + 1];
@@ -103,7 +127,7 @@ function addGroupTab(s: State, group: Group | null, cwd: string, made?: Created,
     added.push([setupPane, session]);
     setup = { pane: setupPane, run: 0, status: "running", code: null, started: false, session };
   }
-  const tab: Tab = { id, layout, focus: setup?.pane ?? panes[0], cwd, group: group?.name, groupId: group?.id, worktree: made?.name, instance, setup };
+  const tab: Tab = { id, layout, focus: setup?.pane ?? panes[0], cwd, group: group?.name, groupId: group?.id, worktree: made?.name, instance, setup, ...orch };
   return { ...s, tabs: [...s.tabs, tab], active: id, sessions: { ...s.sessions, ...Object.fromEntries(added) }, nextId };
 }
 
@@ -120,8 +144,24 @@ function inOrder<T>(project: string, task: () => Promise<T>): Promise<T> {
   return run;
 }
 
+// 프로젝트마다 하위 그룹 자리 알림(확정·돌려줌·닫힘·맞춤)을 부른 순서대로 하나씩 보낸다 (모듈 전역, 위 fileQueues와 같은 까닭).
+// 늦게 보낸 확정이 먼저 보낸 닫힘을 앞지르지 않고 (R9 보완 리뷰 R10), 프로젝트를 뺐다 다시 넣어도 이전 인스턴스의 남은 알림이
+// 새 인스턴스의 알림보다 먼저 닿는다 (재리뷰 R11: 인스턴스마다 있던 줄이 따로 돌아 옛 닫힘이 새로 연 같은 이름의 자리를 지웠다).
+const orchQueues = new Map<string, Promise<void>>();
+function orchInOrder(project: string, cmd: string, args: Record<string, unknown>) {
+  const gate = import.meta.env.DEV ? devHooks.orchSendGate : undefined;
+  const run = (orchQueues.get(project) ?? Promise.resolve()).then(() => gate).then(() => invoke(cmd, args)).then(
+    () => {},
+    () => {},
+  );
+  orchQueues.set(project, run);
+}
+
 // 저장한 상태를 읽기 전. 읽으면 그것으로, 없으면 첫 탭 = 원본 폴더에서 작업하는 작업그룹 (기본 그룹).
 const initial = (root: string): State => ({ root, tabs: [], active: 0, titles: {}, sessions: {}, nextId: 1, loaded: false });
+
+// 하위 그룹을 단독 탭으로 (parent를 지움)
+const detach = (s: State, orchId: string): State => ({ ...s, tabs: s.tabs.map((t) => (t.parent === orchId ? (({ parent: _, ...rest }) => rest)(t) : t)) });
 
 function closeTab(s: State, id: number): State {
   const i = s.tabs.findIndex((t) => t.id === id);
@@ -134,7 +174,10 @@ function closeTab(s: State, id: number): State {
 // 구분선 끌기처럼 잦은 변화는 모았다가 저장하고, 나머지(탭·분할·이름 등)는 바로 저장한다 (종료 직전 변화를 덜 잃게)
 function reducer(s: State, a: Action): State {
   const next = step(s, a);
-  return next === s ? s : { ...next, slowSave: a.type === "ratio" };
+  if (next === s) return s;
+  // 오케스트레이션 묶음은 늘 붙어 있다 (머리를 끌면 묶음째, 다른 탭이 사이에 들어오면 묶음 뒤로)
+  const tabs = bundled(next.tabs);
+  return { ...next, tabs, slowSave: a.type === "ratio" };
 }
 
 function step(s: State, a: Action): State {
@@ -170,8 +213,30 @@ function step(s: State, a: Action): State {
       const pane = s.nextId + 1;
       return { ...s, tabs: [...s.tabs, { id: s.nextId, layout: { pane }, focus: pane, cwd: s.root }], active: s.nextId, nextId: s.nextId + 2 };
     }
-    case "newGroupTab":
-      return addGroupTab(s, a.group, a.cwd, a.made, a.instance);
+    case "newGroupTab": {
+      // 하위 그룹 열기면 받았는지 거절했는지를 그 예약 번호로 적는다 (R9)
+      const seat = (next: State, tab: { parent: string; tab: string } | null) =>
+        a.seat === undefined ? next : { ...next, seatResults: { ...next.seatResults, [a.seat]: tab } };
+      // 오케스트레이션은 프로젝트마다 하나 (사용자 결정 6). 하위 탭은 머리가 있을 때만
+      if (a.orchId && s.tabs.some((t) => t.orchId)) return s;
+      // 머리가 그사이 닫혔으면 하위 탭을 열지 않는다 (코드 리뷰 R2: 모두 닫기 뒤 늦게 만든 하위가 단독 탭으로 열렸다)
+      if (a.parent && !s.tabs.some((t) => t.orchId === a.parent)) return seat(s, null);
+      // 같은 이름의 탭이 이미 있으면 열지 않는다 (코드 리뷰 R1: 같은 틱의 두 열기가 같은 이름을 골랐다)
+      if (a.instance && s.tabs.some((t) => t.instance === a.instance || t.worktree === a.instance)) return seat(s, null);
+      const added = addGroupTab(s, a.group, a.cwd, a.made, a.instance, { orchId: a.orchId, parent: a.parent });
+      return seat(added, a.parent ? { parent: a.parent, tab: childKey(added.tabs[added.tabs.length - 1]) } : null);
+    }
+    case "seatsDone": {
+      if (!s.seatResults) return s;
+      const rest = Object.fromEntries(Object.entries(s.seatResults).filter(([k]) => !a.seats.includes(Number(k))));
+      return { ...s, seatResults: Object.keys(rest).length ? rest : undefined };
+    }
+    // 오케스트레이션 모두 닫기: 머리와 하위 탭을 한꺼번에 (작업그룹 끝내기를 묻지 않는다. worktree는 남는다)
+    case "closeTabs":
+      return a.ids.reduce((acc, id) => closeTab(acc, id), s);
+    // 하위 그룹을 단독으로 남긴다 (머리 탭을 닫기 전에)
+    case "detachChildren":
+      return detach(s, a.orchId);
     case "selectTab":
       return { ...s, active: a.id };
     case "selectTabAt":
@@ -183,11 +248,13 @@ function step(s: State, a: Action): State {
     }
     case "closeTab": {
       const target = s.tabs.find((x) => x.id === a.id);
+      // 오케스트레이션 머리 탭: 모두 닫기 / 하위 그룹은 단독으로 남기기 / 취소를 묻는다 (사용자 결정 4). 하위가 없으면 그냥 닫는다
+      if (a.ask && target?.orchId && s.tabs.some((x) => x.parent === target.orchId)) return { ...s, askOrch: { tab: a.id } };
       if (a.ask && target && lastOfGroup(s, target)) return { ...s, askClose: { tab: a.id } };
       return closeTab(s, a.id);
     }
     case "askCloseDone":
-      return { ...s, askClose: undefined };
+      return { ...s, askClose: undefined, askOrch: undefined };
     case "split": {
       if (!tab || isViewer(tab)) return s;
       const pane = s.nextId;
@@ -198,6 +265,12 @@ function step(s: State, a: Action): State {
       const owner = s.tabs.find((t) => paneIds(t.layout).includes(pane!));
       if (!owner) return s;
       const layout = remove(owner.layout, pane!);
+      // 오케스트레이션 머리의 마지막 창: 머리 탭 닫기와 같다 (코드 리뷰 R3). 묻는 닫기면 같은 확인 창, 프로그램이 끝나 닫히면
+      // 하위 그룹은 단독으로 남긴다 (묻지 않는 닫기라 채팅 이름은 그대로)
+      if (!layout && owner.orchId && s.tabs.some((x) => x.parent === owner.orchId)) {
+        if (a.ask) return { ...s, askOrch: { tab: owner.id } };
+        return closeTab(detach(s, owner.orchId), owner.id);
+      }
       if (!layout && a.ask && lastOfGroup(s, owner)) return { ...s, askClose: { tab: owner.id, pane } };
       if (!layout) return closeTab(s, owner.id);
       const focus = owner.focus === pane ? paneIds(layout)[0] : owner.focus;
@@ -807,6 +880,11 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
   if (import.meta.env.DEV && visible) devHooks.relaunchActiveTab = () => relaunchTabs([s.active]);
   if (import.meta.env.DEV && visible) devHooks.restartPane = (pane, how) => restartRef.current(pane, "", how);
   if (import.meta.env.DEV && visible) devHooks.restartLocks = () => [...restartBusy.current.keys()];
+  if (import.meta.env.DEV && visible) devHooks.openGroup = (id) => openGroupRef.current(groups?.find((x) => x.id === id) ?? null);
+  if (import.meta.env.DEV && visible) devHooks.openChild = async (id) => {
+    const g = groups?.find((x) => x.id === id);
+    if (g) await openChildRef.current(g);
+  };
   // 탭·창 닫기 요청 (탭의 ×, 창의 ×, ⌘W: ask). 작업그룹의 마지막 탭이 닫히게 되면 리듀서가 닫지 않고 askClose를 남기고, 여기서
   // 작업그룹 끝내기 창을 열어 끝낼지("작업그룹 끝내기") 탭만 닫을지("탭만 닫기") 고르게 한다. 닫으면 작업그룹 폴더·브랜치가 남아
   // 쌓이므로 (사용자 결정 2026-10-29). 판단은 리듀서가 그때의 상태로 한다 (⌘W가 빠르게 이어져도). 같은 폴더를 쓰는 다른 탭이
@@ -820,6 +898,15 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
     setCloseOnly(() => () => dispatch(ask.pane === undefined ? { type: "closeTab", id: ask.tab } : { type: "closePane", pane: ask.pane }));
     setEnding(target);
   }, [s.askClose, s.tabs]);
+  // 오케스트레이션 머리 탭 닫기 확인 (사용자 결정 4)
+  const [orchClosing, setOrchClosing] = useState<Tab | null>(null);
+  useEffect(() => {
+    const ask = s.askOrch;
+    if (!ask) return;
+    dispatch({ type: "askCloseDone" });
+    const target = s.tabs.find((x) => x.id === ask.tab && x.orchId);
+    if (target) setOrchClosing(target);
+  }, [s.askOrch, s.tabs]);
   // 작업그룹을 끝내느라 세션을 끝내는(끝낸) 터미널 ("탭:횟수"). 그 터미널은 끝나도 창을 닫지 않는다.
   const stopping = useRef(new Set<string>());
   // 그 폴더(작업그룹 폴더)에서 띄운 탭. group_end가 그 폴더의 터미널을 모두 끝낸다.
@@ -838,9 +925,10 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
 
   // 새 작업그룹: 저장소마다 worktree를 만들고 (src-tauri/src/worktrees.rs) 그 폴더에서 기본 그룹을 띄운다.
   // git이 몇 초 걸릴 수 있어 끝나면 탭을 연다. 만드는 중에 또 누르면 무시한다.
-  async function createGroup(picked?: Group | null) {
+  // child: 오케스트레이션 아래에 여는 하위 그룹 (예약한 자리로. start는 만들기 바로 전, done·fail은 결과)
+  async function createGroup(picked?: Group | null, child?: Child) {
     // 저장한 상태를 읽기 전에는 만들지 않는다: 만들어도 그 결과를 읽은 상태가 덮어 탭이 생기지 않는다 (리뷰 P2)
-    if (creating.current || !latest.current.loaded) return;
+    if (creating.current || !latest.current.loaded) return child?.fail();
     creating.current = true;
     const { showError, clearError, t, tabs } = latest.current;
     const group = picked === undefined ? latest.current.group : picked;
@@ -850,9 +938,13 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
       // 프로젝트 폴더에 연 탭의 이름은 worktree 이름으로 쓰지 않는다 (채팅 그룹 이름이 겹치지 않게, 코드 리뷰 R4)
       const taken = tabs.flatMap((tab) => (tab.instance ? [tab.instance] : []));
       const args = { project: cwd, prefix: group?.id ?? "shell", inUse, taken };
+      // 하위 그룹: 예약이 지났으면 만들지 않는다 (orch.rs: 시작한 예약만 결과까지 자리를 쥔다)
+      if (child && !(await child.start())) return child.fail();
       const made = (await ((import.meta.env.DEV && devHooks.groupCreate) || ((a: typeof args) => invoke<Created>("group_create", a)))(args)) as Created;
+      // 하위 그룹: 만드는 동안 머리가 닫혔거나 이 화면이 내려갔으면 탭을 붙이지 않는다 (코드 리뷰 R2. 만든 worktree는 남는다)
+      if (child && (!mounted.current || !latest.current.tabs.some((tab) => tab.orchId === child.parent))) return child.fail();
       madeNames.current.add(made.name);
-      dispatch({ type: "newGroupTab", group, cwd: made.path, made });
+      dispatch({ type: "newGroupTab", group, cwd: made.path, made, parent: child?.parent, seat: child?.seat });
       // 만들었으면 앞서 실패한 오류는 지운다 (원인을 고친 뒤에도 남았다)
       clearError("group");
     } catch (raw) {
@@ -860,6 +952,7 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
       // 링크를 만들 권한이 없음: Windows 개발자 모드 (worktrees.rs, platform::link_privilege_missing)
       const reason = code === "noRepos" ? t("group.noRepos") : code === "linkPrivilege" ? t("group.linkPrivilege", { name: detail }) : detail;
       showError("group", t("group.createFailed", { detail: reason }));
+      child?.fail();
     } finally {
       creating.current = false;
     }
@@ -873,14 +966,170 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
     // worktree를 만드는 동안은 열지 않는다: 그 worktree의 이름을 아직 몰라 같은 이름을 고를 수 있다 (재리뷰 R4)
     if (creating.current) return;
     const tabs = latest.current.tabs;
-    if (!opensMany(g) && tabs.some((tab) => isGroupTabOf(tab, g, s.root))) return;
-    const made = [...madeNames.current].map((worktree) => ({ worktree }));
-    dispatch({ type: "newGroupTab", group: g, cwd: s.root, instance: nextInstance(g.id, [...tabs, ...made]) });
+    // 한 번만 열기는 아직 그리지 않은 열기(하위 포함)도 본다 (2단계 재리뷰 R1)
+    if (!opensMany(g) && (tabs.some((tab) => isGroupTabOf(tab, g, s.root)) || [...openingProject.current.values()].includes(g.id))) return;
+    const made = [...madeNames.current, ...openingProject.current.keys()].map((worktree) => ({ worktree }));
+    const instance = nextInstance(g.id, [...tabs, ...made]);
+    // 고른 이름은 그 탭이 나타날 때까지 다른 열기(하위 포함)가 고르지 않게 (2단계 재리뷰 R8)
+    openingProject.current.set(instance, g.id);
+    dispatch({ type: "newGroupTab", group: g, cwd: s.root, instance });
   };
   const openGroupRef = useRef(openGroup);
   openGroupRef.current = openGroup;
+
+  // ---- 오케스트레이션 (docs/orchestration-plan.md 2단계) ----
+  const orchGroup = groups?.find((g) => g.orchestration) ?? null;
+  const orchHead = s.tabs.find((tab) => tab.orchId);
+  // 열기: 프로젝트 폴더에서, 프로젝트마다 하나 (리듀서도 막는다)
+  const openOrchestration = () => {
+    if (!orchGroup || latest.current.tabs.some((tab) => tab.orchId)) return;
+    dispatch({ type: "newGroupTab", group: orchGroup, cwd: s.root, orchId: crypto.randomUUID() });
+  };
+  // 연 하위 프로젝트 폴더 탭의 이름 → 그룹 id (그 탭이 나타날 때까지 이름 후보와 한 번만 열기 판정에 넣는다, 코드 리뷰 R1)
+  const openingProject = useRef(new Map<string, string>());
+  // 결과를 기다리는 자리 예약 (프로젝트 화면이 내려가면 돌려준다)
+  const seats = useRef(new Set<number>());
+  // 자리 알림은 프로젝트의 한 줄로 (orchInOrder)
+  const orchSend = (cmd: string, args: Record<string, unknown>) => orchInOrder(cwd, cmd, args);
+  useEffect(
+    () => () => {
+      for (const reservation of seats.current) orchSend("orch_failed", { reservation });
+      seats.current.clear();
+    },
+    [],
+  );
+  // 하위 그룹 열기: 자리를 예약하고, 만들기 바로 전에 시작으로 바꾸고, 결과를 알린다 (수동 ＋와 3단계 승인이 같은 길)
+  const openChild = async (g: Group) => {
+    const head = latest.current.tabs.find((tab) => tab.orchId);
+    if (!head?.orchId || g.orchestration) return;
+    const orchId = head.orchId;
+    let reservation: number;
+    try {
+      reservation = await invoke<number>("orch_reserve", { project: s.root, orch: orchId });
+    } catch (e) {
+      showError("group", String(e) === "full" ? t("orch.full") : t("group.createFailed", { detail: String(e) }));
+      return;
+    }
+    seats.current.add(reservation);
+    // 자리는 리듀서가 그 열기를 받았는지 거절했는지로 확정하거나 돌려준다 (seatResults. 2단계 재리뷰 R8·R9)
+    const child: Child = {
+      parent: orchId,
+      seat: reservation,
+      start: () => invoke("orch_start", { reservation }).then(() => true, () => false),
+      fail: () => {
+        seats.current.delete(reservation);
+        orchSend("orch_failed", { reservation });
+      },
+    };
+    if (g.opens !== "project") return void createGroup(g, child);
+    // 프로젝트 폴더 하위: 예약을 기다리는 동안 같은 그룹을 다시 열 수 있으므로 시작한 뒤 다시 본다. 이름은 고르자마자 madeNames에
+    // 넣어 그 탭이 나타날 때까지 다른 열기가 고르지 않게 한다 (코드 리뷰 R1)
+    const blockedNow = () =>
+      creating.current || (!opensMany(g) && (latest.current.tabs.some((tab) => isGroupTabOf(tab, g, s.root)) || [...openingProject.current.values()].includes(g.id)));
+    if (blockedNow() || !(await child.start())) return child.fail();
+    if (import.meta.env.DEV && devHooks.childStartGate) await devHooks.childStartGate;
+    if (blockedNow() || !mounted.current || !latest.current.tabs.some((tab) => tab.orchId === orchId)) return child.fail();
+    const made = [...madeNames.current, ...openingProject.current.keys()].map((worktree) => ({ worktree }));
+    const instance = nextInstance(g.id, [...latest.current.tabs, ...made]);
+    openingProject.current.set(instance, g.id);
+    dispatch({ type: "newGroupTab", group: g, cwd: s.root, instance, parent: orchId, seat: reservation });
+  };
+  // 리듀서가 적은 하위 열기 결과로 자리를 확정하거나(orch_opened) 돌려준다(orch_failed). 시간으로 짐작하지 않는다 (R9)
+  // 한 결과는 한 번만 알린다 (seats에서 뺄 수 있을 때만. 화면이 내려가 이미 돌려준 것도 다시 알리지 않는다)
   useEffect(() => {
-    for (const tab of s.tabs) if (tab.worktree) madeNames.current.delete(tab.worktree);
+    const results = s.seatResults;
+    if (!results) return;
+    const entries = Object.entries(results).map(([k, tab]) => [Number(k), tab] as const);
+    dispatch({ type: "seatsDone", seats: entries.map(([reservation]) => reservation) });
+    // 자체 테스트: 알리기를 늦춘다 (화면 반영이 늦어도 시간으로 돌려주지 않는지)
+    const gate = (import.meta.env.DEV && devHooks.seatGate) || Promise.resolve();
+    void gate.then(() => {
+      for (const [reservation, got] of entries) {
+        if (!seats.current.delete(reservation)) continue;
+        // 받은 뒤 알리기 전에 그 하위가 닫혔거나 단독으로 빠졌으면 자리를 돌려준다 (R10: 늦은 확정이 유령 자리를 남겼다).
+        // 닫힘 알림은 이 하위를 본 적이 있을 때만 가고, 확정과 같은 줄로 보내므로 순서가 바뀌지 않는다
+        const alive = !!got && latest.current.tabs.some((tab) => tab.parent === got.parent && childKey(tab) === got.tab);
+        if (alive) orchSend("orch_opened", { reservation, tab: got.tab });
+        else orchSend("orch_failed", { reservation });
+      }
+    });
+  }, [s.seatResults]);
+  const openChildRef = useRef(openChild);
+  openChildRef.current = openChild;
+  // 열린 하위 탭이 닫히거나 단독으로 빠지면 자리를 돌려준다. 처음 읽은 뒤에는 복원한 하위 탭으로 다시 센다
+  const orchSeen = useRef<Map<string, Set<string>> | null>(null);
+  useEffect(() => {
+    if (!s.loaded) return;
+    const now = new Map<string, Set<string>>();
+    for (const head of s.tabs) if (head.orchId) now.set(head.orchId, new Set(s.tabs.filter((c) => c.parent === head.orchId).map(childKey)));
+    const before = orchSeen.current;
+    if (!before) for (const [orch, keys] of now) orchSend("orch_sync", { project: s.root, orch, tabs: [...keys] });
+    else
+      for (const [orch, keys] of before)
+        for (const tab of keys) if (!now.get(orch)?.has(tab)) orchSend("orch_closed", { project: s.root, orch, tab });
+    orchSeen.current = now;
+  }, [s.loaded, s.tabs]);
+  // 묶음 끝 ＋와 머리 탭 오른쪽 클릭의 항목: 하위로 열 그룹 (자리가 없거나 열 수 없으면 흐림), 닫기, 끝내기
+  const orchItems = async (head: Tab): Promise<MenuItem[]> => {
+    const count = await invoke<{ used: number; max: number }>("orch_count", { project: s.root, orch: head.orchId }).catch(() => null);
+    const full = !!count && count.used >= count.max;
+    const tabs = latest.current.tabs;
+    const blocked = (g: Group) => !opensMany(g) && tabs.some((tab) => isGroupTabOf(tab, g, s.root));
+    const making = (g: Group) => g.opens === "project" && creating.current;
+    return [
+      { header: count ? t("orch.addHeader", { n: count.used, max: count.max }) : t("orch.addHeaderPlain") },
+      ...choices.map((g) => ({
+        label: g.name,
+        note: g.opens === "project" ? t("workspace.opensProject") : t("workspace.opensWorktree"),
+        disabled: full || blocked(g) || making(g),
+        title: full ? t("orch.full") : making(g) ? t("workspace.waitWorktree") : blocked(g) ? t("workspace.opensOnce") : (g.description ?? undefined),
+        id: `orch-add:${g.id}`,
+        action: () => void openChild(g),
+      })),
+      "separator",
+      { label: t("orch.close"), id: "orch-close", action: () => dispatch({ type: "closeTab", id: head.id, ask: true }) },
+      { label: t("orch.end"), id: "orch-end", action: () => startOrchEnd(head) },
+    ];
+  };
+  // 모두 닫기 / 단독으로 남기기 (닫기 확인 창에서)
+  const closeOrch = async (head: Tab, detach: boolean) => {
+    setOrchClosing(null);
+    const children = latest.current.tabs.filter((tab) => tab.parent === head.orchId);
+    if (!detach) return dispatch({ type: "closeTabs", ids: [head.id, ...children.map((c) => c.id)] });
+    // 하위 창들의 채팅 이름에서 orch.을 뗀다 (chat.rs rename. 겹치면 -2. 실패하면 그 창은 옛 이름 그대로 두고 알린다)
+    const sessions = latest.current.sessions;
+    const failed: string[] = [];
+    for (const tab of children)
+      for (const pane of paneIds(tab.layout)) {
+        const session = sessions[pane];
+        if (!session?.command || session.setup || !session.sid) continue;
+        const name = `${tab.worktree ?? tab.instance ?? "origin"}/${session.name}`;
+        await invoke<string>("chat_rename", { project: s.root, key: session.sid, name }).catch((e) => failed.push(`${name}: ${String(e)}`));
+      }
+    if (failed.length) showError("group", t("orch.renameFailed", { detail: failed.join(", ") }));
+    dispatch({ type: "detachChildren", orchId: head.orchId! });
+    dispatch({ type: "closeTab", id: head.id });
+  };
+  // 끝내기: 하위 worktree 탭마다 작업그룹 끝내기 창을 차례로. 하나라도 끝내지 않고 닫으면 멈춘다. 다 끝내면 남은 묶음을 닫는다
+  const orchEnd = useRef<{ orchId: string; rest: Tab[]; ended: boolean } | null>(null);
+  const finishOrchEnd = (orchId: string) => {
+    orchEnd.current = null;
+    const ids = latest.current.tabs.filter((tab) => tab.orchId === orchId || tab.parent === orchId).map((tab) => tab.id);
+    dispatch({ type: "closeTabs", ids });
+  };
+  const startOrchEnd = (head: Tab) => {
+    const seen = new Set<string>();
+    const rest = latest.current.tabs.filter((tab) => tab.parent === head.orchId && tab.worktree && !seen.has(tab.cwd) && seen.add(tab.cwd));
+    if (!rest.length) return finishOrchEnd(head.orchId!);
+    orchEnd.current = { orchId: head.orchId!, rest: rest.slice(1), ended: false };
+    setCloseOnly(null);
+    setEnding(rest[0]);
+  };
+  useEffect(() => {
+    for (const tab of s.tabs) {
+      if (tab.worktree) madeNames.current.delete(tab.worktree);
+      if (tab.instance) openingProject.current.delete(tab.instance);
+    }
   }, [s.tabs]);
 
   // 마지막 상태 (src-tauri/src/workspace.rs). 없으면 처음처럼 기본 작업그룹으로 연다. 모양이 틀리면 옆으로 치운 뒤
@@ -1115,11 +1364,17 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
             if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) e.currentTarget.scrollLeft += e.deltaY;
           }}
         >
-          {s.tabs.map((tab, i) => (
+          {s.tabs.map((tab, i) => {
+            // 오케스트레이션 묶음: 머리·하위 탭 아래에 색 줄, 묶음 끝에 ＋
+            const bundle = tab.orchId ?? (tab.parent && orchHead?.orchId === tab.parent ? tab.parent : undefined);
+            const bundleEnd = !!bundle && s.tabs[i + 1]?.parent !== bundle;
+            const head = bundle ? orchHead : undefined;
+            return (
+            <Fragment key={tab.id}>
             <div
-              key={tab.id}
               data-tab={tab.id}
-              className={`tab${tab.id === s.active ? " active" : ""}${tab.id === dragging ? " dragging" : ""}`}
+              data-orch={tab.orchId ? "head" : bundle ? "child" : undefined}
+              className={`tab${tab.id === s.active ? " active" : ""}${tab.id === dragging ? " dragging" : ""}${bundle ? " orch" : ""}`}
               onPointerDown={(e) => startTabDrag(e, tab.id)}
               onMouseDown={() => {
                 // 활성 탭을 누르면 다른 곳(파일 트리 등)에 있던 포커스를 터미널로 가져온다.
@@ -1134,7 +1389,10 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
                 if (tab.doc) items.push({ label: t("doc.openDefault"), action: () => openLink(tab.doc!.path) });
                 // 새 worktree로 만든 작업그룹이면 끝내기 (원본 그룹·셸 탭은 지울 것이 없다)
                 if (tab.worktree) items.push({ label: t("endGroup.menu"), action: () => setEnding(tab) });
-                setMenu({ x: e.clientX, y: e.clientY, items });
+                const at = { x: e.clientX, y: e.clientY };
+                // 머리 탭: 하위 그룹 추가·오케스트레이션 닫기·끝내기
+                if (tab.orchId) void orchItems(tab).then((more) => setMenu({ ...at, items: [...items, "separator", ...more] }));
+                else setMenu({ ...at, items });
               }}
             >
               {tab.worktree && <WorktreeIcon title={tab.cwd} />}
@@ -1168,7 +1426,23 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
                 ×
               </span>
             </div>
-          ))}
+            {bundleEnd && head && (
+              <button
+                className="tab-orch-add"
+                data-action="orch-add"
+                title={t("orch.add")}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  const r = e.currentTarget.getBoundingClientRect();
+                  void orchItems(head).then((items) => setMenu({ x: r.left, y: r.bottom + 2, items }));
+                }}
+              >
+                <PlusIcon />
+              </button>
+            )}
+            </Fragment>
+            );
+          })}
         </div>
         {/* ＋: 누르면 메뉴. 새 탭(셸)과 설정의 작업그룹들 (그 종류의 여는 곳에 연다, 기본 그룹 먼저) */}
         <button
@@ -1184,6 +1458,19 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
               y: r.bottom + 2,
               items: [
                 { label: t("workspace.newShellTab"), hint: keyLabels("⌘T"), id: "new-tab", action: () => dispatch({ type: "newTab" }) },
+                // 오케스트레이션은 프로젝트마다 하나: 열려 있으면 흐림 (사용자 결정 6)
+                ...(orchGroup
+                  ? [
+                      {
+                        label: t("orch.new"),
+                        note: t("workspace.opensProject"),
+                        id: "orch-new",
+                        disabled: !!orchHead,
+                        title: orchHead ? t("orch.once") : (orchGroup.description ?? undefined),
+                        action: openOrchestration,
+                      },
+                    ]
+                  : []),
                 ...(choices.length
                   ? [
                       "separator" as const,
@@ -1464,7 +1751,7 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
                       })
                     }
                     // 작업그룹 세션(명령이 있는 것)은 채팅방에 "작업그룹/역할"로 참여한다 (원본 작업그룹은 origin)
-                    chat={session?.command && !session.setup ? { project: s.root, name: `${tab.worktree ?? tab.instance ?? "origin"}/${session.name}`, key: session.sid ?? String(id) } : undefined}
+                    chat={session?.command && !session.setup ? { project: s.root, name: `${chatGroupOf(tab)}/${session.name}`, key: session.sid ?? String(id) } : undefined}
                     focused={visible && active && tab.focus === id}
                     onFocus={() => dispatch({ type: "focus", pane: id })}
                     onReveal={() => dispatch({ type: "reveal", pane: id })}
@@ -1538,13 +1825,46 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
       {menu && <ContextMenu menu={menu} onClose={() => setMenu(null)} />}
       {adding !== null && s.tabs.some((tab) => tab.id === adding) && (
         <AddSessionDialog
-          groups={groups}
+          // 오케스트레이션의 세션은 다른 탭에 더하지 않는다 (지휘·리뷰어는 그 묶음의 머리 탭에만)
+          groups={groups?.filter((g) => !g.orchestration) ?? null}
           writers={paneIds(s.tabs.find((tab) => tab.id === adding)!.layout).flatMap((p) => (s.sessions[p] && isWriter(s.sessions[p]) ? [s.sessions[p].name] : []))}
           tabName={((tab) => tab?.worktree ?? tab?.instance ?? "origin")(s.tabs.find((tab) => tab.id === adding))}
           onAdd={(session) => dispatch({ type: "addSession", tab: adding, session })}
           onNewGroup={() => openGroupRef.current(group)}
           onClose={() => setAdding(null)}
         />
+      )}
+      {orchClosing && (
+        <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && setOrchClosing(null)}>
+          <div
+            className="modal"
+            data-dialog="orch-close"
+            tabIndex={-1}
+            ref={(el) => el?.focus()}
+            onKeyDown={(e) => e.key === "Escape" && setOrchClosing(null)}
+          >
+            <div className="modal-title">{t("orch.closeTitle")}</div>
+            <div className="modal-hint">{t("orch.closeBody", { n: s.tabs.filter((tab) => tab.parent === orchClosing.orchId).length })}</div>
+            <ul className="orch-close-list">
+              {s.tabs
+                .filter((tab) => tab.parent === orchClosing.orchId)
+                .map((tab) => (
+                  <li key={tab.id}>{titleOf(tab, s.tabs.indexOf(tab))}</li>
+                ))}
+            </ul>
+            <div className="modal-actions">
+              <button type="button" className="secondary" data-action="orch-cancel" onClick={() => setOrchClosing(null)}>
+                {t("common.cancel")}
+              </button>
+              <button type="button" className="secondary" data-action="orch-detach" onClick={() => void closeOrch(orchClosing, true)}>
+                {t("orch.detach")}
+              </button>
+              <button type="button" data-action="orch-close-all" onClick={() => void closeOrch(orchClosing, false)}>
+                {t("orch.closeAll")}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
       {ending?.worktree && (
         <EndGroupDialog
@@ -1554,6 +1874,14 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
           onClose={() => {
             setEnding(null);
             setCloseOnly(null);
+            // 오케스트레이션 끝내기: 끝냈으면 다음 하위 그룹, 끝내지 않고 닫았으면 멈춘다
+            const run = orchEnd.current;
+            if (!run) return;
+            if (!run.ended) return void (orchEnd.current = null);
+            const next = run.rest.shift();
+            run.ended = false;
+            if (next) setTimeout(() => setEnding(next));
+            else finishOrchEnd(run.orchId);
           }}
           onCloseTab={closeOnly ?? undefined}
           onStopping={() => tabsIn(ending.cwd).forEach((id) => stopping.current.add(runKey(id)))}
@@ -1563,7 +1891,10 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
             relaunchTabs(ids);
           }}
           // 끝났으면 그 폴더의 탭을 닫는다 (세션은 이미 끝났다)
-          onEnded={() => tabsIn(ending.cwd).forEach((id) => dispatch({ type: "closeTab", id }))}
+          onEnded={() => {
+            tabsIn(ending.cwd).forEach((id) => dispatch({ type: "closeTab", id }));
+            if (orchEnd.current) orchEnd.current.ended = true;
+          }}
         />
       )}
     </div>

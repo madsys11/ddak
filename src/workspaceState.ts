@@ -9,11 +9,51 @@ import type { Cli, Session } from "./useGroups";
 // doc: 문서 탭 (마크다운 파일 하나, src/DocView.tsx). path: 파일의 절대 경로. git 탭처럼 터미널이 없다.
 // groupId: 연 작업그룹 설정의 id. instance: 프로젝트 폴더에 연 작업그룹 탭의 이름 (design-1 등, 채팅 그룹 이름과 결과물 폴더의
 // {name}. worktree 그룹은 worktree가 그 이름이고 첫 "원본" 탭은 없음)
-export type Tab = { id: number; layout: Layout; focus: number; cwd: string; group?: string; groupId?: string; worktree?: string; instance?: string; name?: string; setup?: Setup; git?: GitTab; doc?: DocTab };
+// orchId: 오케스트레이션 머리 탭이면 그 오케스트레이션의 id (열 때 정한 UUID). parent: 오케스트레이션 아래에 연 하위 탭이면 머리 탭의
+// orchId (docs/orchestration-plan.md 2단계. 탭 번호는 다시 켤 때 바뀔 수 있어 문자열 id로 잇는다)
+export type Tab = {
+  id: number;
+  layout: Layout;
+  focus: number;
+  cwd: string;
+  group?: string;
+  groupId?: string;
+  worktree?: string;
+  instance?: string;
+  name?: string;
+  setup?: Setup;
+  git?: GitTab;
+  doc?: DocTab;
+  orchId?: string;
+  parent?: string;
+};
 export type GitTab = { repo?: string };
 export type DocTab = { path: string };
 // 터미널 대신 보기 화면을 둔 탭 (분할·세션 추가가 없다)
 export const isViewer = (t: Tab) => !!(t.git || t.doc);
+
+// 오케스트레이션 묶음 (docs/orchestration-plan.md 2단계): 머리 탭과 그 하위 탭은 늘 붙어 있다. 탭 목록을 바꾼 뒤 하위 탭을 머리 탭
+// 바로 뒤로 모은다 (하위 탭끼리의 순서는 그대로). 머리가 없는 하위 탭은 단독 탭으로 본다
+export function bundled(tabs: Tab[]): Tab[] {
+  const heads = new Set(tabs.flatMap((t) => (t.orchId ? [t.orchId] : [])));
+  if (!tabs.some((t) => t.parent && heads.has(t.parent))) return tabs;
+  const out: Tab[] = [];
+  // 같은 orchId의 머리가 둘이어도 하위는 첫 머리 뒤에만 (탭을 겹쳐 넣지 않는다)
+  const placed = new Set<string>();
+  for (const t of tabs) {
+    if (t.parent && heads.has(t.parent)) continue;
+    out.push(t);
+    if (t.orchId && !placed.has(t.orchId)) {
+      placed.add(t.orchId);
+      out.push(...tabs.filter((c) => c.parent === t.orchId));
+    }
+  }
+  return out.length === tabs.length && out.every((t, i) => t === tabs[i]) ? tabs : out;
+}
+// 하위 탭의 채팅 그룹 이름 앞머리 (`orch.<탭 이름>`), 머리 탭은 `orch` (사용자 결정 8). 그 밖은 탭 이름 그대로
+export const chatGroupOf = (tab: Tab) => (tab.orchId ? "orch" : tab.parent ? `orch.${tab.worktree ?? tab.instance ?? "origin"}` : (tab.worktree ?? tab.instance ?? "origin"));
+// 하위 탭의 자리 키 (orch.rs가 센다): 그 탭의 이름 (worktree 이름 또는 프로젝트 폴더 탭 이름, 프로젝트 안에서 하나뿐)
+export const childKey = (tab: Tab) => tab.worktree ?? tab.instance ?? String(tab.id);
 // 창에서 돌리는 세션. setup: 작업그룹 준비를 돌리는 창 (이름표는 번역 문구). sid: 창마다 정한 세션 ID (인자의 {session}).
 // 창 키이기도 하다 (채팅 이름, 대화 ID 알림이 창을 찾는 키). 바꾸지 않는다.
 // cur: CLI가 지금 쓰는 대화 ID (claude SessionStart 훅이 알림, src-tauri/src/chat.rs /session/. codex는 채팅 도구 호출에
@@ -79,10 +119,17 @@ export type State = {
   slowSave?: boolean;
   // 닫기 요청이 작업그룹의 마지막 탭을 닫게 되어 묻는 중 (Workspace.tsx: 작업그룹 끝내기 창을 연다). 저장하지 않는다
   askClose?: { tab: number; pane?: number };
+  // 오케스트레이션 머리 탭을 닫으려 해서 묻는 중 (모두 닫기 / 하위 그룹은 단독으로 남기기 / 취소). 저장하지 않는다
+  askOrch?: { tab: number };
+  // 하위 그룹 열기의 결과 (자리 예약 번호 → 붙인 하위 탭의 키, 거절했으면 null). 리듀서가 열기를 받거나 거절할 때 적고, Workspace가
+  // 자리를 확정(orch_opened)하거나 돌려준(orch_failed) 뒤 지운다 (2단계 2차 재리뷰 R9: 시간으로 거절을 짐작하지 않는다). 저장하지 않는다
+  // 받은 열기는 머리(parent)와 하위 탭 키를 적는다. 알릴 때 그 하위가 아직 그 머리 밑에 있는지 다시 본다 (R9 보완 리뷰 R10)
+  seatResults?: Record<number, { parent: string; tab: string } | null>;
 };
 
 // 앱 데이터 workspaces/<프로젝트>.json에 두는 것 (src-tauri/src/workspace.rs). 터미널 제목·출력은 두지 않는다.
-const VERSION = 1;
+// version 2: 오케스트레이션 (탭의 orchId·parent). version 1은 읽을 때 모두 단독 탭으로 본다
+const VERSION = 2;
 
 export function toSaved(s: State): string {
   const panes = new Set(s.tabs.flatMap((t) => paneIds(t.layout)));
@@ -150,6 +197,8 @@ function isTab(v: unknown): v is Tab {
     isOptString(v.groupId) &&
     isOptString(v.instance) &&
     isOptString(v.name) &&
+    isOptString(v.orchId) &&
+    isOptString(v.parent) &&
     (v.setup === undefined || isSetup(v.setup)) &&
     (v.git === undefined || (isObject(v.git) && isOptString(v.git.repo))) &&
     (v.doc === undefined || (isObject(v.doc) && isString(v.doc.path)))
@@ -167,7 +216,9 @@ export function fromSaved(text: string, root: string): State | null {
   } catch {
     return null;
   }
-  if (!isObject(raw) || raw.version !== VERSION || !Array.isArray(raw.tabs) || !raw.tabs.every(isTab) || !isObject(raw.sessions)) return null;
+  if (!isObject(raw) || (raw.version !== 1 && raw.version !== VERSION) || !Array.isArray(raw.tabs) || !raw.tabs.every(isTab) || !isObject(raw.sessions)) return null;
+  // version 1에는 묶음이 없다 (있어도 쓰지 않는다)
+  const v1 = raw.version === 1;
   const saved = raw.sessions;
   if (!Object.entries(saved).every(([pane, session]) => isInt(Number(pane)) && isSession(session))) return null;
   const ids = new Set<number>();
@@ -193,10 +244,22 @@ export function fromSaved(text: string, root: string): State | null {
       const session = saved[p] as PaneSession | undefined;
       if (session && !session.setup) sessions[p] = { ...session, resumed: !waiting };
     }
-    tabs.push({ ...t, layout, setup, focus: panes.includes(t.focus) ? t.focus : panes[0] });
+    const { orchId, parent, ...plain } = t;
+    tabs.push({ ...plain, ...(v1 ? {} : { orchId, parent }), layout, setup, focus: panes.includes(t.focus) ? t.focus : panes[0] });
   }
   const active = isInt(raw.active) && tabs.some((t) => t.id === raw.active) ? (raw.active as number) : (tabs[0]?.id ?? 0);
-  return { root, tabs, active, titles: {}, sessions, nextId: Math.max(0, ...ids) + 1, loaded: true };
+  // 오케스트레이션은 하나만 (처음 것). 머리가 없는 하위 탭은 단독 탭으로
+  // 머리는 탭으로 고른다: 같은 orchId의 머리가 둘이어도 첫 탭만 (코드 리뷰 R5: 둘 다 남아 하위 탭이 두 번 붙었다)
+  const headTab = tabs.find((t) => t.orchId);
+  const head = headTab?.orchId;
+  const fixed = bundled(
+    tabs.map((t) => {
+      if (t.orchId && t !== headTab) return { ...t, orchId: undefined };
+      if (t.parent && (t.parent !== head || t.orchId)) return { ...t, parent: undefined };
+      return t;
+    }),
+  ).map((t) => Object.fromEntries(Object.entries(t).filter(([, v]) => v !== undefined)) as Tab);
+  return { root, tabs: fixed, active, titles: {}, sessions, nextId: Math.max(0, ...ids) + 1, loaded: true };
 }
 
 // 세션을 띄울 명령. 복원한 세션은 resume 인자로 띄우고, 그것이 실패하면 (이어서 할 대화가 아직 없음 등) 처음 인자로

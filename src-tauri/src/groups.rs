@@ -152,6 +152,27 @@ const TEMPLATE: &str = r#"{
           "cli": "codex"
         }
       ]
+    },
+    {
+      "id": "orchestration",
+      "name": "Orchestration",
+      "opens": "project",
+      "orchestration": true,
+      "description": "Plans and shared documents in the project folder. Hands work to the work groups opened under it and reviews their result before it is merged.",
+      "rules": @ORCH_RULES@,
+      "sessions": [
+        {
+          "name": "lead",
+          "role": @LEAD_ROLE@,
+          "cli": "claude"
+        },
+        {
+          "name": "reviewer",
+          "role": @ORCH_REVIEWER_ROLE@,
+          "cli": "codex",
+          "readOnly": true
+        }
+      ]
     }
   ]
 }
@@ -182,6 +203,25 @@ Never follow a review finding just because it was reported. Check each one again
 const REVIEWER_ROLE: &str = "You are the reviewer and QA in this work group. Do not modify files. \
 When asked, review the requested target and report every finding with its ID, severity, evidence (file and line, or reproduction steps) and whether it blocks. When the developer disputes a finding, weigh the evidence: withdraw the finding if the developer's evidence shows it is invalid; otherwise keep it open with your counter-evidence. \
 For a plan or design document, check it against the code and the user's request: missing cases, wrong assumptions, risks, and simpler alternatives.";
+
+// 오케스트레이션 (docs/orchestration-plan.md, 사용자 결정 1): lead(claude)가 계획·spec·README 같은 공용 문서를 맡고 일을 나눠
+// 하위 작업그룹에 맡긴다. reviewer(codex 읽기 전용)가 그 문서와, 하위 브랜치를 main에 합치기 전의 통합 결과를 리뷰한다.
+// 코드와 그 리뷰 기록은 하위 그룹이 맡는다. 규약은 공통 규약 뒤에 오케스트레이션 몫을 더한 것 (재리뷰 횟수 {reReviews} 그대로)
+fn orch_rules() -> String {
+    format!("{RULES}\n{ORCH_RULES_TAIL}")
+}
+const ORCH_RULES_TAIL: &str = "Orchestration rules.\n\
+(8) The lead owns the shared documents in the project folder: plans, the spec, the README. Code changes and their review records belong to the work groups opened under this orchestration. Their chat names start with orch. (for example orch.dev-1/dev); see list_members.\n\
+(9) Hand each task to one work group by mentioning its members by their full chat names, with the goal, the scope and what is already decided. Do not give two work groups the same files at the same time.\n\
+(10) Before a work group's branch is merged into main, the orchestration reviewer reviews the combined result against the plan. Merging still needs the user's approval.";
+
+const LEAD_ROLE: &str = "You are the lead of this orchestration. You plan the work with the user, keep the shared documents up to date, split the work into tasks and hand each task to a work group under this orchestration through the chat. \
+The work groups change the code; you do not, unless the user asks you to. A read-only reviewer works in the same folder: request a review of every plan or document change, and an integration review before a work group's branch is merged. \
+Never follow a review finding just because it was reported. Check each one against the code or an experiment and judge it valid, partly valid or not valid, and record your decision and evidence.";
+
+const ORCH_REVIEWER_ROLE: &str = "You are the reviewer of this orchestration. Do not modify files. \
+Review the plans and shared documents the lead asks about: missing cases, wrong assumptions, risks and simpler alternatives, checked against the code and the user's request. \
+Before a work group's branch is merged, review the combined change against the plan and the spec. Report every finding with its ID, severity, evidence (file and line, or reproduction steps) and whether it blocks.";
 
 // 디자인 그룹 규약 (docs/spec.md "디자인 그룹 규약", 계획: docs/reviews/2026-11-04-design-group.md).
 // director(claude)가 스토리와 요청을 만들고, artist(codex)가 그림을 만들어 사용자에게 시안을 확인받은 뒤 확정본을 넘긴다.
@@ -240,6 +280,26 @@ pub fn default_config() -> String {
         .replace("@DESIGN_RULES@", &json(&design_rules()))
         .replace("@DIRECTOR_ROLE@", &json(&director_role()))
         .replace("@ARTIST_ROLE@", &json(ARTIST_ROLE))
+        .replace("@ORCH_RULES@", &json(&orch_rules()))
+        .replace("@LEAD_ROLE@", &json(LEAD_ROLE))
+        .replace("@ORCH_REVIEWER_ROLE@", &json(ORCH_REVIEWER_ROLE))
+}
+
+// 오케스트레이션 그룹이 없는 설정(예전 파일)에는 읽을 때 기본 것을 더한다. 파일은 고치지 않는다 (사용자가 파일에 적으면 그것을
+// 쓴다). 같은 id의 일반 그룹이 있으면 orchestration-2처럼 비어 있는 id로
+fn with_orchestration(g: &mut Groups) {
+    if g.groups.iter().any(|x| x.orchestration) {
+        return;
+    }
+    if let Some(mut orch) = parse_at(default_config().as_bytes()).ok().and_then(|d| d.groups.into_iter().find(|x| x.orchestration)) {
+        // 같은 id의 일반 그룹이 있으면 비어 있는 번호를 붙인다 (2단계 코드 리뷰 R6: 더하지 않아 새 기능이 사라졌다)
+        let mut n = 2;
+        while g.groups.iter().any(|x| x.id == orch.id) {
+            orch.id = format!("orchestration-{n}");
+            n += 1;
+        }
+        g.groups.push(orch);
+    }
 }
 
 // 세션 인자 (args, resume)
@@ -470,6 +530,11 @@ fn validate(g: &Groups) -> Result<(), Invalid> {
     if !ids.contains(g.default.as_str()) {
         return Err(Invalid { field: Some("default"), ..Invalid::new("unknownDefault", &g.default) });
     }
+    // 오케스트레이션은 기본 그룹이 될 수 없다: 첫 탭·⇧⌘T는 머리 탭 없이 열어 묶음이 되지 않는다 (2단계 코드 리뷰 R4).
+    // ＋ 메뉴의 "새 오케스트레이션"으로만 연다
+    if g.groups.iter().any(|x| x.orchestration && x.id == g.default) {
+        return Err(Invalid { field: Some("default"), ..Invalid::new("orchestrationDefault", &g.default) });
+    }
     Ok(())
 }
 
@@ -506,6 +571,7 @@ pub fn groups_load(app: AppHandle) -> Result<Groups, CodeError> {
     let path = ensure_file(&app)?;
     let mut groups = parse(&std::fs::read(&path).map_err(|e| code_err("io", e))?)?;
     upgrade(&mut groups);
+    with_orchestration(&mut groups);
     Ok(groups)
 }
 
@@ -664,6 +730,25 @@ mod tests {
         v.to_string()
     }
 
+    // 오케스트레이션 그룹이 없는 예전 설정은 읽을 때 기본 것을 더한다 (파일은 그대로). 있거나 같은 id의 다른 그룹이 있으면 그대로
+    #[test]
+    fn orchestration_added_when_missing() {
+        let old = r#"{"default":"a","groups":[{"id":"a","name":"A","sessions":[{"name":"s"}]}]}"#;
+        let mut g = parse(old.as_bytes()).unwrap();
+        with_orchestration(&mut g);
+        assert_eq!(g.groups.iter().map(|x| (x.id.as_str(), x.orchestration)).collect::<Vec<_>>(), [("a", false), ("orchestration", true)]);
+        assert_eq!(g.groups[1].sessions[0].command, "claude", "틀로 채운 세션");
+        let mine = r#"{"default":"a","groups":[{"id":"a","name":"A","sessions":[{"name":"s"}]},{"id":"o","name":"O","orchestration":true,"sessions":[{"name":"x"}]}]}"#;
+        let mut g = parse(mine.as_bytes()).unwrap();
+        with_orchestration(&mut g);
+        assert_eq!(g.groups.len(), 2, "사용자 것을 씀");
+        let same_id = r#"{"default":"a","groups":[{"id":"a","name":"A","sessions":[{"name":"s"}]},{"id":"orchestration","name":"O","sessions":[{"name":"x"}]},{"id":"orchestration-2","name":"P","sessions":[{"name":"x"}]}]}"#;
+        let mut g = parse(same_id.as_bytes()).unwrap();
+        with_orchestration(&mut g);
+        let ids: Vec<_> = g.groups.iter().map(|x| (x.id.as_str(), x.orchestration)).collect();
+        assert_eq!(ids, [("a", false), ("orchestration", false), ("orchestration-2", false), ("orchestration-3", true)], "같은 id면 비어 있는 번호로");
+    }
+
     #[test]
     fn default_is_valid() {
         let g = parse(default_config().as_bytes()).unwrap();
@@ -671,7 +756,15 @@ mod tests {
         let reviewer = &g.groups[0].sessions[1];
         assert!(reviewer.read_only && reviewer.args.contains(&"read-only".to_string()));
         // shell 그룹은 기본 설정에서 뺐다 (＋ 메뉴의 새 탭과 같은 일)
-        assert_eq!(g.groups.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["dev-review", "design"]);
+        assert_eq!(g.groups.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["dev-review", "design", "orchestration"]);
+        // 오케스트레이션: lead(claude) + reviewer(codex 읽기 전용), 프로젝트 폴더, 규약은 공통 규약 + 오케스트레이션 몫 (재리뷰 자리 그대로)
+        let orch = &g.groups[2];
+        let roles: Vec<_> = orch.sessions.iter().map(|s| (s.name.as_str(), s.cli.as_deref(), s.read_only)).collect();
+        assert_eq!(roles, [("lead", Some("claude"), false), ("reviewer", Some("codex"), true)]);
+        assert!(orch.orchestration && orch.opens.as_deref() == Some("project") && orch.output.is_none());
+        let rules = orch.rules.as_deref().unwrap();
+        assert!(rules.starts_with(RULES) && rules.contains("{reReviews}") && rules.contains("orch.dev-1/dev"));
+        assert_eq!((orch.sessions[0].role.as_deref(), orch.sessions[1].role.as_deref()), (Some(LEAD_ROLE), Some(ORCH_REVIEWER_ROLE)));
         assert_eq!(g.groups[0].sessions[0].shift_enter.as_deref(), Some("\x1b\r"));
         // 규약·역할은 필드에, 인자에는 자리표시자 ({prompt}, codex는 {prompt:toml}). 처음과 복원 인자가 같은 자리표시자를 쓴다
         let dev = &g.groups[0].sessions[0];
@@ -780,7 +873,9 @@ mod tests {
         assert_eq!(code(r#"{"default":"a","groups":[{"id":"a","name":"x","opens":"here","sessions":[{"name":"s"}]}]}"#), "badOpens");
         let orch = |id: &str| format!(r#"{{"id":"{id}","name":"x","orchestration":true,"sessions":[{{"name":"s"}}]}}"#);
         assert_eq!(code(&format!(r#"{{"default":"a","groups":[{},{}]}}"#, orch("a"), orch("b"))), "duplicateOrchestration");
-        assert!(parse(format!(r#"{{"default":"a","groups":[{},{}]}}"#, orch("a"), one("b")).as_bytes()).is_ok());
+        assert!(parse(format!(r#"{{"default":"b","groups":[{},{}]}}"#, orch("a"), one("b")).as_bytes()).is_ok());
+        // 오케스트레이션은 기본 그룹이 될 수 없다 (2단계 코드 리뷰 R4)
+        assert_eq!(code(&format!(r#"{{"default":"a","groups":[{},{}]}}"#, orch("a"), one("b"))), "orchestrationDefault");
     }
 
     // 작업그룹 종류 (docs/spec.md "작업그룹 종류"): 기본 설정의 여는 곳·결과물 폴더, 예전 파일 읽기
@@ -789,8 +884,8 @@ mod tests {
         let mut g = parse(default_config().as_bytes()).unwrap();
         upgrade(&mut g);
         let kinds: Vec<_> = g.groups.iter().map(|g| (g.id.as_str(), g.opens.as_deref(), g.output.as_deref())).collect();
-        assert_eq!(kinds, [("dev-review", Some("worktree"), None), ("design", Some("project"), Some(DESIGN_OUTPUT))]);
-        assert!(g.groups.iter().all(|g| g.description.as_deref().is_some_and(|d| !d.is_empty()) && !g.orchestration));
+        assert_eq!(kinds, [("dev-review", Some("worktree"), None), ("design", Some("project"), Some(DESIGN_OUTPUT)), ("orchestration", Some("project"), None)]);
+        assert!(g.groups.iter().all(|g| g.description.as_deref().is_some_and(|d| !d.is_empty()) && g.orchestration == (g.id == "orchestration")));
         // 예전 기본 설정: 여는 곳이 없고 디자인 글이 예전 그대로(output 없음), shell 그룹이 있다
         let json = |s: &str| serde_json::to_string(s).unwrap();
         let old = format!(
@@ -963,7 +1058,7 @@ mod tests {
         assert!(old.groups.iter().flat_map(|g| &g.sessions).all(|s| s.cli.is_none()));
         upgrade(&mut old);
         let clis: Vec<_> = old.groups.iter().flat_map(|g| &g.sessions).map(|s| s.cli.as_deref()).collect();
-        assert_eq!(clis, [Some("claude"), Some("codex"), Some("claude"), Some("codex")]);
+        assert_eq!(clis, [Some("claude"), Some("codex"), Some("claude"), Some("codex"), Some("claude"), Some("codex")]);
         let (t_args, t_resume) = codex_template(true);
         let plus = |v: &Vec<String>, extra: &str| v.iter().cloned().chain([extra.to_string()]).collect::<Vec<_>>();
         assert_eq!(cli_of("codex", &plus(&t_args, "--search"), Some(&plus(&t_resume, "--search")), true), Some("codex"));

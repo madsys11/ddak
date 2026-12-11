@@ -22,9 +22,16 @@ export const involved = (m: Filterable): string[] => [m.from, ...m.to, ...(m.ans
 
 export const isActive = (f: ChatFilter) => f.mine || f.group !== null;
 
+// 오케스트레이션 묶음 탭 (docs/orchestration-plan.md 2단계): `orch`(머리)와 `orch.`으로 시작하는 하위 그룹을 모두 보인다.
+// 참여자 이름에 쓰일 수 없는 값 (작업그룹 이름에 *가 없다)
+export const ORCH_BUNDLE = "orch*";
+const isOrch = (g: string | null) => g === "orch" || !!g?.startsWith("orch.");
+// 그 그룹이 필터의 그룹에 드는지
+export const inGroup = (g: string | null, chosen: string) => (chosen === ORCH_BUNDLE ? isOrch(g) : g === chosen);
+
 export function matches(m: Filterable, f: ChatFilter): boolean {
   if (f.mine && !m.to.includes(USER)) return false;
-  return f.group === null || involved(m).some((n) => groupOf(n) === f.group);
+  return f.group === null || involved(m).some((n) => inGroup(groupOf(n), f.group!));
 }
 
 // 고를 수 있는 작업그룹: 지금 참여자 + 받은 메시지(필터 전)에 관계된 참여자의 그룹, 이름순. 고른 그룹이 없어졌어도 남긴다
@@ -35,12 +42,15 @@ export function groupsIn(messages: Filterable[], members: string[], chosen: stri
     if (g !== null) groups.add(g);
   }
   if (chosen !== null) groups.add(chosen);
-  return [...groups].sort((a, b) => a.localeCompare(b));
+  // 오케스트레이션 그룹이 있으면 묶음 탭을 맨 앞에
+  const orch = [...groups].some(isOrch) || chosen === ORCH_BUNDLE;
+  groups.delete(ORCH_BUNDLE);
+  return [...(orch ? [ORCH_BUNDLE] : []), ...[...groups].sort((a, b) => a.localeCompare(b))];
 }
 
 // 입력란 위 참여자 칩: 작업그룹 탭을 골랐으면 그 그룹 세션만 (사용자 빼고). 전체면 모두
 export function chipMembers(members: string[], group: string | null): string[] {
-  return members.filter((m) => m !== USER && (group === null || groupOf(m) === group));
+  return members.filter((m) => m !== USER && (group === null || inGroup(groupOf(m), group)));
 }
 
 // "모두" 칩이 넣을 멘션 (앞의 @ 빼고. 칩 목록 chips 기준). 전체 탭은 @all, 그룹 탭은 @all이 다른 그룹까지 깨우므로

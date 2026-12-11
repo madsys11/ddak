@@ -1,5 +1,5 @@
 import type { MessageKey } from "./i18n";
-import { isActive, type ChatFilter } from "./chatFilter";
+import { ORCH_BUNDLE, isActive, type ChatFilter } from "./chatFilter";
 
 type T = (key: MessageKey, vars?: Record<string, string | number>) => string;
 
@@ -20,7 +20,7 @@ export function ChatFilterBar({ filter, groups, hidden, hiddenToMe, t, onChange 
       data-action="chat-filter-group"
       data-group={group ?? ""}
       aria-pressed={filter.group === group}
-      title={group === null ? undefined : t("chat.filterGroupHint", { group })}
+      title={group === null ? undefined : group === ORCH_BUNDLE ? t("chat.filterOrchHint") : t("chat.filterGroupHint", { group })}
       onClick={() => onChange({ ...filter, group })}
     >
       {label}
@@ -30,7 +30,7 @@ export function ChatFilterBar({ filter, groups, hidden, hiddenToMe, t, onChange 
     <div className="chat-filter">
       <div className="chat-filter-tabs">
         {tab(null, t("chat.filterAllGroups"))}
-        {groups.map((g) => tab(g, g))}
+        {groups.map((g) => tab(g, g === ORCH_BUNDLE ? t("chat.filterOrch") : g))}
       </div>
       <button className={`chat-filter-mine${filter.mine ? " on" : ""}`} data-action="chat-filter-mine" aria-pressed={filter.mine} title={t("chat.filterMineHint")} onClick={() => onChange({ ...filter, mine: !filter.mine })}>
         {t("chat.filterMine")}

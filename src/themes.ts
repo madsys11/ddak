@@ -26,6 +26,8 @@ const dark: Theme = {
     "--error": "#F85149",
     "--accent": "#0078D4",
     "--accent-dim": "#0078D466",
+    // 오케스트레이션 묶음 탭의 줄 (Workspace.tsx)
+    "--orch": "#A371F7",
     "--button-bg": "#313131",
     "--button-fg": "#CCCCCC",
     "--button-border": "#3C3C3C",
@@ -105,6 +107,8 @@ const light: Theme = {
     "--error": "#A1260D", // errorForeground의 VS Code 라이트 기본값. Light Modern의 #F85149는 작은 글자 대비 3.2:1
     "--accent": "#005FB8",
     "--accent-dim": "#005FB866",
+    // 오케스트레이션 묶음 탭의 줄 (Workspace.tsx)
+    "--orch": "#8250DF",
     // 다크처럼 색을 채우지 않은 버튼 (button.secondary*)
     "--button-bg": "#E5E5E5",
     "--button-fg": "#3B3B3B",
@@ -180,6 +184,8 @@ const solarizedLight: Theme = {
     "--error": "#B02825", // #DC322F는 바탕 위 작은 글자 대비 4.5:1 미만이라 진하게
     "--accent": "#B49471",
     "--accent-dim": "#B4947188",
+    // 오케스트레이션 묶음 탭의 줄 (Workspace.tsx)
+    "--orch": "#6C71C4",
     "--button-bg": "#AC9D57",
     "--button-fg": "#FFFFFF",
     "--button-border": "#AC9D57",

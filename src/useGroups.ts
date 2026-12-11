@@ -52,7 +52,9 @@ export function opensMany(group: Group): boolean {
 }
 
 // 골라 열 수 있는 작업그룹: 기본 그룹이 먼저, 나머지는 설정 순서 (프로젝트 추가 때 그룹 고르기, 탭 바 메뉴, 탭 없을 때 화면)
-export const groupChoices = (group: Group | null, groups: Group[] | null) => [...(group ? [group] : []), ...(groups ?? []).filter((g) => g.id !== group?.id)];
+// 오케스트레이션 그룹은 빼고 (＋ 메뉴의 "새 오케스트레이션"으로만 연다, docs/orchestration-plan.md 2단계)
+export const groupChoices = (group: Group | null, groups: Group[] | null) =>
+  [...(group ? [group] : []), ...(groups ?? []).filter((g) => g.id !== group?.id)].filter((g) => !g.orchestration);
 
 // 설정 파일을 고치면 다시 읽는다. 고친 내용이 잘못됐으면 오류를 보여 주고 마지막으로 읽은 올바른 설정을 계속 쓴다
 // (편집 중 잠깐 깨진 상태 때문에 쓰던 설정이 사라지지 않게).

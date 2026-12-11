@@ -28,7 +28,7 @@ import mobileCss from "./mobile/mobile.css?raw";
 import { MessageView, ReadMark, readTarget } from "./mobile/sync";
 import { changeKey, confirmed, keyProblem, plan as pushPlan, reconcile, removeComputer } from "./mobile/push";
 import { Chat, ComputerList, KeyProblem, ProjectList, Settings as PhoneSettingsView, DEFAULT_WAKE_LIMIT as PHONE_WAKE_LIMIT } from "./mobile/MobileApp";
-import { DEFAULT_LIMITS, currentLimits, devResetLimits, fillRules, saveLimits } from "./limits";
+import { DEFAULT_LIMITS, type Limits, currentLimits, devResetLimits, fillRules, saveLimits } from "./limits";
 import { DESIGN_RULES_HEAD, fixedRuleGroups } from "./LimitsDialog";
 import { promptOf } from "./useGroups";
 import { ArgsError, joinArgs, splitArgs } from "./GroupsDialog";
@@ -38,9 +38,9 @@ import { DEFAULT_SETTINGS as DEFAULT_PHONE_SETTINGS, parseSettings as parsePhone
 import { API_VERSION as PHONE_API, ApiError as PhoneApiError, api as phoneApi } from "./mobile/api";
 import type { Info, PushInfo } from "./mobile/api";
 import { en } from "./i18n/en";
-import { type PaneSession, commandOf, followSession, fromSaved, markLine, newPaneSession, restartReleasedBy, switchedSession, withModel } from "./workspaceState";
+import { type PaneSession, type Tab, bundled, chatGroupOf, commandOf, followSession, fromSaved, markLine, newPaneSession, restartReleasedBy, switchedSession, toSaved, withModel } from "./workspaceState";
 import { screenPixelRatio, setZoomFactor } from "./zoom";
-import { involved as chatInvolved, NO_FILTER, applyFilter, chipMembers, everyoneMention, groupOf, groupsIn, loadFilter, saveFilter } from "./chatFilter";
+import { ORCH_BUNDLE, involved as chatInvolved, NO_FILTER, applyFilter, chipMembers, everyoneMention, groupOf, groupsIn, loadFilter, saveFilter } from "./chatFilter";
 import { ChatText } from "./ChatText";
 import { RESET_DONE_MS } from "./ResetLimitsButton";
 import { splitUrls } from "./urls";
@@ -4369,7 +4369,7 @@ async function testLimitsUnit() {
 // 앱을 켤 때 협업 제한을 읽은 뒤에 Workspace를 연다 (처음 만드는 세션이 기본 횟수로 만들어지지 않게). 자체 테스트는 앱 데이터에
 // reReviews 3을 넣고 띄운다 (scripts/selftest.sh main)
 async function testLimitsStartup() {
-  const saved = await invoke<{ wakeLimit: number; reReviews: number }>("limits_get");
+  const saved = await invoke<Limits>("limits_get");
   check(
     "협업 제한: 저장한 재리뷰 횟수를 읽은 뒤에 첫 Workspace를 엶",
     saved.reReviews === 3 && devHooks.limitsAtFirstWorkspace === 3 && currentLimits().reReviews === 3,
@@ -4381,7 +4381,7 @@ async function testLimitsStartup() {
 // 대화 제한이 바뀌면 모든 작업그룹을 재개하고 (멈춤이 풀림), 재리뷰 횟수만 바꾸면 셈은 그대로. 메뉴: 맥은 실제 메뉴를 누르고, Windows는
 // clickMenu가 없어 항목이 있는지 본 뒤 메뉴 이벤트로 연다 (창 시험이지 메뉴 연결 시험이 아니다. 리뷰 R1)
 async function testLimitsDialog(root: string) {
-  const before = await invoke<{ wakeLimit: number; reReviews: number }>("limits_get");
+  const before = await invoke<Limits>("limits_get");
   const menuItems = await invoke<string[]>("selftest_menu");
   const item = menuItems.find((x) => x.endsWith("/Collaboration Limits…"));
   const dialog = () => document.querySelector<HTMLFormElement>("[data-dialog=limits]");
@@ -4405,13 +4405,15 @@ async function testLimitsDialog(root: string) {
     await open();
     setField("wake", "0");
     setField("reReviews", "9");
+    setField("maxChildren", "0");
     await sleep(50);
-    const blocked = save().disabled && !!dialog()!.querySelector("[data-invalid=wake]") && !!dialog()!.querySelector("[data-invalid=reReviews]");
+    const blocked =
+      save().disabled && !!dialog()!.querySelector("[data-invalid=wake]") && !!dialog()!.querySelector("[data-invalid=reReviews]") && !!dialog()!.querySelector("[data-invalid=maxChildren]");
     setField("wake", "4");
     setField("reReviews", "3");
     dialog()!.querySelector<HTMLButtonElement>("button[type=button]")!.click();
     await waitFor("취소", () => !dialog(), 2000).catch(() => null);
-    const afterCancel = await invoke<{ wakeLimit: number; reReviews: number }>("limits_get");
+    const afterCancel = await invoke<Limits>("limits_get");
     check("협업 제한: 범위 밖은 저장 못 함, 취소하면 그대로", blocked && JSON.stringify(afterCancel) === JSON.stringify(before), `${blocked} ${JSON.stringify(afterCancel)}`);
 
     // 지금 제한으로 lim 그룹을 멈춘다
@@ -4423,10 +4425,11 @@ async function testLimitsDialog(root: string) {
     await open();
     setField("wake", "4");
     setField("reReviews", "3");
+    setField("maxChildren", "6");
     await sleep(50);
     save().click();
     await waitFor("저장", () => !dialog(), 3000).catch(() => null);
-    const saved = await invoke<{ wakeLimit: number; reReviews: number }>("limits_get");
+    const saved = await invoke<Limits>("limits_get");
     await waitFor("지금 값", () => currentLimits().wakeLimit === 4, 2000).catch(() => null);
     const resumed = !(await paused()).includes("lim");
     const sidebarResumed = await waitFor("사이드바 재개됨", () => projectRow(root)?.dataset.status !== "paused", 3000).then(() => true, () => false);
@@ -4434,7 +4437,7 @@ async function testLimitsDialog(root: string) {
     const prompt = promptOf({ id: "g", name: "G", rules: "at most {reReviews} re-reviews", sessions: [] }, { name: "s", command: "", args: [], resume: null, readOnly: false, shiftEnter: null });
     check(
       "협업 제한: 저장하면 파일과 지금 값이 바뀌고, 대화 제한이 바뀌면 멈춘 작업그룹을 재개, 새 세션 규약에 새 횟수",
-      pausedBefore && saved.wakeLimit === 4 && saved.reReviews === 3 && resumed && currentLimits().reReviews === 3 && prompt === "at most 3 re-reviews",
+      pausedBefore && saved.wakeLimit === 4 && saved.reReviews === 3 && saved.maxChildren === 6 && resumed && currentLimits().reReviews === 3 && currentLimits().maxChildren === 6 && prompt === "at most 3 re-reviews",
       `${pausedBefore} ${JSON.stringify(saved)} resumed=${resumed} now=${JSON.stringify(currentLimits())} ${prompt}`,
     );
 
@@ -4451,16 +4454,16 @@ async function testLimitsDialog(root: string) {
     await reloading;
     devHooks.limitsGetDelay = undefined;
     await waitFor("읽은 값", () => !dialog()!.querySelector("[data-loading]"), 3000).catch(() => null);
-    const shown = [field("wake").value, field("reReviews").value].join("/");
+    const shown = [field("wake").value, field("reReviews").value, field("maxChildren").value].join("/");
     setField("reReviews", "1");
     await sleep(50);
     save().click();
     await waitFor("저장", () => !dialog(), 3000).catch(() => null);
-    const kept = await invoke<{ wakeLimit: number; reReviews: number }>("limits_get");
+    const kept = await invoke<Limits>("limits_get");
     const still = (await paused()).includes("lim");
     check(
       "협업 제한: 저장한 값을 읽기 전에 연 창은 고치거나 저장하지 못하고, 읽으면 저장한 값. 재리뷰만 바꾸면 대화 제한·셈은 그대로",
-      pausedAt4 && whileLoading && shown === "4/3" && kept.wakeLimit === 4 && kept.reReviews === 1 && still,
+      pausedAt4 && whileLoading && shown === "4/3/6" && kept.wakeLimit === 4 && kept.reReviews === 1 && kept.maxChildren === 6 && still,
       `${pausedAt4} loading=${whileLoading} shown=${shown} ${JSON.stringify(kept)} still=${still}`,
     );
   } finally {
@@ -5212,7 +5215,7 @@ async function testGroupPick(root: string, first: Terminal) {
     await removePicked();
 
     await write(TEST_GROUPS.replace(/]}$/, `,{"id":"duo","name":"Duo","opens":"project","output":"o/{name}","rules":"Duo {output}","sessions":[{"name":"a"},{"name":"b"}]}]}`));
-    await waitFor("그룹 둘", () => devHooks.groups?.groups.length === 2, 3000);
+    await waitFor("그룹 둘", () => userGroups() === 2, 3000);
     // 취소하면 추가하지 않는다. 기본 그룹이 먼저이고 포커스가 있다 (Enter면 지금과 같다)
     clickAdd();
     await waitFor("그룹 고르기 창", dialog, 3000);
@@ -5247,7 +5250,9 @@ async function testGroupPick(root: string, first: Terminal) {
     const notes = [...document.querySelectorAll(".context-menu .context-item")].map((el) => `${el.querySelector(".context-label")?.textContent}:${el.querySelector(".context-note")?.textContent ?? ""}:${el.querySelector(".context-hint")?.textContent ?? ""}`);
     check(
       "그룹 열기: ＋ 메뉴는 새 탭, 머리글 아래 기본 그룹 먼저, 여는 곳과 단축키",
-      menuLabels().join(",") === "New Tab (Shell),-,[Work groups],Test,Duo" && notes.join("|") === "New Tab (Shell)::⌘T|Test:new worktree:⇧⌘T|Duo:project folder:",
+      // (설정에 없어도 앱이 기본 오케스트레이션을 더해 "새 오케스트레이션"이 새 탭 다음에 있다)
+      menuLabels().join(",") === "New Tab (Shell),New Orchestration,-,[Work groups],Test,Duo" &&
+        notes.join("|") === "New Tab (Shell)::⌘T|New Orchestration:project folder:|Test:new worktree:⇧⌘T|Duo:project folder:",
       `${menuLabels().join(",")} ${notes.join("|")}`,
     );
     await pickMenu("Duo");
@@ -5286,7 +5291,7 @@ async function testGroupPick(root: string, first: Terminal) {
     devHooks.workspaceLoad = undefined;
     devHooks.confirm = realConfirm;
     await write(TEST_GROUPS);
-    await waitFor("테스트 설정 복귀", () => devHooks.groups?.groups.length === 1, 3000);
+    await waitFor("테스트 설정 복귀", () => userGroups() === 1, 3000);
   }
 }
 
@@ -5517,7 +5522,7 @@ async function testGroupsDialog() {
       devHooks.confirm = realConfirm;
     }
     await put(JSON.parse(TEST_GROUPS));
-    await waitFor("설정 되돌림", () => devHooks.groups?.groups.length === 1, 3000).catch(() => null);
+    await waitFor("설정 되돌림", () => userGroups() === 1, 3000).catch(() => null);
   }
 }
 
@@ -6045,6 +6050,348 @@ async function testPageReload(root: string, first: Terminal) {
   );
 }
 
+// 오케스트레이션 묶음 (docs/orchestration-plan.md 2단계): 열기와 하나뿐, 묶음 ＋로 하위 그룹(프로젝트 폴더·worktree) 열기, 채팅 이름,
+// 한도, 머리 탭 닫기의 세 선택(취소·단독으로 남기기와 이름 바뀜·모두 닫기), 묶음 정렬·저장 형식·필터 (단위)
+async function testOrchestration(root: string, first: Terminal) {
+  // 단위: 묶음 정렬
+  const tab = (id: number, extra: Partial<Tab> = {}): Tab => ({ id, layout: { pane: id * 10 }, focus: id * 10, cwd: root, ...extra });
+  const ids = (tabs: Tab[]) => tabs.map((x) => x.id).join(",");
+  const H = tab(1, { orchId: "O" });
+  const [c1, c2, x] = [tab(2, { parent: "O" }), tab(3, { parent: "O" }), tab(4)];
+  const orphan = tab(5, { parent: "Z" });
+  check(
+    "오케스트레이션: 묶음 정렬 (하위는 머리 바로 뒤, 사이에 든 탭은 묶음 뒤로, 머리를 옮기면 묶음째, 머리 없는 하위는 그대로)",
+    ids(bundled([x, c1, H, c2])) === "4,1,2,3" && ids(bundled([H, x, c1, c2])) === "1,2,3,4" && ids(bundled([c2, x, H, c1])) === "4,1,3,2" && ids(bundled([orphan, x])) === "5,4",
+    [bundled([x, c1, H, c2]), bundled([H, x, c1, c2]), bundled([c2, x, H, c1])].map(ids).join(" | "),
+  );
+  check(
+    "오케스트레이션: 채팅 그룹 이름 (머리 orch, 하위 orch.<탭 이름>, 그 밖은 그대로)",
+    chatGroupOf(H) === "orch" && chatGroupOf(tab(2, { parent: "O", instance: "pg-1" })) === "orch.pg-1" && chatGroupOf(tab(3, { parent: "O", worktree: "wt-1" })) === "orch.wt-1" && chatGroupOf(tab(4, { worktree: "wt-2" })) === "wt-2",
+  );
+  // 저장 형식: version 2로 저장하고 되살리면 묶음 그대로. version 1은 단독 탭으로, 머리가 둘이면 처음 것만, 머리 없는 하위는 단독
+  const state = { root, tabs: [H, c1, x], active: 1, titles: {}, sessions: {}, nextId: 50, loaded: true };
+  const round = fromSaved(toSaved(state), root);
+  const v1 = fromSaved(JSON.stringify({ version: 1, active: 1, tabs: [H, c1], sessions: {} }), root);
+  const twoHeads = fromSaved(JSON.stringify({ version: 2, active: 1, tabs: [H, tab(6, { orchId: "P" }), tab(7, { parent: "P" }), c1], sessions: {} }), root);
+  // 같은 orchId의 머리 둘 (코드 리뷰 R5): 첫 머리만 남고 하위는 한 번만
+  const sameId = fromSaved(JSON.stringify({ version: 2, active: 10, tabs: [tab(10, { orchId: "O" }), tab(20, { orchId: "O" }), tab(30, { parent: "O" })], sessions: {} }), root);
+  check(
+    "오케스트레이션: 저장 형식 2는 묶음을 되살림, 1은 모두 단독, 머리가 둘이면 처음 것만·나머지 하위는 단독",
+    JSON.parse(toSaved(state)).version === 2 &&
+      round?.tabs.map((t) => `${t.id}:${t.orchId ?? ""}:${t.parent ?? ""}`).join(",") === "1:O:,2::O,4::" &&
+      !!v1 && v1.tabs.every((t) => !t.orchId && !t.parent) &&
+      twoHeads?.tabs.map((t) => `${t.id}:${t.orchId ?? ""}:${t.parent ?? ""}`).join(",") === "1:O:,2::O,6::,7::" &&
+      sameId?.tabs.map((t) => `${t.id}:${t.orchId ?? ""}:${t.parent ?? ""}`).join(",") === "10:O:,30::O,20::",
+    JSON.stringify([round?.tabs.map((t) => [t.id, t.orchId, t.parent]), twoHeads?.tabs.map((t) => [t.id, t.orchId, t.parent])]),
+  );
+  // 필터: 묶음 탭은 orch와 orch.…을 모두. 맨 앞에
+  const msgs = [
+    { from: "orch/lead", to: ["orch.pg-1/s"] },
+    { from: "pg-2/s", to: ["user"] },
+    { from: "orchard/x", to: [] },
+  ];
+  const groups = groupsIn(msgs, ["orch/reviewer"]);
+  const shown = applyFilter(msgs, { mine: false, group: ORCH_BUNDLE }).shown.length;
+  const chips = chipMembers(["user", "orch/lead", "orch.pg-1/s", "pg-2/s", "orchard/x"], ORCH_BUNDLE);
+  check(
+    "오케스트레이션: 채팅 필터의 묶음 탭 (맨 앞, orch·orch.… 메시지와 칩, orchard는 아님)",
+    groups[0] === ORCH_BUNDLE && groups.includes("orch") && shown === 1 && chips.join(",") === "orch/lead,orch.pg-1/s",
+    `${groups.join(",")} ${shown} ${chips.join(",")}`,
+  );
+
+  const file = await groupsFile();
+  const cat = (name: string) => `{"name":"${name}","command":"cat"}`;
+  const content = TEST_GROUPS.replace(
+    /]}$/,
+    `,{"id":"pg","name":"PG","opens":"project","sessions":[${cat("s")}]},{"id":"once","name":"ONCE","opens":"project","rules":"x","sessions":[${cat("o")}]},{"id":"wt","name":"WT","sessions":[${cat("w")}]},{"id":"orchestration","name":"Orch","opens":"project","orchestration":true,"sessions":[${cat("lead")},${cat("reviewer")}]}]}`,
+  );
+  const ws = () => document.querySelector<HTMLElement>(`.project-workspace[data-project="${CSS.escape(root)}"]`)!;
+  const menuItem = (id: string) => document.querySelector<HTMLElement>(`.context-menu [data-menu="${id}"]`);
+  const closeMenu = async () => {
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await sleep(100);
+  };
+  const tabEls = () => [...ws().querySelectorAll<HTMLElement>(".tab")];
+  const tabNamed = (name: string) => tabEls().find((el) => el.querySelector(".tab-title")?.textContent === name);
+  const head = () => ws().querySelector<HTMLElement>(".tab[data-orch=head]");
+  const members = () => invoke<string[]>("chat_members", { project: root });
+  const hasMembers = (names: string[]) => waitAsync(names.join(","), async () => ((m) => names.every((n) => m.includes(n)) && m)(await members()), 8000).catch(() => null);
+  const openAdd = async () => {
+    ws().querySelector<HTMLElement>("[data-action=orch-add]")?.click();
+    return waitFor("묶음 메뉴", () => document.querySelector<HTMLElement>(".context-menu .context-header"), 3000).catch(() => null);
+  };
+  const before = currentLimits();
+  const wtDir = `${root}/.orch-wt`;
+  const orchOther = root.replace(/\/proj$/, "/orchother");
+  const confirmBefore = devHooks.confirm;
+  // 탭을 닫는다. worktree의 마지막 탭이면 작업그룹 끝내기 창이 뜨므로 "탭만 닫기"
+  const closeLeft = async (names: string[]) => {
+    for (const name of names) {
+      tabNamed(name)?.querySelector<HTMLElement>(".tab-close")?.click();
+      const only = await waitFor("탭만 닫기", () => document.querySelector<HTMLElement>("[data-action=close-tab-only]"), 1000).catch(() => null);
+      only?.click();
+      await waitFor(`${name} 닫힘`, () => !tabNamed(name), 3000).catch(() => null);
+    }
+  };
+  try {
+    await run(first, `mkdir -p "${wtDir}"; : > "${file}.part"`);
+    for (let i = 0; i < content.length; i += 500) await run(first, `printf '%s' '${content.slice(i, i + 500)}' >> "${file}.part"`);
+    await run(first, `mv "${file}.part" "${file}"`);
+    // (설정에 없으면 앱이 기본 오케스트레이션을 더하므로 이 시험의 그룹이 들어왔는지로 본다)
+    await waitFor("오케스트레이션 설정", () => devHooks.groups?.groups.some((g) => g.id === "pg") && devHooks.groups.groups.some((g) => g.orchestration && g.name === "Orch"), 3000);
+    await saveLimits({ ...before, maxChildren: 2 });
+
+    // 단독 pg-1을 열었다 닫는다 (그 이름이 예약된 채로 남는다: 뒤에서 단독으로 남길 때 -2가 붙는지 본다, 리뷰 R2)
+    await openGroupFromBar(ws(), "pg");
+    const solo = await hasMembers(["pg-1/s"]);
+    (await waitFor("pg-1 탭", () => tabNamed("pg-1"), 3000).catch(() => null))?.querySelector<HTMLElement>(".tab-close")?.click();
+    await waitFor("pg-1 닫힘", () => !tabNamed("pg-1"), 3000).catch(() => null);
+
+    // 열기: ＋ 메뉴에 오케스트레이션 그룹은 일반 그룹으로 나오지 않고 "새 오케스트레이션"으로
+    ws().querySelector<HTMLElement>("[data-action=create]")!.click();
+    const item = await waitFor("새 오케스트레이션", () => menuItem("orch-new"), 3000).catch(() => null);
+    const notGroup = !menuItem("group:orchestration");
+    item?.click();
+    const opened = await waitFor("머리 탭", () => head(), 5000).catch(() => null);
+    const leadIn = await hasMembers(["orch/lead", "orch/reviewer"]);
+    ws().querySelector<HTMLElement>("[data-action=create]")!.click();
+    const dimmed = (await waitFor("흐린 항목", () => menuItem("orch-new"), 3000).catch(() => null))?.getAttribute("aria-disabled") === "true";
+    await closeMenu();
+    check(
+      "오케스트레이션: ＋ 메뉴의 \"새 오케스트레이션\"으로 열고(머리 탭, orch/lead·orch/reviewer), 열려 있으면 흐림, 일반 그룹 목록에는 없음",
+      !!solo && !!item && notGroup && opened?.querySelector(".tab-title")?.textContent === "Orch" && !!leadIn && dimmed,
+      `${!!solo} ${!!item} ${notGroup} ${opened?.querySelector(".tab-title")?.textContent} ${leadIn?.join(",")} ${dimmed}`,
+    );
+
+    // 하위 그룹: 프로젝트 폴더(pg)와 worktree(wt, 만들기는 시험용으로 바꿔 끼움)
+    devHooks.groupCreate = async () => ({ name: "wt-1", path: wtDir, setup: null });
+    const header0 = (await openAdd())?.textContent ?? "";
+    menuItem("orch-add:pg")?.click();
+    await waitFor("pg 하위", () => tabNamed("pg-1")?.dataset.orch === "child", 5000).catch(() => null);
+    // 셸 탭을 먼저 연 뒤 하위를 더해도 하위는 묶음 안으로 (새 탭은 끝에 붙으므로 리듀서가 묶음으로 모아야 한다)
+    ws().querySelector<HTMLElement>("[data-action=create]")!.click();
+    (await waitFor("새 탭", () => menuItem("new-tab"), 3000).catch(() => null))?.click();
+    await sleep(300);
+    await openAdd();
+    menuItem("orch-add:wt")?.click();
+    await waitFor("wt 하위", () => tabNamed("wt-1")?.dataset.orch === "child", 5000).catch(() => null);
+    const childNames = await hasMembers(["orch.pg-1/s", "orch.wt-1/w"]);
+    const order = tabEls().map((el) => el.dataset.orch ?? "-").join(",");
+    const header2 = (await openAdd())?.textContent ?? "";
+    const full = menuItem("orch-add:pg")?.getAttribute("aria-disabled") === "true" && menuItem("orch-add:wt")?.getAttribute("aria-disabled") === "true";
+    await closeMenu();
+    const orchId = (await invoke<string | null>("workspace_load", { project: root }).then((t) => JSON.parse(t ?? "{}").tabs?.find((x: Tab) => x.orchId)?.orchId)) as string | undefined;
+    const rejected = await invoke("orch_reserve", { project: root, orch: orchId ?? "" }).then(() => "reserved", (e) => String(e));
+    check(
+      "오케스트레이션: 묶음 ＋로 하위 그룹 열기 (채팅 orch.pg-1/s·orch.wt-1/w), 묶음은 붙어 있음, 한도(2)면 흐리고 예약도 거절",
+      header0.includes("(0 / 2)") && !!childNames && /(^|,)head,child,child,-$/.test(order) && order.split("head").length === 2 && header2.includes("(2 / 2)") && full && rejected === "full",
+      `${header0} ${childNames?.filter((m) => m.startsWith("orch")).join(",")} ${order} ${header2} ${full} ${rejected}`,
+    );
+
+    // 머리 탭 닫기: 확인 창. 취소면 그대로
+    const dialog = () => document.querySelector<HTMLElement>("[data-dialog=orch-close]");
+    head()?.querySelector<HTMLElement>(".tab-close")?.click();
+    const asked = await waitFor("닫기 확인", dialog, 3000).catch(() => null);
+    const listed = asked?.querySelectorAll(".orch-close-list li").length;
+    asked?.querySelector<HTMLElement>("[data-action=orch-cancel]")?.click();
+    await sleep(200);
+    const kept = !dialog() && !!head();
+    // 단독으로 남기기: 머리만 닫히고 하위 탭은 단독으로, 채팅 이름에서 orch.을 뗌 (예약된 pg-1/s와 겹쳐 -2)
+    head()?.querySelector<HTMLElement>(".tab-close")?.click();
+    (await waitFor("닫기 확인", dialog, 3000).catch(() => null))?.querySelector<HTMLElement>("[data-action=orch-detach]")?.click();
+    await waitFor("머리 닫힘", () => !head(), 3000).catch(() => null);
+    const renamed = await waitAsync("이름 바뀜·머리 나감", async () => ((m) => m.includes("pg-1/s-2") && m.includes("wt-1/w") && !m.some((n) => n.startsWith("orch")) && m)(await members()), 8000).catch(() => null);
+    const detached = tabNamed("pg-1") && !tabNamed("pg-1")!.dataset.orch && tabNamed("wt-1") && !tabNamed("wt-1")!.dataset.orch;
+    const seats = await invoke<{ used: number }>("orch_count", { project: root, orch: orchId ?? "" }).catch(() => ({ used: -1 }));
+    check(
+      "오케스트레이션: 머리 탭을 닫으면 확인(하위 목록), 취소면 그대로, 단독으로 남기면 하위는 단독 탭·채팅 이름에서 orch. 뗌(겹치면 -2)·자리 돌려줌",
+      listed === 2 && kept && !!renamed && !renamed.some((m) => m.startsWith("orch")) && !!detached && seats.used === 0,
+      `${listed} ${kept} ${renamed?.join(",")} ${!!detached} ${seats.used}`,
+    );
+    // 다시 켜도 같은 이름 (창 키에 남음): chat.rs 단위 시험이 본다. 남은 하위 탭을 닫는다 (worktree 탭은 끝내기 창에서 "탭만 닫기")
+    await closeLeft(["pg-1", "wt-1"]);
+
+    // 모두 닫기: 머리와 하위를 한꺼번에
+    ws().querySelector<HTMLElement>("[data-action=create]")!.click();
+    (await waitFor("새 오케스트레이션", () => menuItem("orch-new"), 3000).catch(() => null))?.click();
+    await waitFor("머리 탭", () => head(), 5000).catch(() => null);
+    await openAdd();
+    menuItem("orch-add:pg")?.click();
+    await waitFor("pg 하위", () => ws().querySelector(".tab[data-orch=child]"), 5000).catch(() => null);
+    // 자리 확정이 늦어도 (2초 넘게) 시간으로 돌려주지 않는다 (2단계 2차 재리뷰 R9): 알리기를 붙잡은 채 하나 더 열고 2.5초 뒤 푼다
+    const orchNow = (await invoke<string | null>("workspace_load", { project: root }).then((t) => JSON.parse(t ?? "{}").tabs?.find((x: Tab) => x.orchId)?.orchId)) as string | undefined;
+    // 받은 하위가 자리 확정 전에 닫혀도 유령 자리가 남지 않는다 (R9 보완 리뷰 R10): 알리기를 붙잡은 채 하나 더 열고, 그 하위를 닫은 뒤 푼다
+    let releaseGone: () => void = () => {};
+    devHooks.seatGate = new Promise<void>((r) => (releaseGone = r));
+    await openAdd();
+    menuItem("orch-add:pg")?.click();
+    await waitFor("닫을 pg 하위", () => ws().querySelectorAll(".tab[data-orch=child]").length === 2, 5000).catch(() => null);
+    [...ws().querySelectorAll<HTMLElement>(".tab[data-orch=child]")].pop()?.querySelector<HTMLElement>(".tab-close")?.click();
+    await waitFor("pg 하위 닫힘", () => ws().querySelectorAll(".tab[data-orch=child]").length === 1, 3000).catch(() => null);
+    await sleep(300);
+    releaseGone();
+    devHooks.seatGate = undefined;
+    await sleep(300);
+    const goneUsed = await invoke<{ used: number }>("orch_count", { project: root, orch: orchNow ?? "" }).then((c) => c.used, () => -1);
+    const goneChildren = ws().querySelectorAll(".tab[data-orch=child]").length;
+    check("오케스트레이션: 받은 하위가 자리 확정 전에 닫히면 자리를 돌려줌 (자리 수 = 하위 탭 수)", goneChildren === 1 && goneUsed === 1, `children=${goneChildren} used=${goneUsed}`);
+    let releaseSeat: () => void = () => {};
+    devHooks.seatGate = new Promise<void>((r) => (releaseSeat = r));
+    await openAdd();
+    menuItem("orch-add:pg")?.click();
+    await waitFor("둘째 pg 하위", () => ws().querySelectorAll(".tab[data-orch=child]").length === 2, 5000).catch(() => null);
+    await sleep(2500);
+    releaseSeat();
+    devHooks.seatGate = undefined;
+    await sleep(300);
+    const lateUsed = await invoke<{ used: number }>("orch_count", { project: root, orch: orchNow ?? "" }).then((c) => c.used, () => -1);
+    const lateChildren = ws().querySelectorAll(".tab[data-orch=child]").length;
+    check("오케스트레이션: 자리 확정이 늦어도 돌려주지 않음 (자리 수 = 하위 탭 수)", lateChildren === 2 && lateUsed === 2, `children=${lateChildren} used=${lateUsed}`);
+    head()?.querySelector<HTMLElement>(".tab-close")?.click();
+    (await waitFor("닫기 확인", dialog, 3000).catch(() => null))?.querySelector<HTMLElement>("[data-action=orch-close-all]")?.click();
+    await waitFor("묶음 닫힘", () => !ws().querySelector(".tab[data-orch]"), 3000).catch(() => null);
+    check("오케스트레이션: 모두 닫기는 머리와 하위 탭을 함께 닫음", !ws().querySelector(".tab[data-orch]") && !dialog());
+
+    // 같은 틱에 두 번 열기 (코드 리뷰 R1): 여러 번 열 수 있는 그룹은 다른 이름으로 둘, 한 번만 열 수 있는 그룹은 하나. 자리 수도 맞음
+    await saveLimits({ ...before, maxChildren: 4 });
+    ws().querySelector<HTMLElement>("[data-action=create]")!.click();
+    (await waitFor("새 오케스트레이션", () => menuItem("orch-new"), 3000).catch(() => null))?.click();
+    await waitFor("머리 탭", () => head(), 5000).catch(() => null);
+    const orch2 = (await invoke<string | null>("workspace_load", { project: root }).then((t) => JSON.parse(t ?? "{}").tabs?.find((x: Tab) => x.orchId)?.orchId)) as string | undefined;
+    await Promise.all([devHooks.openChild?.("pg"), devHooks.openChild?.("pg"), devHooks.openChild?.("once"), devHooks.openChild?.("once")]);
+    await sleep(800);
+    const childTitles = [...ws().querySelectorAll(".tab[data-orch=child] .tab-title")].map((el) => el.textContent ?? "").sort();
+    const seats2 = await invoke<{ used: number }>("orch_count", { project: root, orch: orch2 ?? "" }).catch(() => ({ used: -1 }));
+    check(
+      "오케스트레이션: 같은 틱에 두 번 열어도 이름이 겹치지 않고(pg-1·pg-2), 한 번만 여는 그룹은 하나(once-1), 자리 수는 탭 수와 같음",
+      childTitles.join(",") === "once-1,pg-1,pg-2" && seats2.used === 3,
+      `${childTitles.join(",")} used=${seats2.used}`,
+    );
+
+    // 단독 열기와 하위 열기가 섞여도 (재리뷰 R1·R8): 하위 once를 연 직후(그리기 전) 단독 once는 열리지 않고, 단독 pg를 연 직후
+    // 하위 pg는 다른 이름으로 열리며 자리는 실제 하위 탭 수와 같다
+    for (const el of [...ws().querySelectorAll<HTMLElement>(".tab[data-orch=child]")]) {
+      el.querySelector<HTMLElement>(".tab-close")?.click();
+      await sleep(100);
+    }
+    await waitFor("하위 닫힘", () => !ws().querySelector(".tab[data-orch=child]"), 3000).catch(() => null);
+    await devHooks.openChild?.("once");
+    devHooks.openGroup?.("once");
+    // 하위 pg가 예약을 시작한 뒤 이름을 고르기 직전에, 같은 틱에 단독 pg를 연다 (그리기 전)
+    let release: () => void = () => {};
+    devHooks.childStartGate = new Promise<void>((r) => (release = r));
+    const childPg = devHooks.openChild?.("pg");
+    await sleep(500);
+    release();
+    devHooks.openGroup?.("pg");
+    devHooks.childStartGate = undefined;
+    await childPg;
+    await sleep(800);
+    const all = tabEls().map((el) => `${el.querySelector(".tab-title")?.textContent}:${el.dataset.orch ?? "-"}`);
+    const onceTabs = all.filter((x) => x.startsWith("once-"));
+    const pgTabs = all.filter((x) => x.startsWith("pg-"));
+    await sleep(2300);
+    const seats4 = await invoke<{ used: number }>("orch_count", { project: root, orch: orch2 ?? "" }).catch(() => ({ used: -1 }));
+    const childCount = ws().querySelectorAll(".tab[data-orch=child]").length;
+    check(
+      "오케스트레이션: 단독·하위 열기가 섞여도 한 번만 여는 그룹은 하나, 이름은 겹치지 않고, 자리 수는 실제 하위 탭 수",
+      onceTabs.join(",") === "once-1:child" && pgTabs.length === 2 && new Set(pgTabs.map((x) => x.split(":")[0])).size === 2 && seats4.used === childCount && childCount === 2,
+      `${all.join(",")} used=${seats4.used} children=${childCount}`,
+    );
+    // 단독 pg 탭은 닫는다 (뒤의 시험이 머리 탭을 찾는다)
+    for (const el of tabEls().filter((x) => !x.dataset.orch && x.querySelector(".tab-title")?.textContent?.startsWith("pg-"))) el.querySelector<HTMLElement>(".tab-close")?.click();
+
+    // 머리의 마지막 창을 닫아도 묶음 닫기를 묻는다 (코드 리뷰 R3)
+    head()?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    await sleep(200);
+    const headPanes = () => paneEls().filter((el) => ["lead", "reviewer"].some((n) => paneLabel(el)?.startsWith(n)));
+    headPanes()[0]?.querySelector<HTMLElement>("[data-action=pane-close]")?.click();
+    await sleep(200);
+    headPanes()[0]?.querySelector<HTMLElement>("[data-action=pane-close]")?.click();
+    const askedLast = await waitFor("마지막 창 닫기 확인", dialog, 3000).catch(() => null);
+    askedLast?.querySelector<HTMLElement>("[data-action=orch-cancel]")?.click();
+    await sleep(200);
+    check("오케스트레이션: 머리의 마지막 창을 닫으면 같은 확인 창, 취소하면 그대로", !!askedLast && !!head() && headPanes().length === 1, `${!!askedLast} ${!!head()} ${headPanes().length}`);
+
+    // 하위를 만드는 동안 모두 닫으면 다 만든 뒤에도 탭을 붙이지 않는다 (코드 리뷰 R2)
+    let finishCreate: () => void = () => {};
+    devHooks.groupCreate = () => new Promise((r) => (finishCreate = () => r({ name: "wt-9", path: wtDir, setup: null })));
+    const late = devHooks.openChild?.("wt");
+    await sleep(300);
+    head()?.querySelector<HTMLElement>(".tab-close")?.click();
+    (await waitFor("닫기 확인", dialog, 3000).catch(() => null))?.querySelector<HTMLElement>("[data-action=orch-close-all]")?.click();
+    await waitFor("묶음 닫힘", () => !ws().querySelector(".tab[data-orch]"), 3000).catch(() => null);
+    finishCreate();
+    await late;
+    await sleep(500);
+    const seats3 = await invoke<{ used: number }>("orch_count", { project: root, orch: orch2 ?? "" }).catch(() => ({ used: -1 }));
+    check("오케스트레이션: 하위를 만드는 동안 모두 닫으면 다 만든 뒤에도 탭을 붙이지 않고 자리도 돌려줌", !tabNamed("wt-9") && seats3.used === 0, `${!!tabNamed("wt-9")} used=${seats3.used}`);
+
+    // 프로젝트를 뺐다 다시 넣어도 옛 화면의 늦은 닫힘 알림이 새로 연 같은 이름의 자리를 지우지 않는다 (재리뷰 R11). 다른 프로젝트에서:
+    // 하위 pg-1을 연 뒤 알림 줄을 붙잡고 pg-1을 닫고(닫힘이 줄에 남음) 프로젝트를 뺀다. 다시 넣어 pg-1을 새로 연 뒤 줄을 푼다
+    await run(first, `mkdir -p "${orchOther}"`);
+    devHooks.confirm = async () => true;
+    await devHooks.addProject!(orchOther, true);
+    const ws2 = () => document.querySelector<HTMLElement>(`.project-workspace[data-project="${CSS.escape(orchOther)}"]`);
+    const children2 = () => ws2()?.querySelectorAll(".tab[data-orch=child]").length ?? -1;
+    const add2 = async (id: string) => {
+      ws2()?.querySelector<HTMLElement>("[data-action=orch-add]")?.click();
+      await waitFor("묶음 메뉴", () => document.querySelector(".context-menu .context-header"), 3000).catch(() => null);
+      menuItem(id)?.click();
+    };
+    await waitFor("다른 프로젝트", () => ws2()?.querySelector("[data-action=create]"), 5000).catch(() => null);
+    ws2()?.querySelector<HTMLElement>("[data-action=create]")?.click();
+    (await waitFor("새 오케스트레이션", () => menuItem("orch-new"), 3000).catch(() => null))?.click();
+    await waitFor("머리 탭", () => ws2()?.querySelector(".tab[data-orch=head]"), 5000).catch(() => null);
+    await add2("orch-add:pg");
+    await waitFor("pg 하위", () => children2() === 1, 5000).catch(() => null);
+    await sleep(300);
+    const orch3 = await invoke<string | null>("workspace_load", { project: orchOther }).then((t) => JSON.parse(t ?? "{}").tabs?.find((x: Tab) => x.orchId)?.orchId as string | undefined);
+    let releaseSend: () => void = () => {};
+    devHooks.orchSendGate = new Promise<void>((r) => (releaseSend = r));
+    ws2()?.querySelector<HTMLElement>(".tab[data-orch=child] .tab-close")?.click();
+    await waitFor("pg 하위 닫힘", () => children2() === 0, 3000).catch(() => null);
+    await sleep(500);
+    devHooks.orchSendGate = undefined;
+    projectRow(orchOther)?.querySelector<HTMLElement>("[data-action=remove]")?.click();
+    const removed = !!(await waitFor("다른 프로젝트 빼기", () => !projectRow(orchOther) && !ws2(), 3000).catch(() => null));
+    await sleep(500);
+    await devHooks.addProject!(orchOther, true);
+    await waitFor("다시 연 머리 탭", () => ws2()?.querySelector(".tab[data-orch=head]"), 5000).catch(() => null);
+    await add2("orch-add:pg");
+    await waitFor("새 pg 하위", () => children2() === 1, 5000).catch(() => null);
+    const reName = ws2()?.querySelector(".tab[data-orch=child] .tab-title")?.textContent;
+    await sleep(300);
+    releaseSend();
+    await sleep(800);
+    const seats5 = await invoke<{ used: number }>("orch_count", { project: orchOther, orch: orch3 ?? "" }).catch(() => ({ used: -1 }));
+    check(
+      "오케스트레이션: 프로젝트를 뺐다 다시 넣어도 옛 화면의 늦은 닫힘이 새로 연 같은 이름(pg-1)의 자리를 지우지 않음",
+      removed && reName === "pg-1" && children2() === 1 && seats5.used === 1,
+      `removed=${removed} ${reName} children=${children2()} used=${seats5.used}`,
+    );
+  } finally {
+    devHooks.orchSendGate = undefined;
+    devHooks.confirm = confirmBefore;
+    if (projectRow(orchOther)) {
+      projectRow(orchOther)?.querySelector<HTMLElement>("[data-action=remove]")?.click();
+      await waitFor("다른 프로젝트 빼기", () => !projectRow(orchOther), 3000).catch(() => null);
+    }
+    devHooks.groupCreate = undefined;
+    devHooks.seatGate = undefined;
+    await closeMenu();
+    document.querySelector<HTMLElement>("[data-dialog=orch-close] [data-action=orch-close-all]")?.click();
+    await sleep(200);
+    // 이 시험이 연 탭을 닫는다 (처음 탭은 남김)
+    await closeLeft(tabEls().slice(1).reverse().map((el) => el.querySelector(".tab-title")?.textContent ?? ""));
+    document.querySelector<HTMLElement>("[data-dialog=orch-close] [data-action=orch-close-all]")?.click();
+    await sleep(300);
+    await saveLimits(before).catch(() => null);
+    await run(first, `rm -rf "${wtDir}" "${orchOther}"; printf '%s' '${TEST_GROUPS}' > "${file}"`);
+    await waitFor("테스트 설정 복귀", () => devHooks.groups?.default === "test" && !devHooks.groups.groups.some((g) => g.orchestration && g.id === "orchestration" && g.name === "Orch"), 3000).catch(() => {});
+  }
+}
+
 async function testGroupKinds(root: string, first: Terminal) {
   // (명령이 있어야 채팅에 들어간다: 그냥 셸 대신 sh)
   const sess = (extra = "") => `{"name":"s","command":"sh"${extra}}`;
@@ -6085,7 +6432,7 @@ async function testGroupKinds(root: string, first: Terminal) {
   await run(first, `: > "${file}.part"`);
   for (let i = 0; i < content.length; i += 500) await run(first, `printf '%s' '${content.slice(i, i + 500)}' >> "${file}.part"`);
   await run(first, `mv "${file}.part" "${file}"`);
-  await waitFor("종류 설정", () => devHooks.groups?.groups.length === 4, 3000);
+  await waitFor("종류 설정", () => userGroups() === 4, 3000);
   const ws = () => document.querySelector<HTMLElement>(`.project-workspace[data-project="${CSS.escape(root)}"]`)!;
   const titles = () => [...ws().querySelectorAll(".tab .tab-title")].map((el) => el.textContent ?? "");
   const before = titles().length;
@@ -6141,7 +6488,7 @@ async function testGroupKinds(root: string, first: Terminal) {
     const second = document.activeElement?.getAttribute("data-menu");
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     const back = await waitFor("포커스 복귀", () => !contextMenu() && document.activeElement === prev, 2000).then(() => true, () => false);
-    check("작업그룹 종류: 메뉴를 키보드로 (첫 항목 포커스, ↓로 다음 항목, Esc면 앞 포커스로)", first && second === "group:test" && back, `${first} ${second} ${back} ${document.activeElement?.className} menu=${firstItem} shown=${ws().offsetParent !== null}`);
+    check("작업그룹 종류: 메뉴를 키보드로 (첫 항목 포커스, ↓로 다음 항목, Esc면 앞 포커스로)", first && second === "orch-new" && back, `${first} ${second} ${back} ${document.activeElement?.className} menu=${firstItem} shown=${ws().offsetParent !== null}`);
     // worktree를 만드는 동안은 프로젝트 폴더 그룹을 열지 않는다 (재리뷰 R4: 그 이름을 아직 몰라 같은 이름을 고를 수 있었다)
     let finish: (v: unknown) => void = () => {};
     devHooks.groupCreate = () => new Promise((_, reject) => (finish = () => reject({ code: "io", detail: "selftest" })));
@@ -6169,7 +6516,7 @@ async function testGroupKinds(root: string, first: Terminal) {
       await sleep(200);
     }
     await run(first, `printf '%s' '${TEST_GROUPS}' > "${file}"`);
-    await waitFor("테스트 설정 복귀", () => devHooks.groups?.groups.length === 1, 3000);
+    await waitFor("테스트 설정 복귀", () => userGroups() === 1, 3000);
   }
 }
 
@@ -6345,7 +6692,7 @@ async function testAddSession(root: string, first: Terminal) {
   }, 5000).catch(() => null);
   check("채팅방: 터미널을 닫으면 참여자에서 빠짐", left?.join(",") === "user", String(left));
   await run(first, `printf '%s' '${TEST_GROUPS}' > "${file}"`);
-  await waitFor("테스트 설정 복귀", () => devHooks.groups?.groups.length === 1, 3000);
+  await waitFor("테스트 설정 복귀", () => userGroups() === 1, 3000);
 }
 
 // 대화 ID 따라가기 (docs/reviews/2026-10-31-claude-session-follow.md): claude SessionStart 훅 대신 curl로 그 창의 {sessionStart}에
@@ -6508,7 +6855,7 @@ async function testSessionFollow(root: string, first: Terminal) {
   tab.querySelector<HTMLElement>("[title='Close Tab']")!.click();
   await waitFor("탭 정리", () => tabCount() === before, 5000);
   await run(first, `rm -f "${ff}" "${fr}" "${pf}"; printf '%s' '${TEST_GROUPS}' > "${file}"`);
-  await waitFor("테스트 설정 복귀", () => devHooks.groups?.groups.length === 1, 3000);
+  await waitFor("테스트 설정 복귀", () => userGroups() === 1, 3000);
 }
 
 // 세션 다시 시작 (docs/spec.md "세션 다시 시작"): codex가 업데이트를 마치고 끝나면 자동으로, 폰에서 요청하면 이어서 하기로 다시
@@ -6690,7 +7037,7 @@ async function testSessionRestart(root: string, first: Terminal) {
   }
   await waitFor("탭 정리", () => tabCount() === before, 5000).catch(() => null);
   await run(first, `rm -rf "${dir}"; printf '%s' '${TEST_GROUPS}' > "${file}"`);
-  await waitFor("테스트 설정 복귀", () => devHooks.groups?.groups.length === 1, 3000);
+  await waitFor("테스트 설정 복귀", () => userGroups() === 1, 3000);
 }
 
 // 선택 창 답하기 (src-tauri/src/prompts.rs, src/PromptChoices.tsx, Terminal.tsx answerPrompt): 세션이 선택 창을 띄우면 그 이름으로
@@ -8161,8 +8508,9 @@ async function testCorrupt(root: string) {
   const g = await waitFor("작업그룹 기본 설정", () => devHooks.groups);
   // shell 그룹은 두지 않는다 (＋ 메뉴의 새 탭). 여는 곳은 개발은 새 worktree, 디자인은 프로젝트 폴더(결과물 폴더 design/{name})
   check(
-    "작업그룹: 파일이 없으면 기본 설정을 만듦 (dev-review는 worktree, design은 프로젝트 폴더·결과물 폴더)",
-    g.default === "dev-review" && g.groups.map((x) => `${x.id}:${x.opens}:${x.output ?? ""}`).join(",") === "dev-review:worktree:,design:project:design/{name}",
+    "작업그룹: 파일이 없으면 기본 설정을 만듦 (dev-review는 worktree, design은 프로젝트 폴더·결과물 폴더, 오케스트레이션은 프로젝트 폴더)",
+    g.default === "dev-review" &&
+      g.groups.map((x) => `${x.id}:${x.opens}:${x.output ?? ""}:${x.orchestration ? "orch" : ""}`).join(",") === "dev-review:worktree::,design:project:design/{name}:,orchestration:project::orch",
     g.groups.map((x) => `${x.id}:${x.opens}:${x.output ?? ""}`).join(","),
   );
   const [dev, reviewer] = g.groups[0].sessions;
@@ -8197,7 +8545,11 @@ const BASE_STEPS = ["projectStart", "terminalReady"];
 const STEP_TIMEOUT_MS = 300_000;
 // 진짜 CLI. 작업그룹 설정에 이것이 있으면 새 작업그룹·세션이 실제로 띄운다.
 const REAL_CLIS = ["claude", "codex"];
-const usesRealCli = (g: Groups | null | undefined) => !!g?.groups.some((x) => x.sessions.some((s) => REAL_CLIS.includes(s.command)));
+// 오케스트레이션 그룹은 빼고 본다: 설정에 없으면 앱이 읽을 때 기본 것(claude·codex)을 더하지만 (groups.rs with_orchestration),
+// "새 오케스트레이션"으로 열 때만 뜬다. 그것을 여는 단계(orchestration)는 cat으로 된 자기 오케스트레이션 그룹을 쓴다
+// 설정 파일의 그룹 수 (앱이 읽을 때 더하는 기본 오케스트레이션은 빼고 센다, groups.rs with_orchestration)
+const userGroups = () => devHooks.groups?.groups.filter((g) => !(g.orchestration && g.id === "orchestration" && g.name === "Orchestration")).length;
+const usesRealCli = (g: Groups | null | undefined) => !!g?.groups.some((x) => !x.orchestration && x.sessions.some((s) => REAL_CLIS.includes(s.command)));
 // 혼자 돌면 실패하는 단계가 기대는 앞 단계 (고르면 함께 돈다). scripts/selftest-plan.json의 deps (이유는 depsWhy).
 // 고르기(scripts/selftest-changed.mjs)와 같은 표를 쓴다.
 const STEP_DEPS: Record<string, string[]> = selftestPlan.deps;
@@ -8336,6 +8688,7 @@ export async function runSelftest(root: string, scenario: string, only: string[]
     ["groupKinds", () => testGroupKinds(root, t())],
     ["sessionCli", () => testSessionCli(root, t())],
     ["cliChip", () => testCliChip(root, t())],
+    ["orchestration", () => testOrchestration(root, t())],
     ["groupErrorClear", () => testGroupErrorClear(root, t())],
     ["chatFilter", () => testChatFilter(root)],
     ["chatLinks", () => testChatLinks(root)],

@@ -15,6 +15,7 @@ mod menu;
 mod mobile;
 mod modes;
 mod notify;
+mod orch;
 mod platform;
 mod prepare;
 mod projects;
@@ -78,6 +79,7 @@ pub fn run() {
         .manage(prompts::Prompts::default())
         .manage(modes::Modes::default())
         .manage(restarts::Restarts::default())
+        .manage(orch::Orchs::default())
         .setup(|app| {
             menu::install(app.handle());
             notify::init(app.handle());
@@ -173,6 +175,14 @@ pub fn run() {
             chat::chat_messages,
             chat::chat_post,
             chat::chat_members,
+            chat::chat_rename,
+            orch::orch_count,
+            orch::orch_reserve,
+            orch::orch_start,
+            orch::orch_opened,
+            orch::orch_failed,
+            orch::orch_closed,
+            orch::orch_sync,
             chat::chat_waiting,
             chat::chat_wake_member,
             chat::chat_unread,

@@ -17,6 +17,7 @@ export const GROUP_ERRORS: Record<string, MessageKey> = {
   badCli: "groups.error.badCli",
   badOpens: "groups.error.badOpens",
   duplicateOrchestration: "groups.error.duplicateOrchestration",
+  orchestrationDefault: "groups.error.orchestrationDefault",
   badArgs: "groupsEdit.badArgs",
 };
 
@@ -565,7 +566,14 @@ export function GroupsDialog({ onClose }: { onClose: () => void }) {
                 >
                   {t("groupsEdit.addGroup")}
                 </button>
-                <button type="button" data-action="make-default" disabled={!group || group.key === model.defaultKey} onClick={() => group && edit((m) => (m.defaultKey = group.key))}>
+                <button
+                  type="button"
+                  data-action="make-default"
+                  // 오케스트레이션은 기본 그룹이 될 수 없다 (groups.rs orchestrationDefault)
+                  disabled={!group || group.key === model.defaultKey || group.raw?.orchestration === true}
+                  title={group?.raw?.orchestration === true ? t("groups.error.orchestrationDefault", { detail: group.id }) : undefined}
+                  onClick={() => group && edit((m) => (m.defaultKey = group.key))}
+                >
                   {t("groupsEdit.makeDefault")}
                 </button>
               </div>

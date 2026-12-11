@@ -110,16 +110,16 @@
     { "files": ["src/zoom.ts"], "steps": ["zoom", "zoomIme"] },
     {
       "files": ["src/ChatPanel.tsx", "src-tauri/src/chat.rs"],
-      "steps": ["trashDrag", "panels", "mobile", "mobileChatUnit", "addSession", "gitGraph", "projects", "sessionFollow", "chatFilter", "chatLinks", "limitsDialog"]
+      "steps": ["trashDrag", "panels", "mobile", "mobileChatUnit", "addSession", "gitGraph", "projects", "sessionFollow", "chatFilter", "chatLinks", "limitsDialog", "orchestration"]
     },
     { "files": ["src/ResetLimitsButton.tsx"], "steps": ["addSession", "mobileChatFilterUnit"] },
     {
       "files": ["src/limits.ts", "src/LimitsDialog.tsx", "src-tauri/src/limits.rs"],
-      "steps": ["limitsUnit", "limitsStartup", "limitsDialog", "addSession"]
+      "steps": ["limitsUnit", "limitsStartup", "limitsDialog", "addSession", "orchestration"]
     },
     {
       "files": ["src/chatFilter.ts", "src/ChatFilterBar.tsx"],
-      "steps": ["chatFilterUnit", "chatFilter", "mobileChatFilterUnit"]
+      "steps": ["chatFilterUnit", "chatFilter", "mobileChatFilterUnit", "orchestration"]
     },
     {
       "files": ["src/urls.ts", "src/ChatText.tsx"],
@@ -174,11 +174,12 @@
     { "files": ["src/AddSessionDialog.tsx"], "steps": ["addSession"] },
     { "files": ["src-tauri/src/convo.rs"], "steps": ["sessionCli", "cliChip"] },
     { "files": ["src/page.ts"], "steps": ["pageReload"] },
+    { "files": ["src-tauri/src/orch.rs"], "steps": ["orchestration"] },
     { "files": ["src/GroupPickDialog.tsx"], "steps": ["groupPick"] },
     { "files": ["src/GroupsDialog.tsx"], "steps": ["groupsDialog"] },
     {
       "files": ["src-tauri/src/groups.rs"],
-      "steps": ["groups", "groupWorktree", "groupClone", "groupEnd", "addSession", "sessionFollow", "shiftEnterProgram", "sessionCli", "cliChip", "groupsDialog"],
+      "steps": ["groups", "groupWorktree", "groupClone", "groupEnd", "addSession", "sessionFollow", "shiftEnterProgram", "sessionCli", "cliChip", "groupsDialog", "orchestration"],
       "scenarios": ["restart", "corrupt", "resume"]
     },
     {

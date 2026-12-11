@@ -367,20 +367,10 @@ impl Chats {
         let assigned = match names.by_key.get(&key) {
             Some(n) => n.clone(),
             None => {
-                let taken = |n: &str| n == USER || names.by_key.iter().any(|(k, v)| v == n && *k != key) || live.iter().any(|(v, k)| v == n && *k != key);
-                let mut unique = name.to_string();
-                let mut i = 2;
-                while taken(&unique) {
-                    unique = format!("{name}-{i}");
-                    i += 1;
-                }
+                let unique = pick_name(&names.by_key, &live, &key, name);
                 names.by_key.insert(key.clone(), unique.clone());
                 if names.saved {
-                    let path = self.names_file(project);
-                    let tmp = path.with_extension("json.tmp");
-                    let json = serde_json::to_vec(&names.by_key).unwrap_or_default();
-                    let saved = std::fs::create_dir_all(&self.dir).and_then(|()| std::fs::write(&tmp, json)).and_then(|()| std::fs::rename(&tmp, &path));
-                    if let Err(e) = saved {
+                    if let Err(e) = self.write_names(project, &names.by_key) {
                         eprintln!("채팅 이름 파일을 쓰지 못함: {e}");
                     }
                 }
@@ -391,6 +381,43 @@ impl Chats {
         drop(inner);
         (self.on_message)(project, Change::Members);
         (t.clone(), format!("http://127.0.0.1:{}/mcp/{t}", self.port), assigned)
+    }
+
+    fn write_names(&self, project: &Path, by_key: &HashMap<String, String>) -> std::io::Result<()> {
+        let path = self.names_file(project);
+        let tmp = path.with_extension("json.tmp");
+        let json = serde_json::to_vec(by_key).unwrap_or_default();
+        std::fs::create_dir_all(&self.dir).and_then(|()| std::fs::write(&tmp, json)).and_then(|()| std::fs::rename(&tmp, &path))
+    }
+
+    // 그 창(키)의 이름을 바꾼다: 실제 이름 (docs/orchestration-plan.md 2단계, 리뷰 R2). 오케스트레이션에서 단독으로 빠진 하위
+    // 그룹의 창이 `orch.` 없는 이름을 쓴다. join과 같은 규칙으로 정하고 (사용자, 지금 있는 다른 창, 다른 키에 예약된 이름과
+    // 겹치면 -2, -3), 이름 정하기와 파일 쓰기를 한 잠금에서 한다. 파일을 쓰지 못하거나 읽지 못한 파일이면 아무것도 바꾸지 않고
+    // 오류 (창은 옛 이름 그대로). 그 키로 참여 중인 창은 새 이름으로 바뀐다
+    pub fn rename(&self, project: &Path, key: &str, name: &str) -> Result<String, String> {
+        if key.is_empty() || name.is_empty() {
+            return Err("empty".into());
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let live: Vec<(String, String)> = inner.members.values().filter(|m| m.project == project).map(|m| (m.name.clone(), m.key.clone())).collect();
+        let names = self.names(&mut inner, project);
+        if !names.saved {
+            return Err("the chat names file could not be read".into());
+        }
+        let unique = pick_name(&names.by_key, &live, key, name);
+        if names.by_key.get(key) == Some(&unique) {
+            return Ok(unique);
+        }
+        let mut next = names.by_key.clone();
+        next.insert(key.to_string(), unique.clone());
+        self.write_names(project, &next).map_err(|e| e.to_string())?;
+        names.by_key = next;
+        for m in inner.members.values_mut().filter(|m| m.project == project && m.key == key) {
+            m.name = unique.clone();
+        }
+        drop(inner);
+        (self.on_message)(project, Change::Members);
+        Ok(unique)
     }
 
     // 깨울 (채팅 토큰, 보낸 사람): 메시지의 받는 사람(보류한 메시지면 없음)과 풀려난 보류분. pty::wake_all로 한꺼번에 예약한다.
@@ -1068,6 +1095,18 @@ pub fn install(app: &tauri::AppHandle) -> ChatsState {
     }
 }
 
+// 이 키에 줄 이름: 바라는 이름이 사용자, 다른 키에 예약된 이름, 지금 있는 다른 창의 이름과 겹치면 -2, -3을 붙인다
+fn pick_name(by_key: &HashMap<String, String>, live: &[(String, String)], key: &str, name: &str) -> String {
+    let taken = |n: &str| n == USER || by_key.iter().any(|(k, v)| v == n && k != key) || live.iter().any(|(v, k)| v == n && k != key);
+    let mut unique = name.to_string();
+    let mut i = 2;
+    while taken(&unique) {
+        unique = format!("{name}-{i}");
+        i += 1;
+    }
+    unique
+}
+
 fn chats_of(state: &tauri::State<'_, ChatsState>) -> Result<Arc<Chats>, String> {
     state.0.clone().ok_or_else(|| "chat server is not running".to_string())
 }
@@ -1163,6 +1202,12 @@ pub fn chat_wake_member(state: tauri::State<'_, ChatsState>, ptys: tauri::State<
     let tokens = chats_of(&state)?.tokens_named(&real(&project), &[name]);
     ptys.wake_now_tokens(&tokens);
     Ok(())
+}
+
+// 창의 채팅 이름 바꾸기 (오케스트레이션에서 단독으로 남긴 하위 그룹): 실제 이름
+#[tauri::command]
+pub fn chat_rename(state: tauri::State<'_, ChatsState>, project: String, key: String, name: String) -> Result<String, String> {
+    chats_of(&state)?.rename(&real(&project), &key, &name)
 }
 
 #[tauri::command]
@@ -1507,6 +1552,38 @@ mod tests {
         assert_eq!(chats.post(p, USER, "@origin/nobody hi").unwrap_err(), NO_RECIPIENT);
         assert!(chats.messages(p).unwrap().is_empty());
         assert_eq!(chats.post(p, USER, "@origin/reviewer @origin/dev 확인해 줘").unwrap().to, ["origin/dev"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 이름 바꾸기 (오케스트레이션 2단계, 리뷰 R2): join과 같은 충돌 규칙(닫힌 창의 예약 이름 포함), 다시 켜도 유지, 참여 중인
+    // 창도 바뀜, 파일을 쓰지 못하면 아무것도 바꾸지 않음
+    #[test]
+    fn rename_follows_join_rules() {
+        let dir = temp("rename");
+        let p = Path::new("/p/r");
+        let chats = Chats::new(dir.clone(), Box::new(|_, _| ()), 0);
+        // 단독 design-1이 있다가 닫힘 (이름은 그 키에 예약된 채로 남음)
+        let (t1, _, _) = chats.join(p, "design-1/director", "old");
+        chats.leave(&t1);
+        // 하위 design-1을 연 뒤 단독으로 남긴다
+        let (t2, _, n2) = chats.join(p, "orch.design-1/director", "new");
+        assert_eq!(n2, "orch.design-1/director");
+        assert_eq!(chats.rename(p, "new", "design-1/director").unwrap(), "design-1/director-2");
+        assert!(chats.members(p).contains(&"design-1/director-2".to_string()), "참여 중인 창도 바뀜");
+        // 같은 이름을 다시 바라면 그대로, 사용자 이름은 줄 수 없음
+        assert_eq!(chats.rename(p, "new", "design-1/director").unwrap(), "design-1/director-2");
+        assert_eq!(chats.rename(p, "k3", USER).unwrap(), "user-2");
+        // 다시 켜도 같다 (같은 키는 같은 이름)
+        let again = Chats::new(dir.clone(), Box::new(|_, _| ()), 0);
+        assert_eq!(again.join(p, "orch.design-1/director", "new").2, "design-1/director-2");
+        // 파일을 쓰지 못하면 오류, 메모리·참여자도 그대로
+        let tmp = chats.names_file(p).with_extension("json.tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert!(chats.rename(p, "new", "x/y").is_err());
+        assert!(chats.members(p).contains(&"design-1/director-2".to_string()));
+        assert_eq!(chats.rename(p, "new", "design-1/director").unwrap(), "design-1/director-2", "메모리도 그대로");
+        std::fs::remove_dir_all(&tmp).unwrap();
+        let _ = t2;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
