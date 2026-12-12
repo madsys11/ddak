@@ -558,11 +558,15 @@ pub async fn pty_page(app: tauri::AppHandle, page: String) -> PageResult {
     let (ids, ended) = tauri::async_runtime::spawn_blocking(move || {
         let ptys = app2.state::<Ptys>();
         let ids = new_page(&ptys, &page);
-        // 옛 페이지가 잡아 둔 하위 그룹 자리 예약도 돌려준다 (orch.rs)
-        app2.state::<crate::orch::Orchs>().new_page();
-        (ids, wait_all_closed(&ptys, Duration::from_secs(8)))
+        // 옛 페이지가 잡아 둔 하위 그룹 자리 예약도 돌려준다 (orch.rs). 처리 중이던 lead 요청은 실패로 기록한다
+        let done = app2.state::<crate::orch::Orchs>().new_page();
+        (ids, wait_all_closed(&ptys, Duration::from_secs(8)), done)
     })
     .await
+    .map(|(ids, ended, done)| {
+        crate::orch::finished(&app, done, None);
+        (ids, ended)
+    })
     .unwrap_or((Vec::new(), false));
     // 닫은 터미널의 열린 선택 창도 닫는다 (pty_kill과 같음)
     for id in &ids {
@@ -711,6 +715,9 @@ pub struct ChatJoin {
     name: String,
     // 창마다 고정인 키 (chat.rs Member)
     key: String,
+    // 오케스트레이션 머리 탭의 lead 세션이면 그 orchId (lead 도구, orch.rs)
+    #[serde(default)]
+    lead: Option<String>,
 }
 
 type Leave = Option<Box<dyn FnOnce() + Send>>;
@@ -783,6 +790,7 @@ fn join_chat(
     let joined = chat.zip(chats).map(|(c, chats)| {
         let project = crate::platform::canonical(&c.project).unwrap_or_else(|_| PathBuf::from(&c.project));
         let (token, url, _) = chats.join(&project, &c.name, &c.key);
+        chats.set_lead(&token, c.lead.clone());
         let t = token.clone();
         let exit_url = url.replacen("/mcp/", "/exit/", 1);
         (url, Joined { leave: Box::new(move || chats.leave(&t)), token, exit_url })
@@ -1855,7 +1863,7 @@ mod tests {
     fn chat_url_fills_args_and_leaves_on_close() {
         let dir = std::env::temp_dir().join(format!("ddak-pty-chat-{}", std::process::id()));
         let chats = crate::chat::Chats::new(dir.clone(), Box::new(|_, _| ()), 0);
-        let join = ChatJoin { project: "/".into(), name: "origin/dev".into(), key: "k".into() };
+        let join = ChatJoin { project: "/".into(), name: "origin/dev".into(), key: "k".into(), lead: None };
         let argv = |s: &str| Some(vec!["/bin/sh".to_string(), "-c".to_string(), s.to_string()]);
         let vars = HashMap::from([("session".to_string(), "S".to_string())]);
         let fallback_vars = HashMap::from([("session".to_string(), "NEW".to_string())]);
@@ -1879,7 +1887,7 @@ mod tests {
         close(&ptys, id);
         assert_eq!(chats.members(Path::new("/")), ["user"], "닫아도 참여자로 남음");
         // 채팅 서버가 없으면 빈 값
-        let (command, _, leave) = join_chat(None, Some(ChatJoin { project: "/".into(), name: "x".into(), key: "x".into() }), argv("{chat}"), None, HashMap::new(), HashMap::new());
+        let (command, _, leave) = join_chat(None, Some(ChatJoin { project: "/".into(), name: "x".into(), key: "x".into(), lead: None }), argv("{chat}"), None, HashMap::new(), HashMap::new());
         assert!(command.unwrap()[2].is_empty() && leave.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }

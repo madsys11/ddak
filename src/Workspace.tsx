@@ -34,6 +34,7 @@ import {
   followSession,
   fromSaved,
   isViewer,
+  leadPane,
   newPaneSession,
   restartReleasedBy,
   switchedSession,
@@ -116,7 +117,11 @@ function addGroupTab(s: State, group: Group | null, cwd: string, made?: Created,
   let layout = row(panes);
   // 창마다 세션 ID를 정한다 (인자의 {session}, 복원할 때 같은 대화를 이어 가게). 프롬프트({prompt})도 지금 정해 저장한다.
   // 결과물 폴더({output})의 {name}은 그 탭의 이름: worktree 이름, 프로젝트 폴더 그룹의 이름, 첫 탭은 origin (코드 리뷰 R1)
-  const added: [number, PaneSession][] = sessions.map((x, i) => [panes[i], newPaneSession(x, { prompt: promptOf(group!, x, undefined, made?.name ?? instance ?? "origin") })]);
+  // 오케스트레이션 머리 탭이면 첫 세션 창에 lead 표시 (나머지는 false: 예전 머리 탭과 구별한다)
+  const added: [number, PaneSession][] = sessions.map((x, i) => [
+    panes[i],
+    newPaneSession(x, { prompt: promptOf(group!, x, undefined, made?.name ?? instance ?? "origin"), ...(orch.orchId ? { lead: i === 0 } : {}) }),
+  ]);
   let nextId = id + 1 + panes.length;
   let setup: Setup | undefined;
   if (made?.setup) {
@@ -148,13 +153,16 @@ function inOrder<T>(project: string, task: () => Promise<T>): Promise<T> {
 // 늦게 보낸 확정이 먼저 보낸 닫힘을 앞지르지 않고 (R9 보완 리뷰 R10), 프로젝트를 뺐다 다시 넣어도 이전 인스턴스의 남은 알림이
 // 새 인스턴스의 알림보다 먼저 닿는다 (재리뷰 R11: 인스턴스마다 있던 줄이 따로 돌아 옛 닫힘이 새로 연 같은 이름의 자리를 지웠다).
 const orchQueues = new Map<string, Promise<void>>();
-function orchInOrder(project: string, cmd: string, args: Record<string, unknown>) {
+// 맡길 일 보내기·준비 실패 알림도 이 줄로 보낸다: 자리 확정(orch_opened)보다 먼저 닿으면 Rust가 받지 않는다 (3단계 리뷰 R2).
+// 돌려준 값을 받을 수 있다 (실패하면 undefined)
+function orchInOrder<T = unknown>(project: string, cmd: string, args: Record<string, unknown>): Promise<T | undefined> {
   const gate = import.meta.env.DEV ? devHooks.orchSendGate : undefined;
-  const run = (orchQueues.get(project) ?? Promise.resolve()).then(() => gate).then(() => invoke(cmd, args)).then(
-    () => {},
-    () => {},
+  const run = (orchQueues.get(project) ?? Promise.resolve()).then(() => gate).then(() => invoke<T>(cmd, args)).then(
+    (v) => v,
+    () => undefined,
   );
-  orchQueues.set(project, run);
+  orchQueues.set(project, run.then(() => {}));
+  return run;
 }
 
 // 저장한 상태를 읽기 전. 읽으면 그것으로, 없으면 첫 탭 = 원본 폴더에서 작업하는 작업그룹 (기본 그룹).
@@ -990,7 +998,7 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
   // 결과를 기다리는 자리 예약 (프로젝트 화면이 내려가면 돌려준다)
   const seats = useRef(new Set<number>());
   // 자리 알림은 프로젝트의 한 줄로 (orchInOrder)
-  const orchSend = (cmd: string, args: Record<string, unknown>) => orchInOrder(cwd, cmd, args);
+  const orchSend = <T = unknown,>(cmd: string, args: Record<string, unknown>) => orchInOrder<T>(cwd, cmd, args);
   useEffect(
     () => () => {
       for (const reservation of seats.current) orchSend("orch_failed", { reservation });
@@ -998,19 +1006,30 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
     },
     [],
   );
-  // 하위 그룹 열기: 자리를 예약하고, 만들기 바로 전에 시작으로 바꾸고, 결과를 알린다 (수동 ＋와 3단계 승인이 같은 길)
-  const openChild = async (g: Group) => {
+  // lead 요청으로 연 하위: 자리 예약 번호 → 요청 번호 (확정되면 맡길 일을 보낼 탭으로 옮긴다, 3단계)
+  const requestOfSeat = useRef(new Map<number, string>());
+  // 맡길 일을 보낼 하위 탭: 탭 키 → 요청 번호 (그 탭의 세션이 모두 채팅에 들어오면 orch_deliver)
+  const pendingTasks = useRef(new Map<string, string>());
+  // 준비 실패를 알린 요청 (한 번만)
+  const setupReported = useRef(new Set<string>());
+  // 하위 그룹 열기: 자리를 예약하고, 만들기 바로 전에 시작으로 바꾸고, 결과를 알린다 (수동 ＋와 3단계 승인이 같은 길).
+  // approved: lead 요청을 사용자가 승인해 Rust가 이미 예약한 자리 (orch-open). 그 오케스트레이션이 아니면 돌려준다
+  const openChild = async (g: Group, approved?: { orch: string; reservation: number; request: string }) => {
     const head = latest.current.tabs.find((tab) => tab.orchId);
+    if (approved && (head?.orchId !== approved.orch || g.orchestration)) return void orchSend("orch_failed", { reservation: approved.reservation });
     if (!head?.orchId || g.orchestration) return;
     const orchId = head.orchId;
     let reservation: number;
-    try {
-      reservation = await invoke<number>("orch_reserve", { project: s.root, orch: orchId });
-    } catch (e) {
-      showError("group", String(e) === "full" ? t("orch.full") : t("group.createFailed", { detail: String(e) }));
-      return;
-    }
+    if (approved) reservation = approved.reservation;
+    else
+      try {
+        reservation = await invoke<number>("orch_reserve", { project: s.root, orch: orchId });
+      } catch (e) {
+        showError("group", String(e) === "full" ? t("orch.full") : t("group.createFailed", { detail: String(e) }));
+        return;
+      }
     seats.current.add(reservation);
+    if (approved) requestOfSeat.current.set(reservation, approved.request);
     // 자리는 리듀서가 그 열기를 받았는지 거절했는지로 확정하거나 돌려준다 (seatResults. 2단계 재리뷰 R8·R9)
     const child: Child = {
       parent: orchId,
@@ -1049,11 +1068,59 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
         // 받은 뒤 알리기 전에 그 하위가 닫혔거나 단독으로 빠졌으면 자리를 돌려준다 (R10: 늦은 확정이 유령 자리를 남겼다).
         // 닫힘 알림은 이 하위를 본 적이 있을 때만 가고, 확정과 같은 줄로 보내므로 순서가 바뀌지 않는다
         const alive = !!got && latest.current.tabs.some((tab) => tab.parent === got.parent && childKey(tab) === got.tab);
-        if (alive) orchSend("orch_opened", { reservation, tab: got.tab });
-        else orchSend("orch_failed", { reservation });
+        const request = requestOfSeat.current.get(reservation);
+        requestOfSeat.current.delete(reservation);
+        if (alive) {
+          orchSend("orch_opened", { reservation, tab: got.tab });
+          if (request !== undefined) pendingTasks.current.set(got.tab, request);
+        } else orchSend("orch_failed", { reservation });
       }
+      if (pendingTasks.current.size) deliverTasks();
     });
   }, [s.seatResults]);
+  // 맡길 일 보내기 (3단계, 계획 리뷰 R5): 하위 탭의 세션이 모두 채팅에 들어왔을 때 lead 이름으로 한 번. 준비가 도는 동안은
+  // 기다리고, 준비가 실패하면 알린다 (다시 준비해 세션이 뜨면 그때 보낸다). 보내기 전에 탭을 닫으면 버린다
+  const deliverTasks = () => {
+    const { tabs, sessions } = latest.current;
+    for (const [key, request] of [...pendingTasks.current]) {
+      const tab = tabs.find((x) => x.parent && childKey(x) === key);
+      if (!tab) {
+        pendingTasks.current.delete(key);
+        continue;
+      }
+      if (tab.setup?.status === "failed" && !setupReported.current.has(request)) {
+        setupReported.current.add(request);
+        void orchSend("orch_setup_failed", { request });
+      }
+      const keys = paneIds(tab.layout)
+        .map((pane) => [pane, sessions[pane]] as const)
+        .filter(([, x]) => x?.command && !x.setup)
+        .map(([pane, x]) => x!.sid ?? String(pane));
+      if (!keys.length) continue;
+      void orchSend<boolean>("orch_deliver", { project: s.root, request, keys }).then((sent) => sent && pendingTasks.current.get(key) === request && pendingTasks.current.delete(key));
+    }
+  };
+  const deliverRef = useRef(deliverTasks);
+  deliverRef.current = deliverTasks;
+  useEffect(() => {
+    if (pendingTasks.current.size) deliverTasks();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [s.tabs, s.sessions]);
+  useEffect(() => {
+    const unlisten = listen("chat-members", () => pendingTasks.current.size && deliverRef.current());
+    return () => void unlisten.then((u) => u());
+  }, []);
+  // 사용자가 승인한 lead 요청: 그 오케스트레이션이 이 화면에 있으면 연다 (자리는 Rust가 예약해 둠). 없으면 Rust가 15초 뒤 끝낸다
+  useEffect(() => {
+    const unlisten = listen<{ orch: string; kind: string; reservation: number; request: string }>("orch-open", ({ payload }) => {
+      if (!latest.current.tabs.some((tab) => tab.orchId === payload.orch)) return;
+      const g = choicesRef.current.find((x) => x.id === payload.kind);
+      if (!g) return void orchSend("orch_failed", { reservation: payload.reservation });
+      void openChildRef.current(g, { orch: payload.orch, reservation: payload.reservation, request: payload.request });
+    });
+    return () => void unlisten.then((u) => u());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const openChildRef = useRef(openChild);
   openChildRef.current = openChild;
   // 열린 하위 탭이 닫히거나 단독으로 빠지면 자리를 돌려준다. 처음 읽은 뒤에는 복원한 하위 탭으로 다시 센다
@@ -1231,6 +1298,19 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
   const activeTab = s.tabs.find((tab) => tab.id === s.active);
   // 원본 폴더에 골라 열 수 있는 작업그룹 (탭 바 메뉴, 탭 없을 때 화면)
   const choices = groupChoices(group, groups);
+  // 오케스트레이션 머리 탭의 lead 세션 이름 (그 그룹의 첫 세션)
+  const leadName = (tab: Tab) => groups?.find((g) => g.id === tab.groupId)?.sessions[0]?.name;
+  const choicesRef = useRef(choices);
+  choicesRef.current = choices;
+  // lead 도구가 보는 것 (3단계): 이 프로젝트에 지금 열린 오케스트레이션과 하위로 열 수 있는 그룹 종류. 바뀔 때마다, 화면이 내려가면
+  // 없음으로 알린다 (Rust가 그 전 오케스트레이션의 답을 기다리는 요청을 취소한다)
+  const headOrch = s.loaded ? (s.tabs.find((tab) => tab.orchId)?.orchId ?? null) : undefined;
+  const kindsKey = JSON.stringify(choices.filter((g) => !g.orchestration).map((g) => ({ id: g.id, name: g.name, opens: g.opens ?? "worktree", description: g.description ?? null })));
+  useEffect(() => {
+    if (headOrch === undefined) return;
+    void invoke("orch_state", { project: s.root, orch: headOrch, kinds: headOrch ? JSON.parse(kindsKey) : [] }).catch(() => {});
+  }, [headOrch, kindsKey]);
+  useEffect(() => () => void invoke("orch_state", { project: cwd, orch: null, kinds: [] }).catch(() => {}), [cwd]);
   const treeCwd = activeTab?.cwd ?? cwd;
   const treeWorktree = activeTab?.worktree ?? null;
   useEffect(() => {
@@ -1751,7 +1831,12 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
                       })
                     }
                     // 작업그룹 세션(명령이 있는 것)은 채팅방에 "작업그룹/역할"로 참여한다 (원본 작업그룹은 origin)
-                    chat={session?.command && !session.setup ? { project: s.root, name: `${chatGroupOf(tab)}/${session.name}`, key: session.sid ?? String(id) } : undefined}
+                    // 머리 탭의 첫 세션(lead)에게는 lead 도구를 준다 (orchId, 3단계)
+                    chat={
+                      session?.command && !session.setup
+                        ? { project: s.root, name: `${chatGroupOf(tab)}/${session.name}`, key: session.sid ?? String(id), lead: tab.orchId && leadPane(tab, s.sessions, leadName(tab)) === id ? tab.orchId : null }
+                        : undefined
+                    }
                     focused={visible && active && tab.focus === id}
                     onFocus={() => dispatch({ type: "focus", pane: id })}
                     onReveal={() => dispatch({ type: "reveal", pane: id })}

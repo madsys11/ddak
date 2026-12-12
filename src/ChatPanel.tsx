@@ -7,6 +7,7 @@ import { PANEL_SIZES, usePrefs } from "./prefs";
 import { PromptChoices, answerText, lastAnswers, type Answer, type Prompt } from "./PromptChoices";
 import { modeText, type ModeChange } from "./ModePicker";
 import { restartText, type RestartRecord } from "./sessionRestart";
+import { RequestChoices, lastResults, requestResultText, type RequestRecord, type RequestResult } from "./orchRequest";
 import { Resizer } from "./Resizer";
 import { ChatFilterBar } from "./ChatFilterBar";
 import { applyFilter, chipMembers, everyoneMention, groupsIn, loadFilter, saveFilter, type ChatFilter } from "./chatFilter";
@@ -18,7 +19,7 @@ import { ResetLimitsButton } from "./ResetLimitsButton";
 // src-tauri/src/chat.rs Message
 // held: 자동 깨우기 제한에 걸려 받는 사람을 깨우지 않음. via: 사용자가 폰에서 보냈으면 그 기기 이름 (mobile.rs)
 // prompt: 세션이 띄운 선택 창, answer: 그 답의 기록 (prompts.rs), mode: 권한 모드를 바꾼 기록 (modes.rs)
-export type ChatMessage = { id: number; time: number; from: string; text: string; to: string[]; held?: boolean; via?: string; prompt?: Prompt; answer?: Answer; mode?: ModeChange; restart?: RestartRecord };
+export type ChatMessage = { id: number; time: number; from: string; text: string; to: string[]; held?: boolean; via?: string; prompt?: Prompt; answer?: Answer; mode?: ModeChange; restart?: RestartRecord; request?: RequestRecord; requestResult?: RequestResult };
 
 
 const USER = "user";
@@ -57,6 +58,8 @@ export function ChatPanel({ project, open, watching, onClose, onUnread, onPaused
   const [paused, setPaused] = useState<string[]>([]);
   // 맥에 아직 열려 있는 선택 창 id (이것만 누를 수 있다, prompts.rs)
   const [prompts, setPrompts] = useState<string[]>([]);
+  // 맥이 답을 기다리는 오케스트레이션 lead 요청 번호 (이것만 누를 수 있다, orch.rs)
+  const [requests, setRequests] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   // 이벤트를 등록하지 못함: 새 메시지를 스스로 다시 읽지 못한다
   const [listenError, setListenError] = useState<string | null>(null);
@@ -139,6 +142,7 @@ export function ChatPanel({ project, open, watching, onClose, onUnread, onPaused
     const loadPrompts = () => {
       const mine = ++nq;
       invoke<string[]>("chat_prompts", { project }).then((q) => alive && mine === nq && setPrompts(q), () => {});
+      invoke<string[]>("chat_requests", { project }).then((r) => alive && mine === nq && setRequests(r), () => {});
     };
     const onMembers = () => {
       loadMembers();
@@ -225,6 +229,7 @@ export function ChatPanel({ project, open, watching, onClose, onUnread, onPaused
   };
   // 선택 창마다 마지막 답 기록 (필터 전 전체로: 답 기록이 숨어도 질문의 상태는 그대로)
   const answers = lastAnswers(messages);
+  const results = lastResults(messages);
   const { shown, hidden, hiddenToMe } = applyFilter(messages, filter);
   // 참여자 칩은 고른 작업그룹 탭을 따른다 (src/chatFilter.ts chipMembers)
   const chips = chipMembers(members, filter.group);
@@ -289,6 +294,18 @@ export function ChatPanel({ project, open, watching, onClose, onUnread, onPaused
             ) : m.mode ? (
               <div className={`chat-text chat-answer ${m.mode.result}`} data-mode-result={m.mode.result}>
                 {modeText(m.mode, t)}
+              </div>
+            ) : m.request ? (
+              <RequestChoices
+                request={m.request}
+                open={requests.includes(m.request.id)}
+                last={results.get(m.request.id)}
+                t={t}
+                onAnswer={(approve) => invoke("chat_request_answer", { project, request: m.request!.id, approve })}
+              />
+            ) : m.requestResult ? (
+              <div className={`chat-text chat-answer ${m.requestResult.result === "opened" ? "sent" : "failed"}`} data-request-result={m.requestResult.result}>
+                {requestResultText(m.requestResult, t)}
               </div>
             ) : m.restart ? (
               <div className={`chat-text chat-answer ${m.restart.result === "restarted" ? "sent" : "failed"}`} data-restart-result={m.restart.result}>

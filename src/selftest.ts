@@ -38,7 +38,7 @@ import { DEFAULT_SETTINGS as DEFAULT_PHONE_SETTINGS, parseSettings as parsePhone
 import { API_VERSION as PHONE_API, ApiError as PhoneApiError, api as phoneApi } from "./mobile/api";
 import type { Info, PushInfo } from "./mobile/api";
 import { en } from "./i18n/en";
-import { type PaneSession, type Tab, bundled, chatGroupOf, commandOf, followSession, fromSaved, markLine, newPaneSession, restartReleasedBy, switchedSession, toSaved, withModel } from "./workspaceState";
+import { type PaneSession, type Tab, bundled, chatGroupOf, commandOf, followSession, fromSaved, leadPane, markLine, newPaneSession, restartReleasedBy, switchedSession, toSaved, withModel } from "./workspaceState";
 import { screenPixelRatio, setZoomFactor } from "./zoom";
 import { ORCH_BUNDLE, involved as chatInvolved, NO_FILTER, applyFilter, chipMembers, everyoneMention, groupOf, groupsIn, loadFilter, saveFilter } from "./chatFilter";
 import { ChatText } from "./ChatText";
@@ -2984,6 +2984,17 @@ async function testPanels() {
 // 저장한 작업 화면 읽기 (workspaceState.ts): 같은 창 번호가 두 번 나오면 (같은 탭 안이라도) 깨진 것으로 본다 (리뷰 P2)
 function testWorkspaceStateUnit() {
   const session = { name: "s", command: "", args: [], resume: null, readOnly: false, shiftEnter: null };
+  // 오케스트레이션 lead 창 (3단계 리뷰 R4): 표시가 있는 창 하나만. 같은 이름의 다른 세션은 아님. 표시가 없는 예전 머리 탭은 첫 세션
+  // 이름인 창 중 가장 먼저 만든 것. 머리 탭이 아니면 없음
+  {
+    const ps = (name: string, lead?: boolean): PaneSession => ({ ...session, name, command: "cat", ...(lead === undefined ? {} : { lead }) });
+    const head: Tab = { id: 1, layout: { dir: "row", ratio: 0.5, a: { pane: 3 }, b: { pane: 2 } }, focus: 2, cwd: "/x", orchId: "O" };
+    const marked = leadPane(head, { 2: ps("lead", false), 3: ps("lead", true) }, "lead");
+    const legacy = leadPane(head, { 2: ps("lead"), 3: ps("lead") }, "lead");
+    const lost = leadPane(head, { 2: ps("reviewer", false), 3: ps("lead", false) }, "lead");
+    const plain = leadPane({ ...head, orchId: undefined }, { 2: ps("lead", true) }, "lead");
+    check("오케스트레이션 lead 창: 표시가 있는 창 하나만(같은 이름의 다른 창은 아님), 예전 머리는 첫 세션 이름의 가장 먼저 만든 창, 머리가 아니면 없음", marked === 3 && legacy === 2 && lost === null && plain === null, `${marked} ${legacy} ${lost} ${plain}`);
+  }
   const saved = (layout: unknown, tabs = 1) =>
     JSON.stringify({ version: 1, active: 1, tabs: Array.from({ length: tabs }, (_, i) => ({ id: 1 + i * 10, layout, focus: 2, cwd: "/x" })), sessions: { 2: session } });
   const split = (a: number, b: number) => ({ dir: "row", ratio: 0.5, a: { pane: a }, b: { pane: b } });
@@ -6370,6 +6381,91 @@ async function testOrchestration(root: string, first: Terminal) {
       removed && reName === "pg-1" && children2() === 1 && seats5.used === 1,
       `removed=${removed} ${reName} children=${children2()} used=${seats5.used}`,
     );
+
+    // 3단계: lead가 하위 그룹을 열자고 하면 사용자가 채팅에서 승인한다 (docs/orchestration-plan.md 3단계)
+    await saveLimits({ ...before, maxChildren: 4 });
+    ws().querySelector<HTMLElement>("[data-action=create]")!.click();
+    (await waitFor("새 오케스트레이션", () => menuItem("orch-new"), 3000).catch(() => null))?.click();
+    await waitFor("머리 탭", () => head(), 5000).catch(() => null);
+    // 앞의 시험이 쓴 창 키가 이름을 쥐고 있어 -2 등이 붙을 수 있다: 지금 참여 중인 이름을 쓴다
+    const live = await waitAsync("lead·reviewer", async () => ((m) => m.some((n) => n.startsWith("orch/lead")) && m.some((n) => n.startsWith("orch/reviewer")) && m)(await members()), 8000).catch(() => [] as string[]);
+    const leadName = live.find((n) => n.startsWith("orch/lead")) ?? "orch/lead";
+    const reviewerName = live.find((n) => n.startsWith("orch/reviewer")) ?? "orch/reviewer";
+    type Called = [string, boolean, string | null];
+    const call = (name: string, tool: string, args: object = {}) =>
+      invoke<Called>("selftest_chat_call", { project: root, name, tool, args }).catch((e): Called => [String(e), true, null]);
+    type Msg = { id: number; from: string; text: string; to: string[]; request?: { id: string }; requestResult?: { id: string; result: string; error?: string; tab?: string } };
+    const msgs = () => invoke<Msg[]>("chat_messages", { project: root });
+    const resultOf = async (id: string) => (await msgs()).filter((m) => m.requestResult?.id === id).pop()?.requestResult;
+    const leadList = await call(leadName, "list_groups");
+    const refused = await call(reviewerName, "open_group", { kind: "pg", task: "x" });
+    check(
+      "오케스트레이션 3단계: lead에게만 lead 도구(다른 참여자는 거절), list_groups는 종류·하위·한도",
+      !!leadList[2] && !leadList[1] && leadList[0].includes("- pg (PG): opens in the project folder") && !leadList[0].includes("- orchestration") && leadList[0].includes("Limit: 0 of 4") && refused[1] && refused[0].startsWith("Only the lead") && refused[2] === null,
+      `${leadList.join(" | ")} / ${refused.join(" | ")}`,
+    );
+    const chatPanel = () => ws().querySelector<HTMLElement>(".chat-panel");
+    if (!chatPanel() || chatPanel()!.style.display === "none") ws().querySelector<HTMLElement>("[data-action=chat]")?.click();
+    const reqEl = (id: string) => chatPanel()?.querySelector<HTMLElement>(`.orch-request[data-request="${id}"]`);
+    const ask = async (task: string) => /request ([0-9a-f]+)\./.exec((await call(leadName, "open_group", { kind: "pg", task }))[0])?.[1] ?? "";
+    // 승인: 하위 탭이 열리고, 결과 기록(opened), 하위 세션이 들어오면 lead 이름으로 맡길 일을 한 번
+    const r1 = await ask("pg 할 일");
+    const openBtn = await waitFor("요청 버튼", () => reqEl(r1)?.querySelector<HTMLButtonElement>("[data-action=request-open]:not(:disabled)"), 5000).catch(() => null);
+    const listedOpen = await invoke<string[]>("chat_requests", { project: root });
+    openBtn?.click();
+    await waitFor("승인으로 연 하위", () => ws().querySelector(".tab[data-orch=child]"), 8000).catch(() => null);
+    const childName = ws().querySelector(".tab[data-orch=child] .tab-title")?.textContent;
+    const reqOpened = await waitAsync("열림 기록", async () => (await resultOf(r1))?.result === "opened" && (await resultOf(r1)), 5000).catch(() => null);
+    const tasks = async () => (await msgs()).filter((m) => m.from === leadName && !m.request && m.text.includes("pg 할 일"));
+    const sent = await waitAsync("맡길 일", async () => ((t) => t.length > 0 && t)(await tasks()), 8000).catch(() => null);
+    await sleep(800);
+    const sentAgain = (await tasks()).length;
+    const used1 = await invoke<{ used: number }>("orch_count", { project: root, orch: leadList[2] ?? "" }).then((c) => c.used, () => -1);
+    check(
+      "오케스트레이션 3단계: 승인하면 하위 탭이 열리고(결과 opened) 하위 세션이 들어온 뒤 lead 이름으로 맡길 일을 한 번 보냄",
+      listedOpen.includes(r1) && childName === "pg-1" && reqOpened?.tab === "pg-1" && !!sent && sent[0].to.some((n) => n.startsWith("orch.pg-1/s")) && sentAgain === 1 && used1 === 1 && !reqEl(r1)?.querySelector("[data-action=request-open]:not(:disabled)"),
+      `${listedOpen} ${childName} ${JSON.stringify(reqOpened)} ${JSON.stringify(sent?.[0]?.to)} x${sentAgain} used=${used1}`,
+    );
+    // 거절: 열지 않고 결과 reqRejected, 다시 답할 수 없다
+    const r2 = await ask("거절할 일");
+    (await waitFor("요청 버튼", () => reqEl(r2)?.querySelector<HTMLButtonElement>("[data-action=request-reject]:not(:disabled)"), 5000).catch(() => null))?.click();
+    const reqRejected = await waitAsync("거절 기록", async () => (await resultOf(r2))?.result === "rejected", 5000).catch(() => false);
+    const again = await invoke("chat_request_answer", { project: root, request: r2, approve: true }).then(() => "ok", (e) => String(e));
+    check(
+      "오케스트레이션 3단계: 거절하면 열지 않고(결과 rejected), 끝난 요청에는 다시 답할 수 없음",
+      !!reqRejected && ws().querySelectorAll(".tab[data-orch=child]").length === 1 && again === "closed",
+      `${reqRejected} children=${ws().querySelectorAll(".tab[data-orch=child]").length} ${again}`,
+    );
+    // 한도면 승인해도 실패 (limit)
+    await saveLimits({ ...before, maxChildren: 1 });
+    const r3 = await ask("한도");
+    await invoke("chat_request_answer", { project: root, request: r3, approve: true }).catch(() => {});
+    const reqFull = await waitAsync("한도 기록", async () => ((r) => r?.result === "failed" && r)(await resultOf(r3)), 5000).catch(() => null);
+    await saveLimits({ ...before, maxChildren: 4 });
+    check("오케스트레이션 3단계: 한도면 승인해도 열지 않음 (결과 failed·limit)", reqFull?.error === "limit" && ws().querySelectorAll(".tab[data-orch=child]").length === 1, `${JSON.stringify(reqFull)}`);
+    // 자리 확정 알림이 늦어 세션이 먼저 모두 들어와도, 확정 뒤에 맡길 일을 보낸다 (3단계 리뷰 R2: 확정보다 먼저 보낸 전달은 받지 않고
+    // 다시 보낼 계기가 없었다). 자리 알림 줄을 붙잡은 채 승인하고, 하위 세션이 들어온 뒤 푼다
+    let releaseQueue: () => void = () => {};
+    devHooks.orchSendGate = new Promise<void>((r) => (releaseQueue = r));
+    const r5 = await ask("늦은 확정의 일");
+    (await waitFor("요청 버튼", () => reqEl(r5)?.querySelector<HTMLButtonElement>("[data-action=request-open]:not(:disabled)"), 5000).catch(() => null))?.click();
+    await waitFor("둘째 하위", () => ws().querySelectorAll(".tab[data-orch=child]").length === 2, 8000).catch(() => null);
+    const lateChild = [...ws().querySelectorAll(".tab[data-orch=child] .tab-title")].map((el) => el.textContent ?? "").find((n) => n !== childName) ?? "";
+    const joinedEarly = await waitAsync("하위 세션 참여", async () => (await members()).some((n) => n.startsWith(`orch.${lateChild}/s`)), 8000).catch(() => false);
+    await sleep(500);
+    devHooks.orchSendGate = undefined;
+    releaseQueue();
+    const lateSent = await waitAsync("늦은 확정 뒤 맡길 일", async () => (await msgs()).some((m) => m.from === leadName && !m.request && m.text.includes("늦은 확정의 일")), 5000).catch(() => false);
+    check("오케스트레이션 3단계: 자리 확정이 늦어 세션이 먼저 들어와도 확정 뒤에 맡길 일을 보냄", !!joinedEarly && !!lateSent, `${lateChild} joined=${joinedEarly} sent=${lateSent}`);
+    // 머리 탭을 닫으면 답을 기다리는 요청은 취소, 그 뒤 승인은 closed
+    const r4 = await ask("닫힐 일");
+    head()?.querySelector<HTMLElement>(".tab-close")?.click();
+    (await waitFor("닫기 확인", dialog, 3000).catch(() => null))?.querySelector<HTMLElement>("[data-action=orch-close-all]")?.click();
+    await waitFor("묶음 닫힘", () => !ws().querySelector(".tab[data-orch]"), 3000).catch(() => null);
+    const reqCancelled = await waitAsync("취소 기록", async () => (await resultOf(r4))?.result === "cancelled", 5000).catch(() => false);
+    const reqLate = await invoke("chat_request_answer", { project: root, request: r4, approve: true }).then(() => "ok", (e) => String(e));
+    const left = await invoke<string[]>("chat_requests", { project: root });
+    check("오케스트레이션 3단계: 머리 탭을 닫으면 답을 기다리던 요청은 취소, 그 뒤 승인은 거절", !!reqCancelled && reqLate === "closed" && left.length === 0, `${reqCancelled} ${reqLate} ${left}`);
   } finally {
     devHooks.orchSendGate = undefined;
     devHooks.confirm = confirmBefore;

@@ -175,6 +175,7 @@
     { "files": ["src-tauri/src/convo.rs"], "steps": ["sessionCli", "cliChip"] },
     { "files": ["src/page.ts"], "steps": ["pageReload"] },
     { "files": ["src-tauri/src/orch.rs"], "steps": ["orchestration"] },
+    { "files": ["src/orchRequest.tsx"], "steps": ["orchestration"] },
     { "files": ["src/GroupPickDialog.tsx"], "steps": ["groupPick"] },
     { "files": ["src/GroupsDialog.tsx"], "steps": ["groupsDialog"] },
     {

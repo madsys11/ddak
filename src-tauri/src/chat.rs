@@ -49,6 +49,38 @@ pub struct Message {
     // 세션을 다시 시작한 기록 (restarts.rs)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart: Option<RestartRecord>,
+    // 오케스트레이션 lead가 하위 그룹을 열자고 한 요청과 그 결과 (orch.rs, docs/orchestration-plan.md 3단계)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<RequestRecord>,
+    #[serde(default, rename = "requestResult", skip_serializing_if = "Option::is_none")]
+    pub request_result: Option<RequestResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RequestRecord {
+    // 요청 id (답할 때 가리킨다. 답을 기다리는 동안만 답할 수 있다. 무작위라 앱을 다시 켜도 겹치지 않는다)
+    pub id: String,
+    // 요청한 lead (참여자 이름)
+    pub member: String,
+    // 열 그룹 종류 (id와 이름)
+    pub kind: String,
+    #[serde(rename = "kindName")]
+    pub kind_name: String,
+    // 맡길 일
+    pub task: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RequestResult {
+    pub id: String,
+    // opened · rejected · failed · cancelled
+    pub result: String,
+    // failed의 까닭 (limit · timeout · setup · reload)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    // opened: 연 하위 탭 이름
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -113,6 +145,8 @@ pub enum Record {
     Answer(Answer),
     Mode(ModeChange),
     Restart(RestartRecord),
+    Request(RequestRecord),
+    RequestResult(RequestResult),
 }
 
 struct Member {
@@ -125,6 +159,8 @@ struct Member {
     last_read: Option<u64>,
     // codex가 도구 호출에 실어 보낸 마지막 대화 ID (codex_thread). 바뀌었을 때만 알린다
     thread: Option<String>,
+    // 오케스트레이션 lead면 그 orchId (list_groups·open_group을 이 참여자에게만 보인다, orch.rs)
+    lead: Option<String>,
 }
 
 // 프로젝트의 키 → 이름 (<slug>.names.json). saved: 파일을 읽었거나 없었다 (읽지 못했으면 덮어쓰지 않는다).
@@ -235,7 +271,11 @@ pub struct Chats {
     // 프론트의 cur를 되돌리고 이후는 같은 ID라 알리지 않아 앞 대화로 이어 갔다 (리뷰 R19). 갱신과 알림을 이것 하나로 묶는다.
     // inner보다 먼저 잡는다 (알림 안에서 inner를 잡는다)
     session_order: Mutex<()>,
+    // lead 도구 (list_groups·open_group). 앱이 뜰 때 정한다 (lib.rs → orch.rs lead_tool): (프로젝트, 내 이름, orchId, 도구, 인자) → (글, 오류)
+    lead_tools: std::sync::OnceLock<LeadTools>,
 }
+
+pub type LeadTools = Box<dyn Fn(&Path, &str, &str, &str, &Value) -> (String, bool) + Send + Sync>;
 
 // 추측할 수 없는 토큰
 fn token() -> String {
@@ -302,7 +342,7 @@ fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
 impl Chats {
     // 서버 없이 (저장·참여만. 테스트용)
     pub(crate) fn new(dir: PathBuf, on_message: OnMessage, port: u16) -> Arc<Chats> {
-        Arc::new(Chats { inner: Mutex::new(Inner { wake_limit: DEFAULT_WAKE_LIMIT, ..Inner::default() }), dir, port, on_message, started: now_ms(), session_order: Mutex::new(()) })
+        Arc::new(Chats { inner: Mutex::new(Inner { wake_limit: DEFAULT_WAKE_LIMIT, ..Inner::default() }), dir, port, on_message, started: now_ms(), session_order: Mutex::new(()), lead_tools: std::sync::OnceLock::new() })
     }
 
     // 서버를 띄운다. 포트를 못 열면 오류 (채팅 없이 세션은 뜬다: {chat}이 빈 값이 된다)
@@ -377,7 +417,7 @@ impl Chats {
                 unique
             }
         };
-        inner.members.insert(t.clone(), Member { project: project.to_path_buf(), name: assigned.clone(), key, last_read: None, thread: None });
+        inner.members.insert(t.clone(), Member { project: project.to_path_buf(), name: assigned.clone(), key, last_read: None, thread: None, lead: None });
         drop(inner);
         (self.on_message)(project, Change::Members);
         (t.clone(), format!("http://127.0.0.1:{}/mcp/{t}", self.port), assigned)
@@ -508,15 +548,35 @@ impl Chats {
         self.inner.lock().unwrap().members.get(token).map(|m| (m.project.clone(), m.name.clone()))
     }
 
+    // 이 참여자를 오케스트레이션 lead로 (창을 띄울 때, pty.rs join_chat)
+    pub fn set_lead(&self, token: &str, orch: Option<String>) {
+        if let Some(m) = self.inner.lock().unwrap().members.get_mut(token) {
+            m.lead = orch;
+        }
+    }
+
+    // lead 도구를 정한다 (앱이 뜰 때 한 번)
+    pub fn set_lead_tools(&self, tools: LeadTools) {
+        let _ = self.lead_tools.set(tools);
+    }
+
+    // 이 창 키들이 모두 지금 참여 중이면 그 이름들 (하나라도 없으면 None)
+    pub fn names_of_keys(&self, project: &Path, keys: &[String]) -> Option<Vec<String>> {
+        let inner = self.inner.lock().unwrap();
+        keys.iter().map(|k| inner.members.values().find(|m| m.project == project && &m.key == k).map(|m| m.name.clone())).collect()
+    }
+
     // 기록을 붙인다: 받는 사람(to)을 정해서, 멘션·자동 깨우기 셈 없이 (선택 창과 그 답 prompts.rs, 모드 바꾸기 modes.rs). 받는 사람이 세션이 아니면
     // 아무도 깨우지 않는다. 알림은 on_message가 메시지를 보고 정한다
     pub fn post_note(&self, project: &Path, from: &str, text: &str, to: Vec<String>, record: Record, via: Option<&str>) -> Result<Message, String> {
-        let (mut prompt, mut answer, mut mode, mut restart) = (None, None, None, None);
+        let (mut prompt, mut answer, mut mode, mut restart, mut request, mut request_result) = (None, None, None, None, None, None);
         match record {
             Record::Prompt(p) => prompt = Some(p),
             Record::Answer(a) => answer = Some(a),
             Record::Mode(m) => mode = Some(m),
             Record::Restart(r) => restart = Some(r),
+            Record::Request(r) => request = Some(r),
+            Record::RequestResult(r) => request_result = Some(r),
         }
         let message = {
             let mut inner = self.inner.lock().unwrap();
@@ -525,7 +585,7 @@ impl Chats {
             let floor = inner.floors.get(project).copied().unwrap_or(0);
             let room = inner.rooms.get_mut(project).unwrap();
             let id = room.iter().map(|m| m.id).max().unwrap_or(0).max(floor) + 1;
-            let message = Message { id, time: now_ms(), from: from.to_string(), text: text.to_string(), to, held: false, via: via.map(str::to_string), prompt, answer, mode, restart };
+            let message = Message { id, time: now_ms(), from: from.to_string(), text: text.to_string(), to, held: false, via: via.map(str::to_string), prompt, answer, mode, restart, request, request_result };
             let line = serde_json::to_string(&message).map_err(|e| e.to_string())?;
             std::fs::create_dir_all(&self.dir).and_then(|()| append_line(&file, &line)).map_err(|e| e.to_string())?;
             room.push(message.clone());
@@ -569,7 +629,7 @@ impl Chats {
             let floor = inner.floors.get(project).copied().unwrap_or(0);
             let room = inner.rooms.get_mut(project).unwrap();
             let id = room.iter().map(|m| m.id).max().unwrap_or(0).max(floor) + 1;
-            let message = Message { id, time: now_ms(), from: from.to_string(), text: text.to_string(), to, held, via: via.map(str::to_string), prompt: None, answer: None, mode: None, restart: None };
+            let message = Message { id, time: now_ms(), from: from.to_string(), text: text.to_string(), to, held, via: via.map(str::to_string), prompt: None, answer: None, mode: None, restart: None, request: None, request_result: None };
             let line = serde_json::to_string(&message).map_err(|e| e.to_string())?;
             std::fs::create_dir_all(&self.dir).and_then(|()| append_line(&file, &line)).map_err(|e| e.to_string())?;
             room.push(message.clone());
@@ -898,7 +958,7 @@ impl Chats {
                 }))
             }
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": tools() })),
+            "tools/list" => Ok(json!({ "tools": tools(self.inner.lock().unwrap().members.get(token).is_some_and(|m| m.lead.is_some())) })),
             "tools/call" => {
                 self.follow_codex_thread(token, &params);
                 Ok(self.call(token, &params))
@@ -933,7 +993,7 @@ impl Chats {
     // 도구 실행 결과 (MCP tools/call result). 도구 오류는 isError로 알린다.
     fn call(&self, token: &str, params: &Value) -> Value {
         let text = |t: String, error: bool| json!({ "content": [{ "type": "text", "text": t }], "isError": error });
-        let Some((project, me)) = self.inner.lock().unwrap().members.get(token).map(|m| (m.project.clone(), m.name.clone())) else {
+        let Some((project, me, lead)) = self.inner.lock().unwrap().members.get(token).map(|m| (m.project.clone(), m.name.clone(), m.lead.clone())) else {
             return text("You are no longer in the chat room.".into(), true);
         };
         let args = params.get("arguments").cloned().unwrap_or(json!({}));
@@ -985,6 +1045,14 @@ impl Chats {
                     .collect();
                 text(lines.join("\n"), false)
             }
+            // lead 도구: lead가 아닌 참여자는 이름을 알고 불러도 거절한다 (계획 확인 질문 1)
+            name @ ("list_groups" | "open_group") => match (lead, self.lead_tools.get()) {
+                (Some(orch), Some(tools)) => {
+                    let (t, error) = tools(&project, &me, &orch, name, &args);
+                    text(t, error)
+                }
+                _ => text("Only the lead of an orchestration can use this tool.".into(), true),
+            },
             other => text(format!("Unknown tool: {other}"), true),
         }
     }
@@ -1140,6 +1208,20 @@ pub fn selftest_chat_post(state: tauri::State<'_, ChatsState>, project: String, 
     chats.post(&real(&project), &from, &text)
 }
 
+// 자체 테스트: 지금 참여 중인 그 이름의 참여자가 MCP 도구를 부른 것처럼 (lead 도구, 오케스트레이션 3단계). (글, 오류)
+// lead: 그 참여자가 lead인지와 그 orchId도 함께 돌려준다
+#[tauri::command]
+pub fn selftest_chat_call(state: tauri::State<'_, ChatsState>, project: String, name: String, tool: String, args: Value) -> Result<(String, bool, Option<String>), String> {
+    let chats = std::env::var_os("DDAK_SELFTEST").and(state.0.as_ref()).ok_or("selftest only")?;
+    let project = real(&project);
+    let (token, lead) = {
+        let inner = chats.inner.lock().unwrap();
+        inner.members.iter().find(|(_, m)| m.project == project && m.name == name).map(|(t, m)| (t.clone(), m.lead.clone())).ok_or("no such member")?
+    };
+    let v = chats.call(&token, &json!({ "name": tool, "arguments": args }));
+    Ok((v["content"][0]["text"].as_str().unwrap_or("").to_string(), v["isError"].as_bool().unwrap_or(false), lead))
+}
+
 #[tauri::command]
 pub fn selftest_chat_leave(state: tauri::State<'_, ChatsState>, token: String) {
     if let Some(chats) = std::env::var_os("DDAK_SELFTEST").and(state.0.as_ref()) {
@@ -1149,8 +1231,14 @@ pub fn selftest_chat_leave(state: tauri::State<'_, ChatsState>, token: String) {
 
 // 대화를 모두 지운다 (사용자. 채팅 패널에서 확인을 받은 뒤)
 #[tauri::command]
-pub fn chat_clear(state: tauri::State<'_, ChatsState>, project: String) -> Result<(), String> {
-    chats_of(&state)?.clear(&real(&project))
+pub fn chat_clear(app: tauri::AppHandle, state: tauri::State<'_, ChatsState>, project: String) -> Result<(), String> {
+    use tauri::Manager;
+    let project = real(&project);
+    chats_of(&state)?.clear(&project)?;
+    // 답을 기다리던 lead 요청은 취소로 끝낸다 (지운 뒤의 첫 기록)
+    let done = app.state::<crate::orch::Orchs>().cancel_project(&project);
+    crate::orch::finished(&app, done, None);
+    Ok(())
 }
 
 // 사용자에게 온 안 읽은 메시지 수 (Chats::unread. 사이드바·Dock 배지)
@@ -1215,8 +1303,9 @@ pub fn chat_members(state: tauri::State<'_, ChatsState>, project: String) -> Res
     Ok(chats_of(&state)?.members(&real(&project)))
 }
 
-fn tools() -> Value {
-    json!([
+// lead: 오케스트레이션 lead면 list_groups·open_group도 (orch.rs)
+fn tools(lead: bool) -> Value {
+    let mut all = json!([
         {
             "name": "list_members",
             "description": "List who is in this project's chat room: the user and the sessions of every work group, named group/role. Marks which one is you.",
@@ -1242,7 +1331,29 @@ fn tools() -> Value {
                 }
             }
         }
-    ])
+    ]);
+    if lead {
+        let list = all.as_array_mut().unwrap();
+        list.push(json!({
+            "name": "list_groups",
+            "description": "List the kinds of work group you can open under your orchestration (id, name, where it opens, what it is for), the work groups open under it now with their state, and the limit.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }));
+        list.push(json!({
+            "name": "open_group",
+            "description": "Ask the user to open a work group of this kind under your orchestration. It opens only after the user approves in the chat; the result is posted to you. \
+                Once its sessions join the chat, ddak sends them the task in your name.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "description": "The work group kind id from list_groups." },
+                    "task": { "type": "string", "description": "The task to hand to the new work group's sessions." }
+                },
+                "required": ["kind", "task"]
+            }
+        }));
+    }
+    all
 }
 
 #[cfg(test)]
@@ -1634,7 +1745,7 @@ mod tests {
         let dir = temp("broken");
         let p = Path::new("/p/b");
         let chats = Chats::new(dir.clone(), Box::new(|_, _| ()), 0);
-        let line = |id: u64| serde_json::to_string(&Message { id, time: 0, from: USER.into(), text: format!("m{id}"), to: vec![], held: false, via: None, prompt: None, answer: None, mode: None, restart: None }).unwrap();
+        let line = |id: u64| serde_json::to_string(&Message { id, time: 0, from: USER.into(), text: format!("m{id}"), to: vec![], held: false, via: None, prompt: None, answer: None, mode: None, restart: None, request: None, request_result: None }).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         let mut bytes = format!("{}\n", line(1)).into_bytes();
         bytes.extend(b"\xff\xfe broken\n");
@@ -1835,6 +1946,15 @@ mod tests {
         let (_, list) = rpc(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }));
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, ["list_members", "post_message", "read_messages"]);
+        // lead 도구는 lead에게만 보이고, 다른 참여자가 이름을 알고 불러도 거절한다 (오케스트레이션 3단계)
+        chats.set_lead_tools(Box::new(|_, me, orch, tool, _| (format!("{tool} by {me} for {orch}"), false)));
+        assert!(call("open_group", json!({ "kind": "dev", "task": "x" })).starts_with("Only the lead"));
+        chats.set_lead(&token, Some("O".into()));
+        let (_, list) = rpc(json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }));
+        let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["list_members", "post_message", "read_messages", "list_groups", "open_group"]);
+        assert_eq!(call("list_groups", json!({})), "list_groups by origin/dev for O");
+        chats.set_lead(&token, None);
 
         chats.post(project, USER, "@origin/dev first").unwrap();
         assert!(call("post_message", json!({ "text": "@user ok" })).contains("Notified: user"));

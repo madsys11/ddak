@@ -65,7 +65,20 @@ export const childKey = (tab: Tab) => tab.worktree ?? tab.instance ?? String(tab
 // 찾는다), codexSince: 그 세대를 시작한 시각 (src-tauri/src/convo.rs, docs/session-cli-plan.md "codex 대화 찾기")
 // fresh: 이름 줄에서 CLI를 바꿔 새 대화로 시작한 창 (docs/session-cli-plan.md 3단계). 대화 근거(claude 훅·codex 대화 ID)가 오기
 // 전에 앱을 다시 켜도 이어서 하기로 옛 대화를 열지 않게 저장한다. claude는 미리 정한 cur의 기록이 없으면 그 ID로 새로 시작한다
-export type PaneSession = Session & { setup?: boolean; sid?: string; cur?: string; curAt?: string; prompt?: string; resumed?: boolean; codexMark?: string; codexSince?: string; fresh?: boolean };
+// lead: 오케스트레이션 머리 탭을 열 때 그 그룹의 첫 세션으로 만든 창 (lead 도구, 3단계 리뷰 R4: 이름으로 정하면 같은 이름의 세션도 받았다)
+export type PaneSession = Session & { setup?: boolean; sid?: string; cur?: string; curAt?: string; prompt?: string; resumed?: boolean; codexMark?: string; codexSince?: string; fresh?: boolean; lead?: boolean };
+
+// 머리 탭의 lead 창: lead 표시가 있는 창. 표시가 없는 예전 머리 탭(2단계에서 연 것)은 그 그룹의 첫 세션 이름인 창 중 가장 먼저 만든 것
+// (창 번호가 가장 작은 것). 그 밖의 탭은 없음
+export function leadPane(tab: Tab, sessions: Record<number, PaneSession>, firstName: string | undefined): number | null {
+  if (!tab.orchId) return null;
+  const panes = paneIds(tab.layout).filter((p) => sessions[p]?.command && !sessions[p]?.setup);
+  const marked = panes.filter((p) => sessions[p]?.lead);
+  if (marked.length) return Math.min(...marked);
+  if (panes.some((p) => sessions[p]?.lead === false)) return null;
+  const named = panes.filter((p) => sessions[p]?.name === firstName);
+  return named.length ? Math.min(...named) : null;
+}
 
 // 새 창의 세션: 창마다 새 sid, codex면 새 세대의 창 표시
 export function newPaneSession(session: Session, extra: Partial<PaneSession> = {}): PaneSession {
@@ -169,7 +182,8 @@ function isSession(v: unknown): v is PaneSession {
     (v.cli === undefined || v.cli === "claude" || v.cli === "codex") &&
     isOptString(v.codexMark) &&
     isOptString(v.codexSince) &&
-    (v.fresh === undefined || typeof v.fresh === "boolean")
+    (v.fresh === undefined || typeof v.fresh === "boolean") &&
+    (v.lead === undefined || typeof v.lead === "boolean")
   );
 }
 

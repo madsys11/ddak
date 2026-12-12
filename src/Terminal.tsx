@@ -79,7 +79,8 @@ type Props = {
   onPty?: (id: number) => void;
   // 채팅방에 참여할 세션: 프로젝트(원본 폴더), 참여자 이름, 창마다 고정인 키. 인자의 {chat}이 이 창의 MCP 주소로 바뀐다
   // (src-tauri/src/chat.rs)
-  chat?: { project: string; name: string; key: string };
+  // lead: 오케스트레이션 머리 탭의 lead 세션이면 그 orchId (lead 도구, src-tauri/src/orch.rs)
+  chat?: { project: string; name: string; key: string; lead?: string | null };
   // 채팅 깨우기를 기다리는지 바뀔 때 (src-tauri/src/pty.rs wake). wakeNow: 기다리지 않고 바로 깨운다
   onWake?: (pending: boolean, wakeNow: () => void) => void;
   // 앞에서 도는 프로그램의 상태(OSC 7501)와 사용자를 기다리는지(그 상태나 화면의 선택 창)가 바뀔 때 (src/programStatus.ts)

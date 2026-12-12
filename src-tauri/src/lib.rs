@@ -84,6 +84,9 @@ pub fn run() {
             menu::install(app.handle());
             notify::init(app.handle());
             let chats = chat::install(app.handle());
+            if let Some(c) = &chats.0 {
+                c.set_lead_tools(orch::lead_tools(app.handle().clone()));
+            }
             let mobile = mobile::install(app.handle(), chats.0.clone());
             app.manage(chats);
             app.manage(mobile);
@@ -183,6 +186,11 @@ pub fn run() {
             orch::orch_failed,
             orch::orch_closed,
             orch::orch_sync,
+            orch::orch_state,
+            orch::orch_deliver,
+            orch::orch_setup_failed,
+            orch::chat_requests,
+            orch::chat_request_answer,
             chat::chat_waiting,
             chat::chat_wake_member,
             chat::chat_unread,
@@ -194,6 +202,7 @@ pub fn run() {
             limits::limits_get,
             limits::limits_set,
             chat::selftest_chat_join,
+            chat::selftest_chat_call,
             chat::selftest_chat_leave,
             chat::selftest_chat_post,
             mobile::mobile_status,
