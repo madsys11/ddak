@@ -781,13 +781,15 @@ async function testChatFilterUnit() {
     { id: 7, from: "user", to: [], answer: { member: "origin/dev" } }, // 선택 창 답 기록 (prompts.rs prompt_result)
     { id: 8, from: "user", to: [], mode: { member: "web/dev" } }, // 권한 모드 기록 (modes.rs mode_result)
     { id: 9, from: "origin/dev", to: ["user"], prompt: { id: "q" } }, // 선택 창
+    { id: 10, from: "origin/dev", to: ["user", "origin/rev"] }, // 사용자와 다른 세션이 함께 받음
   ];
   const ids = (mine: boolean, group: string | null) => applyFilter(msgs, { mine, group }).shown.map((m) => m.id).join(",");
   const got = [ids(false, null), ids(true, null), ids(false, "origin"), ids(false, "web"), ids(true, "web")];
-  check("채팅 필터: 없음·나에게 온 것만·작업그룹(origin, web)·둘 다", got.join(" / ") === "1,2,3,4,5,6,7,8,9 / 3,4,9 / 1,2,3,4,6,7,9 / 4,5,6,8 / 4", got.join(" / "));
+  // 나에게만 온 것: 받은 사람이 user 하나뿐인 것 (@all인 4, 함께 받은 10은 빠짐)
+  check("채팅 필터: 없음·나에게만 온 것·작업그룹(origin, web)·둘 다", got.join(" / ") === "1,2,3,4,5,6,7,8,9,10 / 3,9 / 1,2,3,4,6,7,9,10 / 4,5,6,8 / ", got.join(" / "));
   const web = applyFilter(msgs, { mine: false, group: "web" });
   const mine = applyFilter(msgs, { mine: true, group: null });
-  check("채팅 필터: 숨긴 수와 그중 나에게 온 수", web.hidden === 5 && web.hiddenToMe === 2 && mine.hidden === 6 && mine.hiddenToMe === 0, `${web.hidden}/${web.hiddenToMe} ${mine.hidden}/${mine.hiddenToMe}`);
+  check("채팅 필터: 숨긴 수와 그중 나에게만 온 수", web.hidden === 6 && web.hiddenToMe === 2 && mine.hidden === 8 && mine.hiddenToMe === 0, `${web.hidden}/${web.hiddenToMe} ${mine.hidden}/${mine.hiddenToMe}`);
   const groups = groupsIn(msgs, ["user", "ops/x"]).join(",");
   const kept = groupsIn([], [], "gone").join(",");
   // 답·모드 기록에만 나오는 그룹도 고를 수 있다 (from user, to [])
@@ -895,11 +897,11 @@ async function testChatFilter(root: string) {
   const tokens = await Promise.all(names.map((name) => invoke<string>("selftest_chat_join", { project: root, name })));
   try {
     await invoke("chat_post", { project: root, text: "@origin/fa F1" });
-    for (const [from, text] of [["origin/fa", "@origin/fb F2"], ["origin/fa", "@user F3"], ["web/fa", "@origin/fb F4"], ["web/fa", "@user F5"]]) {
+    for (const [from, text] of [["origin/fa", "@origin/fb F2"], ["origin/fa", "@user F3"], ["web/fa", "@origin/fb F4"], ["web/fa", "@user F5"], ["origin/fa", "@user @origin/fb F6"]]) {
       await invoke("selftest_chat_post", { project: root, from, text });
     }
     const marks = () => [...panel().querySelectorAll(".chat-text")].map((e) => (e.textContent ?? "").match(/\bF\d\b/)?.[0]).filter(Boolean).join(",");
-    await waitFor("필터 메시지", () => marks() === "F1,F2,F3,F4,F5", 5000).catch(() => null);
+    await waitFor("필터 메시지", () => marks() === "F1,F2,F3,F4,F5,F6", 5000).catch(() => null);
     const total = (await invoke<unknown[]>("chat_messages", { project: root })).length;
     const hidden = () => Number(panel().querySelector<HTMLElement>(".chat-filter-hidden")?.dataset.hidden ?? 0);
     const hiddenToMe = () => Number(panel().querySelector<HTMLElement>(".chat-filter-hidden")?.dataset.hiddenToMe ?? 0);
@@ -959,13 +961,13 @@ async function testChatFilter(root: string) {
     const cleared = { marks: marks(), noHidden: !panel().querySelector(".chat-filter-hidden"), stored: JSON.parse(localStorage.getItem(CHAT_FILTER_KEY) ?? "{}")[root] ?? null, all: tabs()[0]?.getAttribute("aria-pressed") };
     check("채팅 필터 (맥): 탭은 전체가 먼저, 작업그룹은 참여자와 메시지에서", allFirst && ["origin", "solo", "web"].every((g) => options.includes(g)), `${allFirst} ${options.join(",")}`);
     check(
-      "채팅 필터 (맥): 나에게 온 것만 → 내가 보낸 것은 빠짐, 숨긴 수는 받은 메시지 전체 기준",
+      "채팅 필터 (맥): 나에게만 온 것 → 내가 보낸 것과 다른 세션과 함께 받은 것(F6)은 빠짐, 숨긴 수는 받은 메시지 전체 기준",
       onlyMine.marks === "F3,F5" && onlyMine.hidden === total - onlyMine.shown && onlyMine.hidden > 0 && onlyMine.pressed === "true",
       `${JSON.stringify(onlyMine)} total=${total}`,
     );
     check("채팅 필터 (맥): 작업그룹(web)과 함께 켜면 둘 다 맞는 것만, web만이면 그룹 사이 메시지도", mineWeb === "F5" && webOnly.marks === "F4,F5" && webOnly.toMe >= 1, `${mineWeb} ${JSON.stringify(webOnly)}`);
     check("채팅 필터 (맥): 프로젝트마다 기억 (켠 것만 저장, 다 끄면 지움)", stored?.group === "web" && stored?.mine === false && cleared.stored === null, `${JSON.stringify(stored)} ${JSON.stringify(cleared.stored)}`);
-    check("채팅 필터 (맥): 맞는 메시지가 없으면 안내, 전체 탭이면 모두 보임", empty && cleared.marks === "F1,F2,F3,F4,F5" && cleared.noHidden && cleared.all === "true", `${empty} ${JSON.stringify(cleared)}`);
+    check("채팅 필터 (맥): 맞는 메시지가 없으면 안내, 전체 탭이면 모두 보임", empty && cleared.marks === "F1,F2,F3,F4,F5,F6" && cleared.noHidden && cleared.all === "true", `${empty} ${JSON.stringify(cleared)}`);
     // 탭이 패널 폭보다 많으면 다음 줄로: 가로로 밀면 Windows 마우스 휠로는 넘친 탭에 닿을 수 없었다. 모든 탭이 탭 묶음 안에 있고
     // 묶음이 가로로 넘치지 않는지, 토글은 그대로 보이는지 본다. 탭은 지난 메시지의 그룹까지 쌓이므로 묶음은 세 줄까지만 보이고
     // 세로로 밀어 마지막 탭에 닿으며, 채팅 본문과 입력란은 패널 안에 남아야 한다 (리뷰 R13)

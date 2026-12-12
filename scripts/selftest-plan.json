@@ -32,7 +32,7 @@
     ]
   },
   "full": {
-    "why": "여러 단계가 함께 쓰는 바탕(앱 뼈대, 터미널, 탭 상태, 문구·테마·스타일, 빌드·설정, Rust 진입점·PTY·메뉴·상태 저장)과 고르기 자체(이 표, 고르는 스크립트, selftest.sh)는 전체를 돌린다",
+    "why": "여러 단계가 함께 쓰는 바탕(앱 뼈대, 터미널, 탭 상태, 문구 처리(src/i18n/index.ts)·테마·스타일, 빌드·설정, Rust 진입점·PTY·메뉴·상태 저장)과 고르기 자체(이 표, 고르는 스크립트, selftest.sh)는 전체를 돌린다",
     "files": [
       "index.html",
       "package.json",
@@ -44,6 +44,7 @@
       "scripts/selftest-changed.mjs",
       "scripts/selftest-plan.json",
       "src/main.tsx",
+      "src/i18n/index.ts",
       "src/App.tsx",
       "src/App.css",
       "src/Workspace.tsx",
@@ -57,7 +58,6 @@
       "src/devHooks.ts",
       "src/prefs.tsx",
       "src/themes.ts",
-      "src/i18n/**",
       "src/errors.ts",
       "src/useProjects.ts",
       "src/useGroups.ts",
@@ -176,6 +176,7 @@
     { "files": ["src/page.ts"], "steps": ["pageReload"] },
     { "files": ["src-tauri/src/orch.rs"], "steps": ["orchestration"] },
     { "files": ["src/orchRequest.tsx"], "steps": ["orchestration", "groupListUnit"] },
+    { "files": ["src/i18n/en.ts", "src/i18n/ko.ts"], "steps": [], "why": "문구 사전(index.ts의 translate 등 실행 코드는 full): 키가 빠지면 tsc가 실패하고, 시험은 문구를 translate로 비교한다. 함께 바뀐 다른 파일의 단계가 그 문구를 쓰는 화면을 본다 (2026-12-12 사용자: 간단한 변경에 전체를 돌리지 않는다)" },
     { "files": ["src/GroupPickDialog.tsx"], "steps": ["groupPick"] },
     { "files": ["src/GroupsDialog.tsx"], "steps": ["groupsDialog"] },
     {

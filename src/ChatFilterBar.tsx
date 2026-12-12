@@ -3,7 +3,7 @@ import { ORCH_BUNDLE, isActive, type ChatFilter } from "./chatFilter";
 
 type T = (key: MessageKey, vars?: Record<string, string | number>) => string;
 
-// 채팅 필터 줄 (src/chatFilter.ts): 작업그룹 탭 (전체 + 그룹마다 하나, 넘치면 맥 패널은 다음 줄로, 폰은 가로로 밀림), "나에게 온 것만" 토글, 숨긴 수.
+// 채팅 필터 줄 (src/chatFilter.ts): 작업그룹 탭 (전체 + 그룹마다 하나, 넘치면 맥 패널은 다음 줄로, 폰은 가로로 밀림), "나에게만 온 것" 토글, 숨긴 수.
 // 맥 채팅 패널과 폰 채팅이 같이 쓴다 (모양은 각자의 CSS: App.css·mobile.css의 .chat-filter)
 export function ChatFilterBar({ filter, groups, hidden, hiddenToMe, t, onChange }: {
   filter: ChatFilter;

@@ -30,7 +30,8 @@
   `--plan`은 고른 결과만 보인다. 표에 없는 파일이나 여러 곳이 쓰는 파일이 바뀌면 전체가 돈다).
   단계를 직접 고르려면 `SELFTEST_SCENARIOS=main SELFTEST_ONLY="addSession" scripts/selftest.sh`
   (기본 단계 `projectStart`·`terminalReady`와, 고른 단계가 기대는 앞 단계도 함께 돈다).
-  전체 `scripts/selftest.sh`는 리뷰를 요청하기 전에 한 번 돌린다. 단계마다 걸린 시간이 `INFO  단계`로 나온다.
+  리뷰를 요청하기 전에는 바뀐 파일에 맞는 단계(`selftest-changed`가 고른 것)를 돌린다. 전체 `scripts/selftest.sh`는 여러 기능에
+  걸친 변경이나, 커밋할 단계 묶음(계획의 한 단계 등)을 마칠 때 리뷰 전에 한 번 돌린다. 단계마다 걸린 시간이 `INFO  단계`로 나온다.
 - 테스트를 추가하면 수정을 잠시 끄고 돌려서 그 테스트가 실제로 실패하는지 확인한다 (그 단계만 돌리면 된다).
   새 단계는 혼자 돌려 보고, 앞 단계에 기대면 `scripts/selftest-plan.json`의 `deps`에 적는다.
   새 파일을 만들면 그 표의 `rules`(파일 → 단계)에도 넣고, 표를 고치면 `node scripts/selftest-changed.mjs --check`를 돌린다.

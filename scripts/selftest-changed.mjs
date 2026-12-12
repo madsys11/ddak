@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// 바뀐 파일에 맞는 검사만 돌린다 (고치는 동안). 리뷰를 요청하기 전에는 전체 scripts/selftest.sh를 한 번 돌린다.
+// 바뀐 파일에 맞는 검사만 돌린다 (고치는 동안, 그리고 리뷰를 요청하기 전). 전체 scripts/selftest.sh는 여러 기능에 걸친 변경이나
+// 커밋할 단계 묶음을 마칠 때 리뷰 전에 한 번 돌린다 (CLAUDE.md 테스트).
 // 사용법: node scripts/selftest-changed.mjs [--plan] [--base <커밋>] [--files <a,b>] [--check]
 //   기본: HEAD 대비 커밋 안 한 변경(스테이징·작업 트리)과 추적하지 않는 새 파일.
 //   --base <커밋>: 그 커밋 대비 (이미 커밋한 변경까지). --plan: 고른 결과만 보이고 돌리지 않는다.

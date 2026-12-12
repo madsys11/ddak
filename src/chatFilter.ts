@@ -1,6 +1,8 @@
 // 채팅 필터 (docs/spec.md "채팅방 설계" 필터, docs/reviews/2026-11-02-chat-filter.md): 맥 채팅 패널(ChatPanel.tsx)과
 // 폰 채팅(mobile/MobileApp.tsx)이 같이 쓴다. 보이는 것만 거른다 (읽음·알림·서버는 그대로).
-// - mine: 받은 사람에 사용자가 있는 메시지 ("나에게 온 것만". @all이면 사용자도 받는다. 사용자가 보낸 것은 빠진다).
+// - mine: 받은 사람이 user 하나뿐인 메시지 ("나에게만 온 것"). 다른 세션도 함께 받은 것(여럿에게 간 @all 포함)과 사용자가 보낸
+//   것은 빠진다. 다른 세션이 없는 방의 @all은 받은 사람이 user뿐이라 든다 (보낸 사람은 받은 사람에서 빠진다, chat.rs).
+//   2026-12-12 사용자 요청: 함께 받은 것까지 보이면 너무 많다.
 // - group: 그 작업그룹에 속한 참여자가 관계된 메시지. 관계된 참여자 = 보낸 사람, 받은 사람, 그리고 선택 창 답·권한 모드 기록의
 //   대상 세션 (이 기록은 from이 user, to가 비어 있고 대상은 member에만 있다: prompts.rs prompt_result, modes.rs mode_result).
 // - 둘 다면 둘 다 맞는 것.
@@ -22,6 +24,9 @@ export const involved = (m: Filterable): string[] => [m.from, ...m.to, ...(m.ans
 
 export const isActive = (f: ChatFilter) => f.mine || f.group !== null;
 
+// 사용자 한 사람에게만 온 메시지
+export const toMeOnly = (m: { to: string[] }) => m.to.length === 1 && m.to[0] === USER;
+
 // 오케스트레이션 묶음 탭 (docs/orchestration-plan.md 2단계): `orch`(머리)와 `orch.`으로 시작하는 하위 그룹을 모두 보인다.
 // 참여자 이름에 쓰일 수 없는 값 (작업그룹 이름에 *가 없다)
 export const ORCH_BUNDLE = "orch*";
@@ -30,7 +35,7 @@ const isOrch = (g: string | null) => g === "orch" || !!g?.startsWith("orch.");
 export const inGroup = (g: string | null, chosen: string) => (chosen === ORCH_BUNDLE ? isOrch(g) : g === chosen);
 
 export function matches(m: Filterable, f: ChatFilter): boolean {
-  if (f.mine && !m.to.includes(USER)) return false;
+  if (f.mine && !toMeOnly(m)) return false;
   return f.group === null || involved(m).some((n) => inGroup(groupOf(n), f.group!));
 }
 
@@ -60,7 +65,7 @@ export function everyoneMention(chips: string[], group: string | null): string |
   return chips.length > 1 ? chips.join(" @") : null;
 }
 
-// 보일 메시지와 숨긴 수 (그중 사용자가 받은 것). 받은 메시지 전체 기준
+// 보일 메시지와 숨긴 수 (그중 사용자 한 사람에게만 온 것). 받은 메시지 전체 기준
 export function applyFilter<M extends Filterable>(messages: M[], f: ChatFilter) {
   if (!isActive(f)) return { shown: messages, hidden: 0, hiddenToMe: 0 };
   const shown: M[] = [];
@@ -70,7 +75,7 @@ export function applyFilter<M extends Filterable>(messages: M[], f: ChatFilter) 
     if (matches(m, f)) shown.push(m);
     else {
       hidden++;
-      if (m.to.includes(USER)) hiddenToMe++;
+      if (toMeOnly(m)) hiddenToMe++;
     }
   }
   return { shown, hidden, hiddenToMe };
