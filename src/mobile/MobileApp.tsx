@@ -7,6 +7,7 @@ import { changeKey, confirmed, enablePush, keyProblem, onKeyProblem, pushState, 
 import { FONT_SCALES, applySettings, loadSettings, resolveLocale, saveSettings, type PhoneSettings } from "./settings";
 import { MessageView, ReadMark, readTarget } from "./sync";
 import { PromptChoices, answerText, lastAnswers } from "../PromptChoices";
+import { RequestChoices, lastResults, requestResultText } from "../orchRequest";
 import { ModePicker, modeLabel, modeText } from "../ModePicker";
 import { restartText } from "../sessionRestart";
 import { SessionMenu, useLongPress } from "./SessionMenu";
@@ -652,6 +653,7 @@ export function Chat({ computer, project, home = false }: { computer: Computer; 
   const who = (n: string) => (n === USER ? t("chat.you") : n);
   // 선택 창마다 마지막 답 기록 (필터 전 전체로)
   const answers = lastAnswers(messages);
+  const results = lastResults(messages);
   const { shown, hidden, hiddenToMe } = applyFilter(messages, filter);
   // 참여자 칩은 고른 작업그룹 탭을 따른다 (src/chatFilter.ts chipMembers)
   const chips = chipMembers(members.members, filter.group);
@@ -736,6 +738,20 @@ export function Chat({ computer, project, home = false }: { computer: Computer; 
                     t={t}
                     onAnswer={(option) => api.answer(computer, project, m.prompt!.id, option)}
                   />
+                ) : m.request ? (
+                  // 오케스트레이션 lead의 하위 그룹 열기 요청 (4단계): 맥이 아는 것(requests가 있음)·답을 기다리는 것만 누를 수 있고, [열기]는 한 번 더 묻는다
+                  <RequestChoices
+                    request={m.request}
+                    open={!!members.requests?.includes(m.request.id)}
+                    last={results.get(m.request.id)}
+                    t={t}
+                    confirmOpen
+                    onAnswer={(approve) => api.request(computer, project, m.request!.id, approve)}
+                  />
+                ) : m.requestResult ? (
+                  <div className={`text answer ${m.requestResult.result === "opened" ? "sent" : "failed"}`} data-request-result={m.requestResult.result}>
+                    {requestResultText(m.requestResult, t)}
+                  </div>
                 ) : m.answer ? (
                   <div className={`text answer ${m.answer.result}`}>{answerText(m.answer, t)}</div>
                 ) : m.mode ? (

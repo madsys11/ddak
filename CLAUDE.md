@@ -21,6 +21,8 @@
 - 앱 자체 테스트: `scripts/selftest.sh` — 실제 앱을 띄워 `src/selftest.ts` 시나리오를 돌리고
   결과를 출력한 뒤 종료한다 (통과 시 종료 코드 0). 기능을 추가하면 시나리오도 추가한다.
   이 환경에서는 화면 캡처가 안 되므로 UI 확인은 이 방식으로 한다.
+  테스트 앱은 다른 앱을 쓰는 중이면 앞으로 나오지 않고(앞으로 나오면 곧바로 원래 앱에 돌려준다), 가려져도 계속 그린다
+  (`src-tauri/src/lib.rs` 자체 테스트 부분, `docs/reviews/2026-12-12-selftest-focus.md`). 창 포커스는 시험이 흉내 낸다.
   앱을 다시 켜야 확인되는 것(저장된 상태 불러오기 등)은 `selftest.sh`의 시나리오(`main`, `restart`, `corrupt`)로
   나눠 앱을 따로 띄운다. 시나리오마다 앱 데이터 폴더(`DDAK_DATA_DIR`)를 따로 준비한다.
 - 고치는 동안에는 바뀐 파일에 맞는 검사만 돌린다: `node scripts/selftest-changed.mjs`

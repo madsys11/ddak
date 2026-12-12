@@ -466,8 +466,9 @@ Tauri 2 + React(TypeScript) + Rust. Electron은 쓰지 않는다 (무거움). �
       `list_groups`는 종류(id·이름·여는 곳·맡는 일), 열린 하위 탭과 상태(사용자를 기다림·작업 중·쉼), 한도(쓴 수 / 최대).
     - `open_group(kind, task)`는 요청을 만들어 채팅에 `@user`로 올린다 (`request` 기록: id·lead·종류·맡길 일). id는 무작위
       문자열이라 앱을 다시 켜도 옛 기록의 id와 겹치지 않는다. 채팅 패널에
-      [열기] [거절] (답을 기다리는 요청 `chat_requests`에만 누를 수 있다). 폰은 `POST …/request { id, approve }`, members의
-      `requests`.
+      [열기] [거절] (답을 기다리는 요청 `chat_requests`에만 누를 수 있다). 폰은 같은 카드에서
+      `POST …/request { id, approve }` (members의 `requests`가 있을 때만 누를 수 있다). 폰의 [열기]는 카드 안에서 한 번 더 묻고
+      (취소하면 다시 누를 수 있다), [거절]은 바로 보낸다.
     - 답하기 (`chat_request_answer`): 거절이면 `rejected`. 승인이면 같은 잠금에서 자리를 예약한다. 요청한 오케스트레이션이 지금
       열린 것이 아니면 `cancelled`, 한도면 `failed`(limit). 예약하면 프론트에 `orch-open`을 보내 그 오케스트레이션이 있는 화면이
       하위를 연다 (수동 ＋와 같은 길, 결과는 자리 확정과 함께 `opened`·`failed`). 15초 안에 열기를 시작하지 않으면
@@ -562,6 +563,19 @@ Tauri 2 + React(TypeScript) + Rust. Electron은 쓰지 않는다 (무거움). �
 - 사이드바 = 프로젝트 목록. 펼치면 그 폴더의 파일 트리. 저장소(`.git` 폴더)·worktree(`.git` 파일) 아이콘.
   펼치기 화살표는 SVG 꺾쇠, 펼치면 90° 회전.
 - 링크는 이름 뒤 ↗, 마우스를 올리면 가리키는 경로. 폴더가 사라진 프로젝트는 취소선, 열지 않는다 (빼기만 가능).
+- 작업그룹 목록 (`Sidebar.tsx` GroupList, 계획 `docs/orchestration-plan.md` 4단계): 펼친 프로젝트 줄 아래, 파일 트리 위에 얇은
+  줄로 나눠 둔다.
+  - 드는 탭: 보기 탭이 아니고 작업그룹 표시(`groupId`·`group`·`worktree`·`instance`·`orchId`·`parent`)가 있는 탭 (`isListedTab`).
+    셸 탭은 빠진다. 순서는 오케스트레이션 머리, 그 하위(한 칸 더 들여씀), 단독 (`groupRows`, 머리가 없는 하위는 단독).
+  - 줄: 아이콘(머리 ◆ `--orch`, 하위 ◇, 단독 ○), 탭 바와 같은 이름, 작은 글씨로 worktree 탭은 지금 브랜치(`tab_branch`: 그 폴더의
+    저장소, 아니면 바로 아래 이름 순 첫 저장소. 못 읽으면 worktree 이름), 프로젝트 폴더 탭은 "project folder". 끝에 상태 점:
+    그 탭 창들을 프로젝트 줄과 같은 집계로 모은 가장 급한 하나(기다림 > 오류 > 작업 중 > 완료, `tabState`), 없으면 점 없음.
+  - 브랜치는 폴더마다 기억하되 목록이 보이게 될 때, 탭 목록이 바뀔 때, 창이 다시 앞에 올 때, 보이는 동안 15초마다 다시 읽는다.
+  - 지금 보는 탭의 줄을 강조. 누르면 그 프로젝트로 가서 그 탭을 고른다 (`tabRequest`, 읽기를 마친 뒤 그 탭이 있을 때만).
+  - 숨김: 오케스트레이션이 없고 줄 하나가 프로젝트 폴더 탭이면 (지금 화면과 같다). worktree 탭 하나는 보인다.
+  - 출처: Workspace가 떠 있으면 `onGroups`. 한 번도 고르지 않아 Workspace가 없는 프로젝트는 펼칠 때마다 저장된 상태를 읽기
+    전용으로 읽는다 (`workspace_load` + `fromSaved`, 터미널을 띄우지 않고 상태 점 없음). 읽는 동안·실패·저장 없음이면 목록 없이
+    파일 트리만.
 - 프로젝트 상태 (`projectStatus.ts`):
   - 무엇을 모으나: 그 프로젝트 세션 창들(작업그룹 탭 포함)의 프로그램 상태와, 자동 깨우기가 멈춘 작업그룹.
     - 창 상태는 Workspace `onSummary`로 온다. 지금 있는 창만 세고, 창을 닫거나 재시작하면 빠진다.

@@ -30,15 +30,19 @@ export function requestResultText(r: RequestResult, t: T) {
 
 const ERRORS: Record<string, MessageKey> = { closed: "orchRequest.err.closed" };
 
-// open: 맥이 아직 답을 기다림 (이것만 누를 수 있다). last: 이 요청의 마지막 결과 기록
-export function RequestChoices({ request, open, last, t, onAnswer }: { request: RequestRecord; open: boolean; last?: LastResult; t: T; onAnswer: (approve: boolean) => Promise<unknown> }) {
+// open: 맥이 아직 답을 기다림 (이것만 누를 수 있다). last: 이 요청의 마지막 결과 기록.
+// confirmOpen: [열기]를 누르면 바로 보내지 않고 카드 안에서 한 번 더 묻는다 (폰, 4단계 리뷰 Q1: 확인 전에는 보내는 중으로 바꾸지
+// 않고, 취소하면 확인 줄만 닫혀 다시 누를 수 있다). [거절]은 늘 바로
+export function RequestChoices({ request, open, last, t, onAnswer, confirmOpen }: { request: RequestRecord; open: boolean; last?: LastResult; t: T; onAnswer: (approve: boolean) => Promise<unknown>; confirmOpen?: boolean }) {
   // 맥이 받아 처리하는 중 (결과 기록이 오거나 닫히면 끝)
   const [busy, setBusy] = useState(false);
+  const [asking, setAsking] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     if (last) setBusy(false);
   }, [last?.id]);
   const answer = async (approve: boolean) => {
+    setAsking(false);
     setBusy(true);
     setError(null);
     try {
@@ -54,13 +58,24 @@ export function RequestChoices({ request, open, last, t, onAnswer }: { request: 
       <div className="prompt-question">{t("orchRequest.ask", { member: request.member, kind: request.kindName })}</div>
       <div className="orch-request-task">{request.task}</div>
       <div className="prompt-options">
-        <button data-action="request-open" className="primary" disabled={!open || busy} onClick={() => answer(true)}>
+        <button data-action="request-open" className="primary" disabled={!open || busy} onClick={() => (confirmOpen ? setAsking(true) : answer(true))}>
           {t("orchRequest.open")}
         </button>
         <button data-action="request-reject" disabled={!open || busy} onClick={() => answer(false)}>
           {t("orchRequest.reject")}
         </button>
       </div>
+      {asking && open && !busy && (
+        <div className="prompt-confirm" data-confirm="request">
+          <span>{t("orchRequest.confirm", { kind: request.kindName })}</span>
+          <button className="primary" data-action="request-confirm" onClick={() => answer(true)}>
+            {t("orchRequest.open")}
+          </button>
+          <button data-action="request-cancel" onClick={() => setAsking(false)}>
+            {t("common.cancel")}
+          </button>
+        </div>
+      )}
       {last ? (
         <div className="prompt-state" data-request-result={last.result.result}>
           {requestResultText(last.result, t)}

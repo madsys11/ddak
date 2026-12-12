@@ -191,6 +191,85 @@ button:hover {
 .project-row:hover .project-dot {
   border-color: var(--hover);
 }
+/* 작업그룹 목록 (src/Sidebar.tsx GroupList, docs/orchestration-plan.md 4단계): 머리 ◆ 오케스트레이션 색, 하위 ◇, 단독 ○.
+   이름 옆에 작은 글씨로 브랜치 또는 "프로젝트 폴더", 끝에 상태 점 (프로젝트 줄 점과 같은 색). 지금 보는 탭은 강조.
+   파일 트리 행(.tree-row)과 모양은 같지만 클래스는 따로 둔다 (파일 행을 찾는 코드·시험이 섞어 세지 않게) */
+.group-row {
+  width: 100%;
+  height: 22px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-top: 0;
+  padding-bottom: 0;
+  padding-right: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.group-row:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+.group-row:hover {
+  background: var(--hover);
+}
+.group-row.current {
+  background: var(--row-active);
+}
+.group-icon {
+  flex: none;
+  width: 14px;
+  text-align: center;
+  font-size: 10px;
+  color: var(--fg-dim);
+}
+.group-icon.head {
+  color: var(--orch);
+}
+.group-name {
+  flex: none;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.group-place {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 11px;
+  color: var(--fg-dim);
+}
+.group-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin-right: 8px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.group-dot.awaiting {
+  color: var(--status-awaiting-bg);
+}
+.group-dot.error {
+  color: var(--error);
+}
+.group-dot.done {
+  color: var(--status-done);
+}
+.group-dot.working {
+  color: var(--status-working);
+}
+.group-sep {
+  height: 1px;
+  margin: 3px 8px 3px 20px;
+  background: var(--border);
+}
 .project-dot.awaiting,
 .project-dot.paused {
   color: var(--status-awaiting-bg);

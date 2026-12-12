@@ -364,6 +364,27 @@ textarea:focus {
   background: var(--status-awaiting-bg);
   border-color: var(--status-awaiting-bg);
 }
+/* 오케스트레이션 lead의 하위 그룹 열기 요청 (src/orchRequest.tsx): 맡길 일, [열기] [거절]을 나란히, 열기는 기다림 칩 색 */
+.orch-request-task {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.orch-request .prompt-options {
+  flex-direction: row;
+}
+.orch-request .prompt-options button {
+  flex: 1;
+  min-height: 44px;
+}
+.orch-request .prompt-options button.primary {
+  font-weight: 600;
+  color: var(--status-awaiting-fg);
+  background: var(--status-awaiting-bg);
+  border-color: var(--status-awaiting-bg);
+}
+.orch-request button:disabled {
+  opacity: 0.5;
+}
 .prompt-state {
   font-size: calc(13px * var(--font-scale, 1));
   color: var(--fg-dim);

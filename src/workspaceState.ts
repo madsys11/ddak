@@ -1,4 +1,6 @@
 import { type Layout, paneIds, remove } from "./layout";
+import type { ProgramStatus } from "./programStatus";
+import { countStatuses, topState } from "./projectStatus";
 import type { Cli, Session } from "./useGroups";
 
 // cwd: 이 탭의 터미널들이 뜨는 폴더 (원본 프로젝트 폴더 또는 작업그룹의 worktree 폴더).
@@ -31,6 +33,31 @@ export type GitTab = { repo?: string };
 export type DocTab = { path: string };
 // 터미널 대신 보기 화면을 둔 탭 (분할·세션 추가가 없다)
 export const isViewer = (t: Tab) => !!(t.git || t.doc);
+
+// 사이드바 작업그룹 목록 (docs/orchestration-plan.md 4단계). 보기 탭이 아니고 작업그룹 표시가 하나라도 있는 탭 (그룹 이름만 있는
+// 예전 탭도, 리뷰 R1). 셸 탭(⌘T)은 표시가 없어 빠진다
+export const isListedTab = (t: Tab) => !isViewer(t) && !!(t.groupId || t.group || t.worktree || t.instance || t.orchId || t.parent);
+// 줄: 탭 번호, 이름(탭 바와 같음), 머리·하위·단독, 탭 폴더, worktree 이름, 상태 (없으면 null)
+export type GroupRow = { tab: number; name: string; kind: "head" | "child" | "solo"; cwd: string; worktree?: string; state: GroupState | null };
+export type GroupState = "awaiting" | "error" | "working" | "done";
+// 순서: 오케스트레이션 머리, 그 하위(탭 순서), 그 뒤 단독(탭 순서). 머리가 없는 하위는 단독
+export function groupRows(tabs: Tab[], nameOf: (tab: Tab, i: number) => string, stateOf: (tab: Tab) => GroupState | null = () => null): GroupRow[] {
+  const row = (tab: Tab, kind: GroupRow["kind"]): GroupRow => ({ tab: tab.id, name: nameOf(tab, tabs.indexOf(tab)), kind, cwd: tab.cwd, ...(tab.worktree ? { worktree: tab.worktree } : {}), state: stateOf(tab) });
+  const listed = tabs.filter(isListedTab);
+  const head = listed.find((t) => t.orchId);
+  const children = head ? listed.filter((t) => t.parent === head.orchId) : [];
+  return [
+    ...(head ? [row(head, "head"), ...children.map((t) => row(t, "child"))] : []),
+    ...listed.filter((t) => t !== head && !children.includes(t)).map((t) => row(t, "solo")),
+  ];
+}
+// 목록을 숨긴다: 줄이 없거나, 오케스트레이션이 없고 줄 하나가 프로젝트 폴더 탭이면 (지금 화면과 같게, 사용자 결정. worktree 하나는 보임)
+export const hideGroupRows = (rows: GroupRow[]) => rows.length === 0 || (!rows.some((r) => r.kind === "head") && rows.length === 1 && !rows[0].worktree);
+// 탭의 상태: 창들을 프로젝트 줄과 같은 집계로 모아 가장 급한 하나 (기다림 > 오류 > 작업 중 > 완료, 리뷰 R4). 멈춤은 작업그룹 단위라 뺀다
+export function tabState(panes: readonly { status?: ProgramStatus; awaiting: boolean }[]): GroupState | null {
+  const top = topState(countStatuses(panes));
+  return top === "paused" ? null : top;
+}
 
 // 오케스트레이션 묶음 (docs/orchestration-plan.md 2단계): 머리 탭과 그 하위 탭은 늘 붙어 있다. 탭 목록을 바꾼 뒤 하위 탭을 머리 탭
 // 바로 뒤로 모은다 (하위 탭끼리의 순서는 그대로). 머리가 없는 하위 탭은 단독 탭으로 본다

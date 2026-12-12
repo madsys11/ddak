@@ -57,11 +57,82 @@ fn app_page_on(url: &tauri::Url, dev_url: Option<&tauri::Url>, windows: bool) ->
     installed || url.scheme() == "about" || dev_url.is_some_and(|d| url.origin() == d.origin())
 }
 
+// 자체 테스트: 테스트 앱이 앞으로 나오면 (창을 띄울 때, 시험이 새 창·대화상자를 열 때) 바로 앞에 있던 앱에 돌려준다
+// (docs/reviews/2026-12-12-selftest-focus.md). 0.1초마다 본다.
+// - 돌려줄 앱: 테스트 앱이 아닌 앱 중 마지막으로 앞에 있던 것 (리뷰 R4: 테스트 도중 사용자가 옮겨 간 앱). 처음 값은 selftest.sh가
+//   시작할 때 앞에 있던 앱 (DDAK_SELFTEST_FRONT). 모르거나 그 앱이 끝났으면 돌려주지 않는다.
+// - macOS 14부터는 협력 활성화(yieldActivationToApplication 뒤 activateWithOptions), 그 전은 activateWithOptions(다른 앱 무시)만
+//   (리뷰 R3: 14 전에는 yield가 없다)
+// - 돌려줄 때마다 stderr에 한 줄 남긴다 (selftest.sh 기록에서 센다)
+// 돌려줄 앱: 테스트 앱이 아닌 앱이 앞에 있으면 그 앱, 아니면 그대로 (리뷰 R4)
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn return_target(current: i32, front: Option<i32>, me: i32) -> i32 {
+    match front {
+        Some(pid) if pid != me && pid > 0 => pid,
+        _ => current,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn selftest_stay_behind(handle: tauri::AppHandle) {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::Arc;
+    let target = Arc::new(AtomicI32::new(std::env::var("DDAK_SELFTEST_FRONT").ok().and_then(|p| p.parse().ok()).unwrap_or(-1)));
+    let me = std::process::id() as libc::pid_t;
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let target = target.clone();
+        let _ = handle.run_on_main_thread(move || unsafe {
+            use objc2_app_kit::{NSApplication, NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
+            let Some(mtm) = objc2::MainThreadMarker::new() else { return };
+            let ns_app = NSApplication::sharedApplication(mtm);
+            if !ns_app.isActive() {
+                let front = NSWorkspace::sharedWorkspace().frontmostApplication().map(|a| a.processIdentifier());
+                target.store(return_target(target.load(Ordering::Relaxed), front, me), Ordering::Relaxed);
+                return;
+            }
+            let pid = target.load(Ordering::Relaxed);
+            let Some(other) = (pid > 0).then(|| NSRunningApplication::runningApplicationWithProcessIdentifier(pid)).flatten() else { return };
+            let can_yield: objc2::runtime::Bool = objc2::msg_send![&*ns_app, respondsToSelector: objc2::sel!(yieldActivationToApplication:)];
+            if can_yield.as_bool() {
+                ns_app.yieldActivationToApplication(&other);
+                other.activateWithOptions(NSApplicationActivationOptions::empty());
+            } else {
+                #[allow(deprecated)]
+                other.activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+            }
+            eprintln!("selftest: 테스트 앱이 앞으로 나와 pid {pid}에 돌려줌");
+        });
+    });
+}
+
+// 자체 테스트: 다른 앱 창에 가려져도 웹뷰를 보이는 것으로 둔다. 테스트 창은 앞으로 나오지 않으므로(run) 가려지는데, 그러면
+// WebKit이 페이지를 숨김으로 보고 그리기(requestAnimationFrame)를 멈춰 터미널·애니메이션 시험이 멈췄다 (2026-12-12).
+// WKWebView의 가림 감지 끄기(_setWindowOcclusionDetectionEnabled:, WebKit SPI)는 자체 테스트에서만 쓴다
+fn selftest_keep_visible<R: tauri::Runtime>(webview: &tauri::Webview<R>) {
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("DDAK_SELFTEST").is_some() {
+        let _ = webview.with_webview(|w| unsafe {
+            use objc2::runtime::{AnyObject, Bool};
+            let view = w.inner().cast::<AnyObject>();
+            let Some(view) = view.as_ref() else { return };
+            let set = objc2::sel!(_setWindowOcclusionDetectionEnabled:);
+            let can: Bool = objc2::msg_send![view, respondsToSelector: set];
+            if can.as_bool() {
+                let _: () = objc2::msg_send![view, _setWindowOcclusionDetectionEnabled: Bool::NO];
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = webview;
+}
+
 // 웹뷰가 앱 화면을 떠나지 않게 한다. Finder에서 끌어 온 파일을 놓으면 WKWebView가 그 파일로 이동해 작업 화면이 모두
 // 사라졌다 (docs/reviews/2026-10-27-drop-navigation.md). 바깥 주소는 웹뷰가 아니라 기본 앱으로 연다 (links.rs open_link).
 // 화면 쪽도 터미널·채팅 입력란 밖에 놓은 앱 밖 파일은 받지 않는다 (src/dragPath.ts refuseOutsideDrops).
 fn stay_in_app<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
     tauri::plugin::Builder::new("stay-in-app")
+        .on_webview_ready(|webview| selftest_keep_visible(&webview))
         .on_navigation(|webview, url| {
             let dev_url = if tauri::is_dev() { webview.config().build.dev_url.as_ref() } else { None };
             app_page(url, dev_url)
@@ -70,7 +141,12 @@ fn stay_in_app<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
 }
 
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // 자체 테스트(scripts/selftest.sh)는 다른 앱을 쓰는 중이면 앞으로 나오지 않는다: 띄울 때 macOS가 앱을 앞으로 가져와 사용자가
+    // 치던 글이 테스트 창에 들어가고 테스트도 흔들렸다. 창의 포커스는 테스트가 focus·blur 이벤트와 selftest_set_focused로 정한다
+    #[cfg(target_os = "macos")]
+    let builder = builder.activate_ignoring_other_apps(std::env::var_os("DDAK_SELFTEST").is_none());
+    builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(stay_in_app())
@@ -91,6 +167,10 @@ pub fn run() {
             app.manage(chats);
             app.manage(mobile);
             pty::start_waker(app.handle().clone());
+            #[cfg(target_os = "macos")]
+            if std::env::var_os("DDAK_SELFTEST").is_some() {
+                selftest_stay_behind(app.handle().clone());
+            }
             restarts::start(app.handle().clone());
             #[cfg(windows)]
             if let Some(window) = app.get_webview_window("main") {
@@ -157,6 +237,7 @@ pub fn run() {
             repos::repo_link,
             repos::repo_clone,
             worktrees::group_create,
+            worktrees::tab_branch,
             git::git_repos,
             git::git_graph,
             git::git_commit,
@@ -241,6 +322,18 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    // 자체 테스트가 앞으로 나왔을 때 돌려줄 앱: 시작 때의 앱(A)에서 사용자가 B로 옮겨 가면 B, 테스트 앱 자신이나 앞 앱이 없으면 그대로
+    #[test]
+    fn selftest_return_target_follows_user() {
+        let me = 500;
+        let a = 100;
+        let b = super::return_target(a, Some(200), me);
+        assert_eq!(b, 200, "사용자가 옮겨 간 앱");
+        assert_eq!(super::return_target(b, Some(me), me), 200, "테스트 앱 자신은 고르지 않음");
+        assert_eq!(super::return_target(b, None, me), 200, "앞 앱을 모르면 그대로");
+        assert_eq!(super::return_target(-1, None, me), -1, "처음부터 모르면 돌려주지 않음");
+    }
+
     // 창의 네이티브 끌어 놓기 처리기를 끈다. 켜 두면 Tauri가 모든 끌기를 가로채(처리기가 늘 true) 웹뷰의 HTML 끌어 놓기
     // (파일 트리 → 터미널·채팅 입력란, src/dragPath.ts)가 dragover·drop을 받지 못한다 (tauri-runtime-wry, wry drag_drop.rs).
     // 자체 테스트는 합성 이벤트라 이것을 잡지 못해서 설정을 직접 본다.

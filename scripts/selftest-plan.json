@@ -84,7 +84,7 @@
     },
     {
       "files": ["src/FileTree.tsx", "src/Sidebar.tsx"],
-      "steps": ["tree", "watch", "treeGit", "repos", "create", "rename", "trashDrag", "docView", "projects", "groupWorktree", "addSession", "groupErrorClear", "projectStatus", "limitsDialog"]
+      "steps": ["tree", "watch", "treeGit", "repos", "create", "rename", "trashDrag", "docView", "projects", "groupWorktree", "addSession", "groupErrorClear", "projectStatus", "limitsDialog", "groupListUnit", "orchestration"]
     },
     {
       "files": ["src/watchDir.ts", "src-tauri/src/watch.rs"],
@@ -175,7 +175,7 @@
     { "files": ["src-tauri/src/convo.rs"], "steps": ["sessionCli", "cliChip"] },
     { "files": ["src/page.ts"], "steps": ["pageReload"] },
     { "files": ["src-tauri/src/orch.rs"], "steps": ["orchestration"] },
-    { "files": ["src/orchRequest.tsx"], "steps": ["orchestration"] },
+    { "files": ["src/orchRequest.tsx"], "steps": ["orchestration", "groupListUnit"] },
     { "files": ["src/GroupPickDialog.tsx"], "steps": ["groupPick"] },
     { "files": ["src/GroupsDialog.tsx"], "steps": ["groupsDialog"] },
     {

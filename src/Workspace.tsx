@@ -33,8 +33,11 @@ import {
   commandOf,
   followSession,
   fromSaved,
+  groupRows,
   isViewer,
   leadPane,
+  tabState,
+  type GroupRow,
   newPaneSession,
   restartReleasedBy,
   switchedSession,
@@ -447,6 +450,12 @@ type Props = {
   docRequest: { path: string; anchor?: string; n: number } | null;
   // 이 프로젝트 세션 창들의 상태 수 (사이드바 프로젝트 줄, src/projectStatus.ts). 바뀔 때만, 내려갈 때 null
   onSummary: (summary: ProjectStatus | null) => void;
+  // 사이드바 작업그룹 목록 (docs/orchestration-plan.md 4단계): 줄과 지금 보는 탭. 바뀔 때만, 내려갈 때 null
+  onGroups?: (groups: { rows: GroupRow[]; active: number } | null) => void;
+  // 사이드바에서 누른 작업그룹 탭 (App이 받은 요청). n이 바뀔 때마다 한 번, 읽기를 마친 뒤 그 탭이 있으면 고른다.
+  // 처리했으면 onTabHandled(n)으로 알려 App이 요청을 지운다 (리뷰 R1: 남은 요청을 다시 연 Workspace가 또 처리했다)
+  tabRequest?: { tab: number; n: number } | null;
+  onTabHandled?: (n: number) => void;
 };
 
 // 프로젝트마다 Workspace가 하나씩 떠 있다. 보이는(visible) 것만 단축키를 받는다.
@@ -479,7 +488,7 @@ function StatusBadge({ status, awaiting }: { status?: ProgramStatus; awaiting: b
 const WORKSPACE_ERRORS = ["load", "group", "save"] as const;
 type WorkspaceError = (typeof WORKSPACE_ERRORS)[number];
 
-export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterFor, onTreeRoot, chatOpen, chatUnread, onToggleChat, docRequest, onSummary }: Props) {
+export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterFor, onTreeRoot, chatOpen, chatUnread, onToggleChat, docRequest, onSummary, onGroups, tabRequest, onTabHandled }: Props) {
   const t = useT();
   const setupProblem = (setup: Setup) =>
     setup.spawnFailed ? t("setup.spawnFailed") : setup.code === null ? t("setup.stopped") : t("setup.failed", { code: setup.code });
@@ -1333,6 +1342,26 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
     },
     [],
   );
+
+  // 사이드바 작업그룹 목록: 탭마다 창들의 상태를 프로젝트 줄과 같은 집계로 (4단계, 리뷰 R4)
+  const groupList = s.loaded ? { rows: groupRows(s.tabs, titleOf, (tab) => tabState(paneIds(tab.layout).flatMap((p) => (statuses[p] ? [statuses[p]] : [])))), active: s.active } : null;
+  const groupKey = JSON.stringify(groupList);
+  const onGroupsRef = useRef(onGroups);
+  onGroupsRef.current = onGroups;
+  useEffect(() => {
+    if (groupList) onGroupsRef.current?.(groupList);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [groupKey]);
+  useEffect(() => () => onGroupsRef.current?.(null), []);
+  // 사이드바에서 누른 탭을 고른다 (읽기를 마친 뒤, 그 탭이 있을 때만)
+  const tabHandled = useRef(0);
+  useEffect(() => {
+    if (!tabRequest || !s.loaded || tabRequest.n === tabHandled.current) return;
+    tabHandled.current = tabRequest.n;
+    if (s.tabs.some((tab) => tab.id === tabRequest.tab)) dispatch({ type: "selectTab", id: tabRequest.tab });
+    onTabHandled?.(tabRequest.n);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tabRequest?.n, s.loaded]);
 
   // 활성 탭을 탭 영역에서 보이게 스크롤한다 (새 탭, ⌘1~9 등으로 바뀔 때).
   // 탭 너비는 나중에도 바뀐다 (셸이 보내는 터미널 제목, 탭 추가·닫기). 그때도 다시 맞추되, 사용자가 휠로 넘겨 활성 탭이

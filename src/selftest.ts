@@ -38,7 +38,9 @@ import { DEFAULT_SETTINGS as DEFAULT_PHONE_SETTINGS, parseSettings as parsePhone
 import { API_VERSION as PHONE_API, ApiError as PhoneApiError, api as phoneApi } from "./mobile/api";
 import type { Info, PushInfo } from "./mobile/api";
 import { en } from "./i18n/en";
-import { type PaneSession, type Tab, bundled, chatGroupOf, commandOf, followSession, fromSaved, leadPane, markLine, newPaneSession, restartReleasedBy, switchedSession, toSaved, withModel } from "./workspaceState";
+import { type PaneSession, type Tab, bundled, chatGroupOf, commandOf, followSession, fromSaved, groupRows, hideGroupRows, leadPane, markLine, newPaneSession, restartReleasedBy, switchedSession, tabState, toSaved, withModel } from "./workspaceState";
+import { RequestChoices } from "./orchRequest";
+import { newest } from "./Sidebar";
 import { screenPixelRatio, setZoomFactor } from "./zoom";
 import { ORCH_BUNDLE, involved as chatInvolved, NO_FILTER, applyFilter, chipMembers, everyoneMention, groupOf, groupsIn, loadFilter, saveFilter } from "./chatFilter";
 import { ChatText } from "./ChatText";
@@ -2982,6 +2984,84 @@ async function testPanels() {
 
 // 한글 보정(src/hangul.ts)만 따로: 화면 밖 xterm에 붙여서 나가는 입력을 본다.
 // 저장한 작업 화면 읽기 (workspaceState.ts): 같은 창 번호가 두 번 나오면 (같은 탭 안이라도) 깨진 것으로 본다 (리뷰 P2)
+// 사이드바 작업그룹 목록과 폰 요청 카드 (docs/orchestration-plan.md 4단계)
+async function testGroupListUnit() {
+  const tr = (key: MessageKey, vars?: Record<string, string | number>) => translate("en", key, vars);
+  const tab = (id: number, extra: Partial<Tab>): Tab => ({ id, layout: { pane: id + 1 }, focus: id + 1, cwd: "/p", ...extra });
+  const tabs: Tab[] = [
+    tab(1, { group: "Dev" }), // groupId 없이 그룹 이름만 있는 예전 탭 (리뷰 R1)
+    tab(3, {}), // 셸 탭
+    tab(5, { orchId: "O", groupId: "orchestration" }),
+    tab(7, { parent: "O", groupId: "pg", instance: "pg-1" }),
+    tab(9, { parent: "O", groupId: "wt", worktree: "wt-1", cwd: "/p/.wt/wt-1" }),
+    tab(11, { git: {} }), // 보기 탭
+    tab(13, { parent: "X", groupId: "pg", instance: "pg-2" }), // 머리가 없는 하위는 단독
+  ];
+  const rows = groupRows(tabs, (t, i) => t.worktree ?? t.instance ?? t.group ?? `tab ${i + 1}`);
+  check(
+    "작업그룹 목록: 머리 → 하위(탭 순서) → 단독, 셸·보기 탭은 빠지고 그룹 이름만 있는 예전 탭은 듦, 머리 없는 하위는 단독",
+    rows.map((r) => `${r.tab}:${r.kind}:${r.name}${r.worktree ? ":wt" : ""}`).join(",") === "5:head:tab 3,7:child:pg-1,9:child:wt-1:wt,1:solo:Dev,13:solo:pg-2",
+    rows.map((r) => `${r.tab}:${r.kind}:${r.name}`).join(","),
+  );
+  const only = (extra: Partial<Tab>) => hideGroupRows(groupRows([tab(1, extra)], () => "x"));
+  check(
+    "작업그룹 목록 숨김: 오케스트레이션 없이 프로젝트 폴더 탭 하나면 숨김, worktree 탭 하나·머리 하나면 보임, 없으면 숨김",
+    only({ groupId: "dev" }) && only({ group: "Dev" }) && !only({ groupId: "dev", worktree: "dev-1" }) && !only({ orchId: "O" }) && hideGroupRows([]) && !hideGroupRows(rows),
+  );
+  const p = (state?: string, awaiting = false) => ({ status: state ? ({ state } as ProgramStatus) : undefined, awaiting });
+  const states = [
+    tabState([p("working"), p("error"), p("done", true)]),
+    tabState([p("working"), p("error")]),
+    tabState([p("done"), p("working")]),
+    tabState([p("done")]),
+    tabState([p("idle"), p()]),
+  ];
+  check("작업그룹 상태 점: 기다림 > 오류 > 작업 중 > 완료, 상태가 없으면 없음 (프로젝트 줄과 같은 집계)", states.join(",") === "awaiting,error,working,done,", states.join(","));
+
+  // 폰 요청 카드: [열기]는 한 번 더 확인한 뒤에만 보내고, 취소하면 보내지 않고 다시 누를 수 있다. [거절]은 바로. 끝난 요청은 누를 수 없다
+  const el = document.createElement("div");
+  document.body.append(el);
+  const root = createRoot(el);
+  const sent: boolean[] = [];
+  const request = { id: "r1", member: "orch/lead", kind: "dev", kindName: "Dev", task: "do it" };
+  const render = (open: boolean) =>
+    flushSync(() => root.render(createElement(RequestChoices, { request, open, t: tr, confirmOpen: true, onAnswer: async (a: boolean) => void sent.push(a) })));
+  const btn = (a: string) => el.querySelector<HTMLButtonElement>(`[data-action=${a}]`);
+  render(true);
+  flushSync(() => btn("request-open")!.click());
+  const asked = !!btn("request-confirm") && sent.length === 0;
+  flushSync(() => btn("request-cancel")!.click());
+  const cancelled = !btn("request-confirm") && sent.length === 0 && !btn("request-open")!.disabled && !btn("request-reject")!.disabled;
+  flushSync(() => btn("request-open")!.click());
+  flushSync(() => btn("request-confirm")!.click());
+  await sleep(0);
+  const opened = sent.join(",") === "true";
+  sent.length = 0;
+  root.unmount();
+  const root2 = createRoot(el);
+  flushSync(() => root2.render(createElement(RequestChoices, { request, open: true, t: tr, confirmOpen: true, onAnswer: async (a: boolean) => void sent.push(a) })));
+  flushSync(() => btn("request-reject")!.click());
+  await sleep(0);
+  const rejected = sent.join(",") === "false" && !btn("request-confirm");
+  flushSync(() => root2.render(createElement(RequestChoices, { request: { ...request, id: "r2" }, open: false, t: tr, confirmOpen: true, onAnswer: async () => {} })));
+  const closed = btn("request-open")!.disabled && btn("request-reject")!.disabled;
+  root2.unmount();
+  el.remove();
+  check("폰 요청 카드: [열기]는 확인 뒤에만 보냄, 취소하면 안 보내고 다시 누를 수 있음, [거절]은 바로, 끝난 요청은 누를 수 없음", asked && cancelled && opened && rejected && closed, `${asked} ${cancelled} ${opened} ${rejected} ${closed}`);
+  // 브랜치 조회가 겹치면 늦게 시작한 것만 (리뷰 R2): 느린 첫 조회 A를 붙잡고 뒤 조회 B를 먼저 끝낸 뒤 A를 끝낸다
+  const shown: string[] = [];
+  const take = newest((v: string) => shown.push(v));
+  let finishA: (v: string) => void = () => {};
+  take(new Promise<string>((r) => (finishA = r)));
+  take(Promise.resolve("B"));
+  await sleep(0);
+  finishA("A");
+  await sleep(0);
+  take(Promise.reject(new Error("x")));
+  await sleep(0);
+  check("작업그룹 목록 브랜치: 조회가 겹치면 늦게 시작한 결과만 (느린 앞 조회가 덮지 않음, 실패는 버림)", shown.join(",") === "B", shown.join(","));
+}
+
 function testWorkspaceStateUnit() {
   const session = { name: "s", command: "", args: [], resume: null, readOnly: false, shiftEnter: null };
   // 오케스트레이션 lead 창 (3단계 리뷰 R4): 표시가 있는 창 하나만. 같은 이름의 다른 세션은 아님. 표시가 없는 예전 머리 탭은 첫 세션
@@ -6134,6 +6214,7 @@ async function testOrchestration(root: string, first: Terminal) {
   const before = currentLimits();
   const wtDir = `${root}/.orch-wt`;
   const orchOther = root.replace(/\/proj$/, "/orchother");
+  const savedProj = root.replace(/\/proj$/, "/grpsaved");
   const confirmBefore = devHooks.confirm;
   // 탭을 닫는다. worktree의 마지막 탭이면 작업그룹 끝내기 창이 뜨므로 "탭만 닫기"
   const closeLeft = async (names: string[]) => {
@@ -6466,9 +6547,118 @@ async function testOrchestration(root: string, first: Terminal) {
     const reqLate = await invoke("chat_request_answer", { project: root, request: r4, approve: true }).then(() => "ok", (e) => String(e));
     const left = await invoke<string[]>("chat_requests", { project: root });
     check("오케스트레이션 3단계: 머리 탭을 닫으면 답을 기다리던 요청은 취소, 그 뒤 승인은 거절", !!reqCancelled && reqLate === "closed" && left.length === 0, `${reqCancelled} ${reqLate} ${left}`);
+
+    // 4단계: 사이드바 작업그룹 목록 (docs/orchestration-plan.md 4단계). 머리·하위(프로젝트 폴더 pg, worktree wt)와 셸 탭을 연다
+    devHooks.groupCreate = undefined; // 앞 시험의 늦게 끝나는 만들기 대역을 치운다 (실제 worktree를 만든다)
+    projectRow(root)?.querySelector<HTMLElement>(".project-select")?.click();
+    await waitFor("원본 프로젝트", () => ws().style.display !== "none" && !!ws().offsetParent, 3000).catch(() => null);
+    ws().querySelector<HTMLElement>("[data-action=create]")!.click();
+    (await waitFor("새 오케스트레이션", () => menuItem("orch-new"), 3000).catch(() => null))?.click();
+    await waitFor("머리 탭", () => head(), 5000).catch(() => null);
+    await openAdd();
+    menuItem("orch-add:pg")?.click();
+    await waitFor("pg 하위", () => ws().querySelectorAll(".tab[data-orch=child]").length === 1, 5000).catch(() => null);
+    await openAdd();
+    menuItem("orch-add:wt")?.click();
+    await waitFor("wt 하위", () => ws().querySelectorAll(".tab[data-orch=child]").length === 2, 15000).catch(() => null);
+    await menu("new_tab");
+    const shellName = await waitFor("셸 탭", () => ws().querySelector(".tab.active:not([data-orch]) .tab-title")?.textContent, 3000).catch(() => null);
+    const listOf = (p: string) => document.querySelector<HTMLElement>(`.group-list[data-groups="${CSS.escape(p)}"]`);
+    const rowsOf = (p: string) => [...(listOf(p)?.querySelectorAll<HTMLElement>(".group-row") ?? [])];
+    const rowText = (el: HTMLElement) => `${["head", "child", "solo"].find((k) => el.classList.contains(k))}:${el.querySelector(".group-name")?.textContent}`;
+    await waitFor("작업그룹 목록", () => rowsOf(root).length >= 3, 5000).catch(() => null);
+    const gl4Rows = rowsOf(root).map(rowText);
+    const gl4Children = [...ws().querySelectorAll(".tab[data-orch=child] .tab-title")].map((el) => el.textContent ?? "");
+    const wtName = gl4Children.find((n) => n.startsWith("wt-")) ?? "";
+    const wtRow = () => rowsOf(root).find((el) => el.querySelector(".group-name")?.textContent === wtName);
+    const pgRow = rowsOf(root).find((el) => el.querySelector(".group-name")?.textContent?.startsWith("pg-"));
+    const branch0 = await invoke<string | null>("tab_branch", { cwd: wtRow()?.dataset.cwd ?? "" });
+    await waitFor("브랜치 읽음", () => wtRow()?.querySelector(".group-place")?.textContent === branch0, 3000).catch(() => null);
+    const childIndent = pgRow && rowsOf(root)[0] ? parseFloat(pgRow.style.paddingLeft) > parseFloat(rowsOf(root)[0].style.paddingLeft) : false;
+    check(
+      "작업그룹 목록: 머리 → 하위(들여씀) → 단독, 셸 탭은 없음, 프로젝트 폴더 탭은 \"project folder\"·worktree 탭은 브랜치, 지금 탭 강조",
+      gl4Rows[0]?.startsWith("head:") && gl4Rows[1]?.startsWith("child:") && gl4Rows[2]?.startsWith("child:") && gl4Rows.slice(3).every((x) => x.startsWith("solo:")) &&
+        !gl4Rows.some((x) => x.endsWith(`:${shellName}`)) && childIndent &&
+        (["en", "ko"] as Locale[]).some((l) => pgRow?.querySelector(".group-place")?.textContent === translate(l, "sidebar.projectFolder")) &&
+        !!branch0 && wtRow()?.querySelector(".group-place")?.textContent === branch0 &&
+        !rowsOf(root).some((el) => el.classList.contains("current")),
+      `${gl4Rows.join(",")} shell=${shellName} indent=${childIndent} pg=${pgRow?.querySelector(".group-place")?.textContent} wt=${wtRow()?.querySelector(".group-place")?.textContent}/${branch0}`,
+    );
+    // 브랜치를 바꾸면 다시 확인할 때(창이 앞에 옴) 새 브랜치 (리뷰 R3)
+    const wtDirNow = wtRow()?.dataset.cwd ?? "";
+    await run(first, `r="${wtDirNow}"; [ -e "$r/.git" ] || r="$(for d in "${wtDirNow}"/*/; do [ -e "$d.git" ] && { echo "\${d%/}"; break; }; done)"; git -C "$r" switch -q -c side-branch-test`);
+    window.dispatchEvent(new Event("focus"));
+    const switched = await waitFor("새 브랜치", () => wtRow()?.querySelector(".group-place")?.textContent === "side-branch-test", 5000).catch(() => false);
+    check("작업그룹 목록: worktree에서 브랜치를 바꾸면 다시 확인할 때 새 브랜치", !!switched, `${wtRow()?.querySelector(".group-place")?.textContent}`);
+    // 다른 프로젝트를 보다가 눌러도 그 프로젝트로 가서 그 탭을 고른다
+    projectRow(orchOther)?.querySelector<HTMLElement>(".project-select")?.click();
+    await waitFor("다른 프로젝트", () => document.querySelector<HTMLElement>(`.project-workspace[data-project="${CSS.escape(orchOther)}"]`)?.style.display !== "none", 3000).catch(() => null);
+    wtRow()?.click();
+    const picked = await waitFor("고른 탭", () => ws().style.display !== "none" && ws().querySelector(".tab.active .tab-title")?.textContent === wtName && wtRow()?.classList.contains("current"), 5000).catch(() => false);
+    check("작업그룹 목록: 다른 프로젝트를 보다가 눌러도 그 프로젝트의 그 탭을 고르고 강조", !!picked, `${ws().style.display} ${ws().querySelector(".tab.active .tab-title")?.textContent}`);
+    // 줄은 진짜 버튼: 키보드로 간다 (Enter·Space는 버튼의 기본 동작), 지금 탭은 aria-current (리뷰 R5)
+    const pgButton = rowsOf(root).find((el) => el.querySelector(".group-name")?.textContent?.startsWith("pg-"));
+    pgButton?.focus();
+    const keyboard = pgButton?.tagName === "BUTTON" && (pgButton as HTMLButtonElement).type === "button" && document.activeElement === pgButton && wtRow()?.getAttribute("aria-current") === "true" && !pgButton.getAttribute("aria-current");
+    check("작업그룹 목록: 줄은 버튼(키보드로 포커스), 지금 탭 줄에 aria-current", !!keyboard, `${pgButton?.tagName} ${document.activeElement === pgButton} ${wtRow()?.getAttribute("aria-current")}`);
+    // 같은 프로젝트에서 다른 줄을 잇달아 눌러도 매번 그 탭으로 (재리뷰 R6: 처리한 요청을 지운 뒤 번호가 1부터 다시 매겨져 둘째 누르기를 버렸다)
+    const pgName = pgButton?.querySelector(".group-name")?.textContent ?? "";
+    pgButton?.click();
+    const firstPick = await waitFor("첫 줄", () => ws().querySelector(".tab.active .tab-title")?.textContent === pgName, 3000).then(() => true, () => false);
+    wtRow()?.click();
+    const secondPick = await waitFor("둘째 줄", () => ws().querySelector(".tab.active .tab-title")?.textContent === wtName, 3000).then(() => true, () => false);
+    check("작업그룹 목록: 다른 줄을 잇달아 눌러도 매번 그 탭으로", firstPick && secondPick, `${firstPick} ${secondPick} ${ws().querySelector(".tab.active .tab-title")?.textContent}`);
+
+    // 한 번도 고르지 않은 프로젝트를 펼치면 저장된 상태로 목록 (상태 점 없음, 터미널은 띄우지 않음, 리뷰 R2). 누르면 그 탭으로
+    await run(first, `mkdir -p "${savedProj}"`);
+    const savedSession = { name: "s", command: "cat", args: [], resume: null, readOnly: false, shiftEnter: null };
+    await invoke("workspace_save", {
+      project: savedProj,
+      state: JSON.stringify({
+        version: 2,
+        active: 1,
+        tabs: [
+          { id: 1, layout: { pane: 2 }, focus: 2, cwd: savedProj, group: "Test" },
+          { id: 3, layout: { pane: 4 }, focus: 4, cwd: savedProj, groupId: "pg", instance: "pg-1" },
+        ],
+        sessions: { 2: savedSession, 4: savedSession },
+      }),
+    });
+    await devHooks.addProject!(savedProj, false);
+    await waitFor("목록에 들어감", () => projectRow(savedProj), 3000).catch(() => null);
+    const noWorkspace = !document.querySelector(`.project-workspace[data-project="${CSS.escape(savedProj)}"]`);
+    projectRow(savedProj)?.querySelector<HTMLElement>(".tree-twisty")?.click();
+    await waitFor("저장 상태의 목록", () => rowsOf(savedProj).length === 2, 5000).catch(() => null);
+    const savedRows = rowsOf(savedProj).map(rowText).join(",");
+    const noDots = !listOf(savedProj)?.querySelector(".group-dot");
+    const stillNone = !document.querySelector(`.project-workspace[data-project="${CSS.escape(savedProj)}"]`);
+    rowsOf(savedProj).find((el) => el.querySelector(".group-name")?.textContent === "pg-1")?.click();
+    const savedWs = () => document.querySelector<HTMLElement>(`.project-workspace[data-project="${CSS.escape(savedProj)}"]`);
+    const savedPicked = await waitFor("저장 상태의 탭", () => savedWs()?.style.display !== "none" && savedWs()?.querySelector(".tab.active .tab-title")?.textContent === "pg-1", 8000).catch(() => false);
+    check(
+      "작업그룹 목록: 한 번도 고르지 않은 프로젝트를 펼치면 저장 상태로(그룹 이름만 있는 예전 탭 포함, 점 없음, 터미널 없음), 누르면 그 탭으로",
+      noWorkspace && savedRows === "solo:Test,solo:pg-1" && noDots && stillNone && !!savedPicked,
+      `${noWorkspace} ${savedRows} dots=${!noDots} ${stillNone} ${savedPicked}`,
+    );
+    // 처리한 요청은 지운다 (리뷰 R1): 탭 바로 다른 탭을 고른 뒤 프로젝트를 뺐다 다시 넣으면, 남은 요청이 아니라 저장한 탭이 열린다
+    const testTab = [...(savedWs()?.querySelectorAll<HTMLElement>(".tab") ?? [])].find((el) => el.querySelector(".tab-title")?.textContent === "Test");
+    testTab?.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    await waitFor("Test 탭", () => savedWs()?.querySelector(".tab.active .tab-title")?.textContent === "Test", 3000).catch(() => null);
+    await waitAsync("저장", async () => (JSON.parse((await invoke<string | null>("workspace_load", { project: savedProj })) ?? "{}").active as number) === 1, 3000).catch(() => null);
+    projectRow(savedProj)?.querySelector<HTMLElement>("[data-action=remove]")?.click();
+    await waitFor("빼기", () => !projectRow(savedProj), 3000).catch(() => null);
+    await devHooks.addProject!(savedProj, true);
+    const reopened = await waitFor("다시 연 탭", () => savedWs()?.querySelector(".tab.active .tab-title")?.textContent, 8000).catch(() => null);
+    await sleep(500);
+    const stillTest = savedWs()?.querySelector(".tab.active .tab-title")?.textContent;
+    check("작업그룹 목록: 처리한 요청은 지워, 프로젝트를 뺐다 다시 넣으면 저장한 탭(Test)이 열림", reopened === "Test" && stillTest === "Test", `${reopened} → ${stillTest}`);
   } finally {
     devHooks.orchSendGate = undefined;
     devHooks.confirm = confirmBefore;
+    if (projectRow(savedProj)) {
+      projectRow(savedProj)?.querySelector<HTMLElement>("[data-action=remove]")?.click();
+      await waitFor("저장 상태 프로젝트 빼기", () => !projectRow(savedProj), 3000).catch(() => null);
+    }
     if (projectRow(orchOther)) {
       projectRow(orchOther)?.querySelector<HTMLElement>("[data-action=remove]")?.click();
       await waitFor("다른 프로젝트 빼기", () => !projectRow(orchOther), 3000).catch(() => null);
@@ -6483,7 +6673,7 @@ async function testOrchestration(root: string, first: Terminal) {
     document.querySelector<HTMLElement>("[data-dialog=orch-close] [data-action=orch-close-all]")?.click();
     await sleep(300);
     await saveLimits(before).catch(() => null);
-    await run(first, `rm -rf "${wtDir}" "${orchOther}"; printf '%s' '${TEST_GROUPS}' > "${file}"`);
+    await run(first, `rm -rf "${wtDir}" "${orchOther}" "${savedProj}"; printf '%s' '${TEST_GROUPS}' > "${file}"`);
     await waitFor("테스트 설정 복귀", () => devHooks.groups?.default === "test" && !devHooks.groups.groups.some((g) => g.orchestration && g.id === "orchestration" && g.name === "Orch"), 3000).catch(() => {});
   }
 }
@@ -8726,6 +8916,7 @@ export async function runSelftest(root: string, scenario: string, only: string[]
     ["imeTerminal", () => testImeTerminal(t())],
     ["terminalReplyUnit", testTerminalReplyUnit],
     ["workspaceStateUnit", testWorkspaceStateUnit],
+    ["groupListUnit", testGroupListUnit],
     ["stepPlanUnit", testStepPlanUnit],
     ["groups", () => testGroups(t())],
     ["groupWorktree", () => testGroupWorktree(root, t())],

@@ -17,6 +17,7 @@ import { onOpenDoc } from "./docs";
 import { projectForClick } from "./notifyClick";
 import { useT } from "./prefs";
 import { EMPTY_PROJECT_STATUS, type ProjectStatus, sameStatus, topState } from "./projectStatus";
+import type { GroupRow } from "./workspaceState";
 import "./App.css";
 
 function App() {
@@ -57,6 +58,16 @@ function App() {
   // 프로젝트 → 세션 창들의 상태 수 (Workspace onSummary)와 자동 깨우기가 멈춘 작업그룹 수 (ChatPanel onPaused).
   // 사이드바 프로젝트 줄의 점·칩 (src/projectStatus.ts). 열린 프로젝트 것만 보인다 (지운 뒤 다시 넣으면 새로 알린다)
   const [summaries, setSummaries] = useState<Record<string, ProjectStatus>>({});
+  // 프로젝트 → 작업그룹 목록 (Workspace onGroups, 사이드바, docs/orchestration-plan.md 4단계). Workspace가 떠 있는 프로젝트 것만
+  const [groupLists, setGroupLists] = useState<Record<string, { rows: GroupRow[]; active: number }>>({});
+  // 사이드바에서 누른 작업그룹 탭: 그 프로젝트로 가서 그 Workspace가 고른다 (docRequest와 같은 방식)
+  const [tabRequest, setTabRequest] = useState<{ project: string; tab: number; n: number } | null>(null);
+  // 요청 번호는 요청을 지워도 계속 늘린다 (재리뷰 R6: 지운 뒤 1부터 다시 매겨 둘째 누르기를 이미 처리한 것으로 보았다)
+  const tabRequestN = useRef(0);
+  const selectGroup = (project: string, tab: number) => {
+    activate(project);
+    setTabRequest({ project, tab, n: ++tabRequestN.current });
+  };
   const [pausedGroups, setPausedGroups] = useState<Record<string, number>>({});
   const projectStatus: Record<string, ProjectStatus> = {};
   for (const p of opened) {
@@ -235,6 +246,7 @@ function App() {
       if (!ok) return;
     }
     setOpened((o) => o.filter((p) => p !== path));
+    setTabRequest((r) => (r?.project === path ? null : r));
     setPausedGroups(({ [path]: _, ...rest }) => rest);
     setFirstGroups(({ [path]: _, ...rest }) => rest);
     remove(path);
@@ -265,7 +277,19 @@ function App() {
 
   return (
     <main className="layout">
-      <Sidebar projects={projects} active={active} treeRoots={treeRoots} unread={chatUnread} status={projectStatus} errors={[shownError, groupsMessage]} onAdd={pickProject} onActivate={activate} onRemove={removeProject} />
+      <Sidebar
+        projects={projects}
+        active={active}
+        treeRoots={treeRoots}
+        unread={chatUnread}
+        status={projectStatus}
+        groups={groupLists}
+        errors={[shownError, groupsMessage]}
+        onAdd={pickProject}
+        onActivate={activate}
+        onRemove={removeProject}
+        onSelectGroup={selectGroup}
+      />
       <section className="panel">
         {/* 작업그룹 설정을 읽은 뒤에 연다 (처음 띄울 세션을 알아야 해서). 못 읽었으면 셸 하나로 */}
         {groupsReady &&
@@ -292,6 +316,15 @@ function App() {
                     return rest;
                   })
                 }
+                onGroups={(g) =>
+                  setGroupLists((all) => {
+                    if (g) return { ...all, [path]: g };
+                    const { [path]: _, ...rest } = all;
+                    return rest;
+                  })
+                }
+                tabRequest={tabRequest?.project === path ? tabRequest : null}
+                onTabHandled={(n) => setTabRequest((r) => (r?.n === n ? null : r))}
               />
               <ChatPanel
                 project={path}

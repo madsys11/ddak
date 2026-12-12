@@ -663,6 +663,22 @@ fn finish(home: &Path, project: &str, group: &str) -> Result<Ended, CodeError> {
     Ok(Ended { kept })
 }
 
+// 사이드바 작업그룹 목록의 브랜치 (docs/orchestration-plan.md 4단계): 그 폴더가 저장소면 그 저장소, 아니면 바로 아래 첫 저장소
+// (이름 순)의 지금 브랜치. 분리된 HEAD·읽지 못함은 없음. 가벼운 읽기라 프론트가 계기마다 다시 부른다
+pub fn current_branch(dir: &Path) -> Option<String> {
+    let repo = if dir.join(".git").exists() {
+        dir.to_path_buf()
+    } else {
+        std::fs::read_dir(dir).ok()?.filter_map(Result::ok).map(|e| e.path()).filter(|d| d.join(".git").exists()).min()?
+    };
+    git(&repo, &["branch", "--show-current"]).ok().filter(|b| !b.is_empty())
+}
+
+#[tauri::command]
+pub async fn tab_branch(cwd: String) -> Option<String> {
+    tauri::async_runtime::spawn_blocking(move || current_branch(Path::new(&cwd))).await.ok().flatten()
+}
+
 #[tauri::command]
 pub async fn group_status(project: String, group: String) -> Result<GroupStatus, CodeError> {
     let home = ddak_home()?;
@@ -720,6 +736,27 @@ mod tests {
         assert!(ok, "{cmd}");
     }
     const INIT: &str = "git init -q && git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m init";
+
+    // 사이드바 작업그룹 목록의 브랜치: 그 폴더의 저장소, 아니면 바로 아래 첫 저장소. 바꾸면 다시 읽은 값이 바뀐다. 분리된 HEAD는 없음
+    #[test]
+    fn current_branch_of_folder() {
+        let tmp = std::env::temp_dir().join(format!("ddak-branch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        for d in ["one", "multi/b", "multi/a", "plain"] {
+            std::fs::create_dir_all(tmp.join(d)).unwrap();
+        }
+        sh(&tmp.join("one"), &format!("{INIT} && git switch -q -c ddak/dev-1"));
+        sh(&tmp.join("multi/a"), &format!("{INIT} && git switch -q -c ddak/a"));
+        sh(&tmp.join("multi/b"), &format!("{INIT} && git switch -q -c ddak/b"));
+        assert_eq!(current_branch(&tmp.join("one")).as_deref(), Some("ddak/dev-1"));
+        assert_eq!(current_branch(&tmp.join("multi")).as_deref(), Some("ddak/a"), "이름 순 첫 저장소");
+        assert_eq!(current_branch(&tmp.join("plain")), None);
+        sh(&tmp.join("one"), "git switch -q -c other");
+        assert_eq!(current_branch(&tmp.join("one")).as_deref(), Some("other"));
+        sh(&tmp.join("one"), "git switch -q --detach");
+        assert_eq!(current_branch(&tmp.join("one")), None);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn names() {

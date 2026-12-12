@@ -26,10 +26,14 @@ git -C "$base/linked" -c user.name=t -c user.email=t@example.com commit -q --all
 
 # 개발용으로 띄워 둔 앱(1420)과 같이 돌 수 있게 포트를 따로 쓴다. 다른 worktree의 자체 테스트와 겹치면 SELFTEST_PORT로 바꾼다.
 port=${SELFTEST_PORT:-1430}
-# 창은 앱 설정의 창에 웹뷰의 백그라운드 절전 끄기만 더한다: 맥 화면이 잠긴 뒤 띄운 창은 WebKit이 타이머를 멈춰
-# 테스트가 진행되지 않는다 (2026-10-27)
-windows=$(python3 -c 'import json,sys; w=json.load(open(sys.argv[1]))["app"]["windows"]; [x.update(backgroundThrottling="disabled") for x in w]; print(json.dumps(w))' src-tauri/tauri.conf.json)
+# 창은 앱 설정의 창에 웹뷰의 백그라운드 절전 끄기와, 띄울 때 포커스를 가져가지 않기를 더한다. 절전: 맥 화면이 잠긴 뒤 띄운 창은
+# WebKit이 타이머를 멈춰 테스트가 진행되지 않는다 (2026-10-27). 포커스: 다른 앱을 쓰는 중에 테스트 창이 앞으로 나와 입력을
+# 가져갔다 (2026-12-12. 앱도 자체 테스트면 앞으로 나오지 않는다, src-tauri/src/lib.rs)
+windows=$(python3 -c 'import json,sys; w=json.load(open(sys.argv[1]))["app"]["windows"]; [x.update(backgroundThrottling="disabled", focus=False) for x in w]; print(json.dumps(w))' src-tauri/tauri.conf.json)
 config="{\"build\":{\"devUrl\":\"http://localhost:$port\",\"beforeDevCommand\":\"npm run dev -- --port $port\"},\"app\":{\"windows\":$windows}}"
+
+# 테스트를 시작할 때 앞에 있던 앱: 테스트 앱이 앞으로 나오면 바로 그 앱에 돌려준다 (src-tauri/src/lib.rs). 못 읽으면 비워 둔다
+front=$(osascript -e 'tell application "System Events" to get unix id of first process whose frontmost is true' 2>/dev/null || true)
 
 # 시나리오 하나 = 앱 한 번 실행. 앱 데이터 폴더를 시나리오마다 따로 둔다 (둘째 인자: 같이 쓸 폴더 이름).
 run() {
@@ -39,7 +43,7 @@ run() {
   # claude 세션 표시(CLAUDE_CODE_CHILD_SESSION 등)는 터미널에 넘기지 않는지, 다른 CLAUDE 변수는 넘기는지 본다 (testTerminal)
   CLAUDECODE=1 CLAUDE_CODE_CHILD_SESSION=selftest CLAUDE_CODE_DDAK_SELFTEST=keep \
   DDAK_MOBILE_IDENTITY="selftest.tail0.ts.net|selftest@example.com" DDAK_MOBILE_PORT=0 DDAK_MOBILE_SCREEN="https://screen.example/ddak/" \
-  DDAK_SELFTEST="$root" DDAK_SELFTEST_SCENARIO="$scenario" DDAK_SELFTEST_ONLY="${SELFTEST_ONLY:-}" DDAK_DATA_DIR="$base/data-$dirs" DDAK_HOME="$base/home-$dirs" \
+  DDAK_SELFTEST_FRONT="$front" DDAK_SELFTEST="$root" DDAK_SELFTEST_SCENARIO="$scenario" DDAK_SELFTEST_ONLY="${SELFTEST_ONLY:-}" DDAK_DATA_DIR="$base/data-$dirs" DDAK_HOME="$base/home-$dirs" \
     npx tauri dev --no-watch --config "$config" 2>&1 \
     | sed -n '/=== DDAK SELFTEST BEGIN ===/,/=== DDAK SELFTEST \(PASS\|FAIL\) ===/p' \
     | tee /dev/stderr | grep -q "=== DDAK SELFTEST PASS ==="
