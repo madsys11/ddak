@@ -225,7 +225,7 @@ function ProjectNode({ project, active, treeRoot, unread, status, groups, onSele
       </div>
       {/* key: 루트가 바뀌면 새로 그린다. 같은 컴포넌트를 쓰면 새 목록이 올 때까지 이전 폴더의 항목이 남아서,
           작업그룹으로 바꾼 뒤에도 그 항목으로 원본 파일을 바꿀 수 있었다 (리뷰 지적 2). */}
-      {open && !missing && <GroupList path={path} live={groups} onSelect={onSelectGroup} />}
+      {open && !missing && <GroupList path={path} active={active} live={groups} onSelect={onSelectGroup} />}
       {open && !missing && (
         <ProjectContext.Provider value={path}>
           <Children key={shown} path={shown} depth={1} />
@@ -238,7 +238,8 @@ function ProjectNode({ project, active, treeRoot, unread, status, groups, onSele
 // 작업그룹 목록 (docs/orchestration-plan.md 4단계): 오케스트레이션 머리·하위·단독 순, 이름 옆에 브랜치 또는 "프로젝트 폴더", 끝에
 // 상태 점. 누르면 그 탭으로. Workspace가 떠 있으면 그 목록(live), 아니면 저장된 상태를 읽기 전용으로 (터미널을 띄우지 않고 상태
 // 점 없음, 리뷰 R2). 읽는 동안·읽지 못함·저장 없음·숨김 조건이면 아무것도 그리지 않는다 (파일 트리만, 지금과 같다)
-function GroupList({ path, live, onSelect }: { path: string; live?: { rows: GroupRow[]; active: number }; onSelect: (tab: number) => void }) {
+// active: 그 프로젝트를 보고 있음. 지금 탭 강조는 보고 있는 프로젝트에서만 (보지 않는 프로젝트의 줄이 고른 것처럼 보였다, 2026-12-13)
+function GroupList({ path, active, live, onSelect }: { path: string; active: boolean; live?: { rows: GroupRow[]; active: number }; onSelect: (tab: number) => void }) {
   const t = useT();
   const [saved, setSaved] = useState<{ rows: GroupRow[]; active: number } | null>(null);
   // 떠 있는 Workspace가 없을 때만, 펼칠 때마다 다시 읽는다 (이 컴포넌트는 펼친 동안만 있다)
@@ -272,8 +273,8 @@ function GroupList({ path, live, onSelect }: { path: string; live?: { rows: Grou
         <button
           type="button"
           key={r.tab}
-          className={`group-row ${r.kind}${r.tab === list.active ? " current" : ""}`}
-          aria-current={r.tab === list.active ? "true" : undefined}
+          className={`group-row ${r.kind}${active && r.tab === list.active ? " current" : ""}`}
+          aria-current={active && r.tab === list.active ? "true" : undefined}
           style={{ paddingLeft: indent(r.kind === "child" ? 2 : 1) }}
           data-group-tab={r.tab}
           data-state={r.state ?? undefined}

@@ -34,6 +34,7 @@ import {
   followSession,
   fromSaved,
   groupRows,
+  isListedTab,
   isViewer,
   leadPane,
   tabState,
@@ -1504,7 +1505,17 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
                 else setMenu({ ...at, items });
               }}
             >
-              {tab.worktree && <WorktreeIcon title={tab.cwd} />}
+              {tab.orchId && (
+                <span className="tab-orch-mark" aria-hidden="true">
+                  ◆
+                </span>
+              )}
+              {/* 작업그룹 탭(머리 말고)은 종류 점 (시안: 새 worktree 그룹·프로젝트 폴더 그룹의 색). 그 밖의 worktree 탭은 아이콘 */}
+              {isListedTab(tab) && !tab.orchId ? (
+                <span className={`tab-kind ${tab.worktree ? "worktree" : "project"}`} title={tab.cwd} data-kind={tab.worktree ? "worktree" : "project"} />
+              ) : (
+                tab.worktree && <WorktreeIcon title={tab.cwd} />
+              )}
               {tab.git && <GitIcon />}
               {tab.doc && <DocIcon />}
               {tab.setup?.status === "failed" && (

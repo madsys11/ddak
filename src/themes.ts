@@ -28,6 +28,8 @@ const dark: Theme = {
     "--accent-dim": "#0078D466",
     // 오케스트레이션 묶음 탭의 줄 (Workspace.tsx)
     "--orch": "#A371F7",
+    "--kind-worktree": "#8FBF4A", // 작업그룹 탭의 종류 점 (오케스트레이션 시안): 새 worktree 그룹(개발), 프로젝트 폴더 그룹(디자인 등)
+    "--kind-project": "#F08A5D",
     "--button-bg": "#313131",
     "--button-fg": "#CCCCCC",
     "--button-border": "#3C3C3C",
@@ -109,6 +111,8 @@ const light: Theme = {
     "--accent-dim": "#005FB866",
     // 오케스트레이션 묶음 탭의 줄 (Workspace.tsx)
     "--orch": "#8250DF",
+    "--kind-worktree": "#5F7D1A",
+    "--kind-project": "#C04B16",
     // 다크처럼 색을 채우지 않은 버튼 (button.secondary*)
     "--button-bg": "#E5E5E5",
     "--button-fg": "#3B3B3B",
@@ -186,6 +190,8 @@ const solarizedLight: Theme = {
     "--accent-dim": "#B4947188",
     // 오케스트레이션 묶음 탭의 줄 (Workspace.tsx)
     "--orch": "#6C71C4",
+    "--kind-worktree": "#5F7D1A",
+    "--kind-project": "#CB4B16",
     "--button-bg": "#AC9D57",
     "--button-fg": "#FFFFFF",
     "--button-border": "#AC9D57",

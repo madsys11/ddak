@@ -454,32 +454,76 @@ button:hover {
   background: var(--bg);
   box-shadow: inset 0 1px 0 var(--accent);
 }
-/* 오케스트레이션 묶음 (머리 탭 + 하위 탭): 아래에 오케스트레이션 색 줄, 묶음 끝에 ＋ */
-.tab.orch {
-  box-shadow: inset 0 -2px 0 var(--orch);
+/* 오케스트레이션 묶음 (머리 탭 + 하위 탭 + ＋, 승인한 시안대로): 아래에 끊기지 않는 오케스트레이션 색 줄(탭 사이 경계선까지 덮음),
+   머리 탭은 ◆와 오케스트레이션 색 글자에 옅은 바탕, 묶음 끝 ＋는 탭과 같은 높이의 납작한 칸에 오케스트레이션 색 */
+.tab.orch,
+.tab-orch-add {
+  position: relative;
 }
-.tab.orch.active {
-  box-shadow:
-    inset 0 1px 0 var(--accent),
-    inset 0 -2px 0 var(--orch);
+.tab.orch::after,
+.tab-orch-add::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: -1px;
+  bottom: 0;
+  height: 3px;
+  background: var(--orch);
+  pointer-events: none;
+}
+.tab[data-orch="head"] {
+  font-weight: 600;
+  color: var(--orch);
+  background: var(--tab-inactive-bg);
+}
+.tab[data-orch="head"].active {
+  background: var(--bg);
+}
+/* 작업그룹 탭의 종류 점 (시안의 하위·단독 탭 앞 색 점): 새 worktree 그룹, 프로젝트 폴더 그룹 */
+.tab-kind {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--kind-project);
+}
+.tab-kind.worktree {
+  background: var(--kind-worktree);
+}
+.tab-orch-mark {
+  font-size: 0.85em;
 }
 .tab-orch-add {
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  padding: 0;
-  color: var(--fg-dim);
+  padding: 0 10px;
+  color: var(--orch);
   background: var(--tab-inactive-bg);
   border: none;
   border-right: 1px solid var(--border);
-  box-shadow: inset 0 -2px 0 var(--orch);
+  border-radius: 0;
   cursor: pointer;
 }
 .tab-orch-add:hover {
-  color: var(--fg);
   background: var(--hover);
+}
+/* 옅은 오케스트레이션 바탕은 color-mix가 있는 엔진에서만. 없는 WebKit(Safari 16.2 전, macOS 11~12)은 위의 기본 바탕을 쓴다.
+   var()가 든 선언은 값을 계산할 때 검사해서, 같은 규칙에 기본 바탕을 앞에 써 두어도 되돌아가지 않고 투명해진다 (리뷰 #734) */
+@supports (background: color-mix(in srgb, red, blue)) {
+  .tab[data-orch="head"] {
+    background: color-mix(in srgb, var(--orch) 12%, var(--tab-inactive-bg));
+  }
+  .tab[data-orch="head"].active {
+    background: color-mix(in srgb, var(--orch) 12%, var(--bg));
+  }
+  .tab-orch-add {
+    background: color-mix(in srgb, var(--orch) 8%, var(--tab-inactive-bg));
+  }
+  .tab-orch-add:hover {
+    background: color-mix(in srgb, var(--orch) 18%, var(--tab-inactive-bg));
+  }
 }
 .orch-close-list {
   margin: 4px 0 8px;

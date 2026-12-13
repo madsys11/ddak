@@ -6570,6 +6570,44 @@ async function testOrchestration(root: string, first: Terminal) {
     const rowText = (el: HTMLElement) => `${["head", "child", "solo"].find((k) => el.classList.contains(k))}:${el.querySelector(".group-name")?.textContent}`;
     await waitFor("작업그룹 목록", () => rowsOf(root).length >= 3, 5000).catch(() => null);
     const gl4Rows = rowsOf(root).map(rowText);
+    // 탭 바의 묶음 모양 (시안대로): 머리 탭에 ◆와 오케스트레이션 색 글자, 묶음 끝 ＋는 납작한 칸(둥근 모서리 없음)에 오케스트레이션 색,
+    // 묶음 아래 줄은 탭 사이 경계선까지 덮는다
+    const headTab = head();
+    const addBtn = ws().querySelector<HTMLElement>("[data-action=orch-add]");
+    const orchColor = getComputedStyle(document.documentElement).getPropertyValue("--orch").trim();
+    const asRgb = (c: string) => {
+      const el = document.createElement("span");
+      el.style.color = c;
+      document.body.append(el);
+      const v = getComputedStyle(el).color;
+      el.remove();
+      return v;
+    };
+    const look = {
+      mark: headTab?.querySelector(".tab-orch-mark")?.textContent,
+      headColor: headTab ? getComputedStyle(headTab).color === asRgb(orchColor) : false,
+      addColor: addBtn ? getComputedStyle(addBtn).color === asRgb(orchColor) : false,
+      addRadius: addBtn ? getComputedStyle(addBtn).borderTopLeftRadius : "",
+      // color-mix가 있는 엔진이면 옅은 오케스트레이션 바탕 (@supports): 기본 탭 바탕과 다르고 투명하지 않음
+      tint: headTab && addBtn ? [headTab, addBtn].every((el) => { const bg = getComputedStyle(el).backgroundColor; return bg !== asRgb(getComputedStyle(document.documentElement).getPropertyValue("--tab-inactive-bg").trim()) && bg !== "rgba(0, 0, 0, 0)"; }) : false,
+      line: headTab ? getComputedStyle(headTab, "::after").height : "",
+      lineRight: headTab ? getComputedStyle(headTab, "::after").right : "",
+      addLine: addBtn ? getComputedStyle(addBtn, "::after").height : "",
+      // 하위 탭의 종류 점 (시안): pg(프로젝트 폴더)는 project, wt(새 worktree)는 worktree 색, worktree 아이콘 대신
+      kinds: [...ws().querySelectorAll<HTMLElement>(".tab[data-orch=child]")]
+        .map((el) => {
+          const dot = el.querySelector<HTMLElement>(".tab-kind");
+          const want = getComputedStyle(document.documentElement).getPropertyValue(dot?.dataset.kind === "worktree" ? "--kind-worktree" : "--kind-project").trim();
+          return `${el.querySelector(".tab-title")?.textContent?.split("-")[0]}:${dot?.dataset.kind}:${dot ? getComputedStyle(dot).backgroundColor === asRgb(want) : false}:${!!el.querySelector(".icon-worktree")}`;
+        })
+        .join(","),
+    };
+    check(
+      "오케스트레이션 묶음 모양: 머리 탭 ◆·오케스트레이션 색, ＋는 납작한 칸·오케스트레이션 색, 아래 줄은 경계선까지 이어짐, 하위 탭은 종류 점(아이콘 대신)",
+      look.mark === "◆" && look.headColor && look.addColor && look.addRadius === "0px" && (!CSS.supports("background", "color-mix(in srgb, red, blue)") || look.tint) && look.line === "3px" && look.lineRight === "-1px" && look.addLine === "3px" &&
+        look.kinds === "pg:project:true:false,wt:worktree:true:false",
+      JSON.stringify(look),
+    );
     const gl4Children = [...ws().querySelectorAll(".tab[data-orch=child] .tab-title")].map((el) => el.textContent ?? "");
     const wtName = gl4Children.find((n) => n.startsWith("wt-")) ?? "";
     const wtRow = () => rowsOf(root).find((el) => el.querySelector(".group-name")?.textContent === wtName);
@@ -6592,9 +6630,16 @@ async function testOrchestration(root: string, first: Terminal) {
     window.dispatchEvent(new Event("focus"));
     const switched = await waitFor("새 브랜치", () => wtRow()?.querySelector(".group-place")?.textContent === "side-branch-test", 5000).catch(() => false);
     check("작업그룹 목록: worktree에서 브랜치를 바꾸면 다시 확인할 때 새 브랜치", !!switched, `${wtRow()?.querySelector(".group-place")?.textContent}`);
-    // 다른 프로젝트를 보다가 눌러도 그 프로젝트로 가서 그 탭을 고른다
+    // 다른 프로젝트를 보다가 눌러도 그 프로젝트로 가서 그 탭을 고른다. 먼저 이 프로젝트에서 목록에 드는 탭(pg)을 골라 둔다 (아래 강조 검사)
+    rowsOf(root).find((el) => el.querySelector(".group-name")?.textContent?.startsWith("pg-"))?.click();
+    await waitFor("pg 탭", () => ws().querySelector(".tab.active .tab-title")?.textContent?.startsWith("pg-"), 3000).catch(() => null);
+    const pgCurrentHere = rowsOf(root).some((el) => el.classList.contains("current"));
     projectRow(orchOther)?.querySelector<HTMLElement>(".project-select")?.click();
     await waitFor("다른 프로젝트", () => document.querySelector<HTMLElement>(`.project-workspace[data-project="${CSS.escape(orchOther)}"]`)?.style.display !== "none", 3000).catch(() => null);
+    // 보지 않는 프로젝트의 줄은 지금 탭이어도 강조하지 않는다 (고른 것처럼 보여 헷갈렸다, 2026-12-13)
+    await sleep(200);
+    const otherCurrent = rowsOf(root).filter((el) => el.classList.contains("current") || el.getAttribute("aria-current")).length;
+    check("작업그룹 목록: 보지 않는 프로젝트의 줄은 지금 탭이어도 강조하지 않음 (보는 동안은 강조)", pgCurrentHere && otherCurrent === 0, `${pgCurrentHere} ${otherCurrent}`);
     wtRow()?.click();
     const picked = await waitFor("고른 탭", () => ws().style.display !== "none" && ws().querySelector(".tab.active .tab-title")?.textContent === wtName && wtRow()?.classList.contains("current"), 5000).catch(() => false);
     check("작업그룹 목록: 다른 프로젝트를 보다가 눌러도 그 프로젝트의 그 탭을 고르고 강조", !!picked, `${ws().style.display} ${ws().querySelector(".tab.active .tab-title")?.textContent}`);
