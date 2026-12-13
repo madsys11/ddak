@@ -783,6 +783,46 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
   // - request (폰, restarts.rs): 확인 없이. 옛 터미널은 restart_take가 요청을 검사하며 끝낸다 (리뷰 R2). 결과를 기록한다.
   // - update (codex 업데이트를 마치고 끝남): 확인 없이. 참여자를 restart_track으로 잡아 두고 결과를 기록한다.
   // - switchTo (이름 줄의 CLI 칩): 확인을 받은 뒤 새 CLI의 틀로 새 대화를 시작한다 (docs/session-cli-plan.md 3단계)
+  // 창의 터미널(PTY)이 끝남 (docs/reviews/2026-12-10-session-pane-keep-on-exit.md). 종료 이유(exit, 시스템·앱 종료, 강제 종료)를
+  // 묻지 않고 같게 다룬다:
+  // - 준비 창: 결과를 적고 출력을 볼 수 있게 남긴다 (setupExit). 작업그룹 끝내기 중(stopping): 아무것도 바꾸지 않는다.
+  // - 세션 창(명령이 있음): 닫지 않는다. 터미널을 띄우지 못한 창과 같이 PTY 없음으로 두고 (↻로 바로 다시 띄움, ✕로 닫기) 저장된
+  //   상태에 창·세션(sid·cur)이 남는다. 그 창의 프로그램 상태·깨우기는 지운다 (끝난 Terminal은 더 알리지 않는다, 리뷰 R17).
+  //   생성 응답보다 종료가 먼저 와 새 세대가 onPty를 부르지 못했으면 다시 시작 잠금을 풀고 기다리던 결과를 failed로 알린다.
+  // - 그냥 셸 창: 닫는다.
+  // key: 끝난 터미널의 세대 key, pty: 그 PTY 번호 (모르면 null). onExit과 폰 다시 시작이 보류해 둔 종료(restartPane, 리뷰 R16)가
+  // 함께 쓴다. 끝난 PTY의 Rust 정리(pty_kill)는 Terminal이 이미 요청했다
+  const paneExited = (pane: number, key: string, code: number | null, pty: number | null) => {
+    const now = latest.current;
+    const tab = now.tabs.find((x) => paneIds(x.layout).includes(pane));
+    const session = now.sessions[pane];
+    if (!tab) return;
+    if (session?.setup) {
+      if (tab.setup) dispatch({ type: "setupExit", tab: tab.id, run: tab.setup.run, code });
+      return;
+    }
+    if (stopping.current.has(runKey(tab.id))) return;
+    if (!session?.command) {
+      dispatch({ type: "closePane", pane });
+      return;
+    }
+    setPtys((all) => ({ ...all, [pane]: { key, pty: null } }));
+    // ↻는 이 PTY의 남은 프로세스가 다 끝나기를 기다린 뒤 띄운다 (정리는 비동기다. 코드 리뷰 R21: 옛 CLI가 남은 채 새 CLI를 겹쳐
+    // 띄우지 않게)
+    if (pty !== null) endedPty.current[pane] = { key, pty };
+    setStatuses((all) => without(all, pane));
+    setWaking((all) => without(all, pane));
+    releaseRestart(pane, paneRunsRef.current[pane] ?? 0);
+    const request = pendingResult.current[pane];
+    if (request !== undefined) {
+      delete pendingResult.current[pane];
+      report(request, "failed", "the session ended right after it started");
+    }
+  };
+  // 끝난 세션 창의 마지막 PTY (세대 key와 함께). 창의 PTY는 없음(null)으로 두고 다시 시작의 기다림에만 쓴다
+  const endedPty = useRef<Record<number, { key: string; pty: number }>>({});
+  const paneExitedRef = useRef(paneExited);
+  paneExitedRef.current = paneExited;
   const restartPane = async (pane: number, name: string, how: { request?: number; update?: boolean; switchTo?: Cli } = {}) => {
     if (restartBusy.current.has(pane) || ptyNow(pane, ptyOf.current) === undefined) {
       report(how.request, "busy");
@@ -823,10 +863,11 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
         const take = (import.meta.env.DEV && devHooks.restartTake) || ((r: number, p: number) => invoke<boolean>("restart_take", { request: r, pty: p }));
         const taken = await take(how.request, pty).catch(() => false);
         if (!taken) {
-          // 가져가지 못함 (요청이 지났거나 터미널이 이미 없음): 보류한 종료가 있으면 원래대로 창을 닫는다. 요청은 Rust가 끝낸다
+          // 가져가지 못함 (요청이 지났거나 터미널이 이미 없음): 보류한 종료가 있으면 보통 종료처럼 처리한다 (세션 창은 남는다,
+          // 리뷰 R16). 요청은 Rust가 끝낸다
           const held = exitHold.current[pane];
           delete exitHold.current[pane];
-          if (held?.got) dispatch({ type: "closePane", pane });
+          if (held?.got) paneExitedRef.current(pane, held.key, null, pty);
           return;
         }
       } else if (how.update && pty !== null) {
@@ -836,7 +877,10 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
       setWaking((all) => without(all, pane));
       setRestarting((all) => ({ ...all, [pane]: "waiting" }));
       const wait = import.meta.env.DEV && devHooks.paneWaitClosed ? devHooks.paneWaitClosed : (id: number) => invoke<boolean>("pty_wait_closed", { id, timeoutMs: 8000 });
-      const ended = pty === null || (await wait(pty).catch(() => false));
+      // 끝난 세션 창이면 그 PTY의 정리를 기다린다 (없으면 띄우지 못한 창이라 기다릴 것이 없다)
+      const gone = endedPty.current[pane]?.key === keyOf.current[pane] ? endedPty.current[pane].pty : null;
+      const target = pty ?? gone;
+      const ended = target === null || (await wait(target).catch(() => false));
       if (!mounted.current) {
         report(request, "failed", "the project was closed");
         return;
@@ -1739,6 +1783,8 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
                 key={id}
                 className={`pane${panes.length > 1 && tab.focus === id ? " focused" : ""}${s.sessions[id] ? " session" : ""}`}
                 data-pane={id}
+                // 자체 테스트: 이 창이 지금 터미널의 PTY 번호로 아는 것 (null: 없음·끝남, undefined: 만드는 중)
+                data-pty-now={import.meta.env.DEV ? String(ptyNow(id)) : undefined}
                 style={{ left: pct(rect.x), top: pct(rect.y), width: pct(rect.w), height: pct(rect.h) }}
                 onMouseDown={(e) => {
                   // 터미널 둘레의 여백을 눌러도 그 터미널로 포커스
@@ -1885,17 +1931,18 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
                     onFocus={() => dispatch({ type: "focus", pane: id })}
                     onReveal={() => dispatch({ type: "reveal", pane: id })}
                     onTitle={(title) => dispatch({ type: "title", pane: id, title })}
-                    // 준비 창은 끝나도 출력을 볼 수 있게 남긴다 (닫기는 ⌘W)
-                    onExit={(code) => {
-                      // 폰의 다시 시작이 끝내는 중인 세대의 종료는 창을 닫지 않는다 (exitHold, 리뷰 R5)
+                    // 준비 창·세션 창은 끝나도 남긴다 (paneExited. 닫기는 ✕·⌘W)
+                    onExit={(code, pty) => {
+                      // 폰의 다시 시작이 끝내는 중인 세대의 종료는 보류한다 (exitHold, 리뷰 R5)
                       const held = exitHold.current[id];
                       if (held && held.key === termKey) {
                         held.got = true;
                         return;
                       }
-                      if (session?.setup && setup) dispatch({ type: "setupExit", tab: tab.id, run: setup.run, code });
-                      else if (!stopping.current.has(runKey(tab.id))) dispatch({ type: "closePane", pane: id });
+                      paneExited(id, termKey, code, pty);
                     }}
+                    // 세션 창이 끝나면 화면 끝에 안내 한 줄 (창은 남는다)
+                    exitNote={session?.command && !session.setup ? t("terminal.sessionEnded") : undefined}
                     // codex가 업데이트를 마치고 끝나면 자동으로 다시 시작한다 (셸이 남아 채팅·폰으로는 되살릴 수 없었다)
                     onCommandExit={(code, lastLine) => {
                       if (session && !session.setup && codexUpdated(session.command, code, lastLine)) void restartRef.current(id, session.name, { update: true });

@@ -68,8 +68,12 @@ type Props = {
   focused: boolean;
   onFocus: () => void;
   onTitle: (title: string) => void;
-  // code: 종료 코드. 시그널로 끝났거나 알 수 없으면 null
-  onExit: (code: number | null) => void;
+  // code: 종료 코드. 시그널로 끝났거나 알 수 없으면 null. 생성 응답(onPty)보다 먼저 끝났으면 onPty 대신 응답이 온 뒤에 부른다.
+  // 끝난 뒤에는 onStatus·onWake를 더 부르지 않는다 (창을 남기는 세션 창이 끝난 상태를 다시 올리지 않게, 리뷰 R17)
+  // pty: 끝난 PTY 번호 (Rust 정리는 Terminal이 이미 요청했다. 남은 프로세스가 다 끝나기를 기다릴 때 쓴다)
+  onExit: (code: number | null, pty: number) => void;
+  // 끝났을 때 화면 끝에 쓸 안내 한 줄 (세션 창, Workspace.tsx paneExited)
+  exitNote?: string;
   // PTY를 만들지 못함 (오류는 터미널에도 쓴다). 이때는 onExit이 오지 않는다.
   onSpawnError?: (error: string) => void;
   // 세션 명령이 끝났다 (셸은 남는다. 채팅에 참여한 세션만, src-tauri/src/pty.rs command_exit). lastLine: 그때 화면의 마지막
@@ -106,7 +110,7 @@ export const isTerminalReply = (data: string) =>
   /^\x1b\][\s\S]*(\x07|\x1b\\)$/.test(data) ||
   /^\x1bP[\s\S]*\x1b\\$/.test(data);
 
-export function Terminal({ cwd, command, fallback, vars, fallbackVars, shiftEnter, shiftEnterFor, shellAfter, chat, focused, onFocus, onTitle, onExit, onSpawnError, onCommandExit, onPty, onWake, onStatus, onReveal }: Props) {
+export function Terminal({ cwd, command, fallback, vars, fallbackVars, shiftEnter, shiftEnterFor, shellAfter, chat, focused, onFocus, onTitle, onExit, exitNote, onSpawnError, onCommandExit, onPty, onWake, onStatus, onReveal }: Props) {
   const { theme, t } = usePrefs();
   const ref = useRef<HTMLDivElement>(null);
   const termRef = useRef<XTerm>(null);
@@ -116,8 +120,8 @@ export function Terminal({ cwd, command, fallback, vars, fallbackVars, shiftEnte
   const focusedRef = useRef(focused);
   focusedRef.current = focused;
   // 콜백·설정이 바뀔 때마다 터미널을 다시 만들지 않도록 최신 값을 ref로 본다.
-  const latest = useRef({ onFocus, onTitle, onExit, onSpawnError, onCommandExit, onPty, onWake, onStatus, onReveal, theme, t, command, fallback, vars, fallbackVars, shiftEnter, shiftEnterFor, shellAfter, chat });
-  latest.current = { onFocus, onTitle, onExit, onSpawnError, onCommandExit, onPty, onWake, onStatus, onReveal, theme, t, command, fallback, vars, fallbackVars, shiftEnter, shiftEnterFor, shellAfter, chat };
+  const latest = useRef({ onFocus, onTitle, onExit, exitNote, onSpawnError, onCommandExit, onPty, onWake, onStatus, onReveal, theme, t, command, fallback, vars, fallbackVars, shiftEnter, shiftEnterFor, shellAfter, chat });
+  latest.current = { onFocus, onTitle, onExit, exitNote, onSpawnError, onCommandExit, onPty, onWake, onStatus, onReveal, theme, t, command, fallback, vars, fallbackVars, shiftEnter, shiftEnterFor, shellAfter, chat };
 
   useEffect(() => {
     const el = ref.current!;
@@ -183,6 +187,16 @@ export function Terminal({ cwd, command, fallback, vars, fallbackVars, shiftEnte
 
     let id: number | undefined;
     let disposed = false;
+    // PTY가 끝났다 (종료를 받음). 그 뒤 상태·깨우기는 알리지 않는다. 생성 응답 전에 끝났으면 응답을 받을 때 onExit을 부른다
+    let ended: { code: number | null } | null = null;
+    // 끝남을 알린다 (번호를 받은 뒤에만). Rust는 스스로 끝난 PTY를 목록에서 빼지 않으므로 pty_kill로 정리한다: 목록·채팅 참여자·
+    // 작업 상태·열린 선택 창, 남은 프로세스 (창을 닫으면 언마운트가 하던 것. 창을 남기는 세션 창도 하게, 코드 리뷰 R21)
+    const exited = (code: number | null, pty: number) => {
+      void invoke("pty_kill", { id: pty }).catch(() => {});
+      const note = latest.current.exitNote;
+      if (note) term.write(`\r\n[${note}]\r\n`);
+      latest.current.onExit(code, pty);
+    };
     // PTY가 생기면 풀린다 (그 전에 온 OSC 7501 물음의 답을 기다렸다 보낸다)
     let gotId: (id: number) => void = () => {};
     const idReady = new Promise<number>((resolve) => (gotId = resolve));
@@ -201,7 +215,10 @@ export function Terminal({ cwd, command, fallback, vars, fallbackVars, shiftEnte
         term.write("", () => {
           if (!disposed) latest.current.onCommandExit?.(code, lastLogicalLine(term.buffer.active));
         });
-      } else if (!disposed) latest.current.onExit(msg.exit);
+      } else if (!disposed && !ended) {
+        ended = { code: msg.exit };
+        if (id !== undefined) exited(msg.exit, id);
+      }
     };
 
     // 채팅 깨우기 상태 ({ pty, pending }). 생성 응답(id)보다 먼저 온 것은 모아 두었다가 id를 받으면 반영한다.
@@ -211,7 +228,7 @@ export function Terminal({ cwd, command, fallback, vars, fallbackVars, shiftEnte
     const early = new Map<number, Wake>();
     let seen = 0;
     const wake = (w: Wake) => {
-      if (w.seq <= seen) return;
+      if (ended || w.seq <= seen) return;
       seen = w.seq;
       const target = id!;
       latest.current.onWake?.(w.pending, () => invoke("chat_wake_now", { id: target }));
@@ -264,6 +281,11 @@ export function Terminal({ cwd, command, fallback, vars, fallbackVars, shiftEnte
         }
         id = newId;
         gotId(newId);
+        // 응답 전에 끝났다: 번호를 창에 쓰지 않고 종료로 알린다 (끝난 PTY 번호가 남아 다시 시작을 막지 않게)
+        if (ended) {
+          exited(ended.code, newId);
+          return;
+        }
         latest.current.onPty?.(newId);
         if (import.meta.env.DEV) el.dataset.pty = String(newId);
         if (early.has(newId)) wake(early.get(newId)!);
@@ -370,7 +392,7 @@ export function Terminal({ cwd, command, fallback, vars, fallbackVars, shiftEnte
         working = nowWorking;
         sendStatus("pty_working", { working });
       }
-      if (shown.status !== shownStatus || shown.awaiting !== next) {
+      if (!ended && (shown.status !== shownStatus || shown.awaiting !== next)) {
         shown = { status: shownStatus, awaiting: next };
         latest.current.onStatus?.(shownStatus, next);
       }

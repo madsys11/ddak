@@ -7222,6 +7222,133 @@ async function testSessionFollow(root: string, first: Terminal) {
 
 // 세션 다시 시작 (docs/spec.md "세션 다시 시작"): codex가 업데이트를 마치고 끝나면 자동으로, 폰에서 요청하면 이어서 하기로 다시
 // 띄우고 채팅에 기록한다. 가짜 codex(이름이 codex인 sh 스크립트)가 제어 파일을 보고 완료 문구를 찍고 끝난다
+// 세션 창은 터미널이 끝나도 닫지 않는다 (docs/reviews/2026-12-10-session-pane-keep-on-exit.md). testSessionRestart의 가짜 codex
+// 창으로 본다 (그 창은 끝난 상태로 들어온다: 앞의 "가져가지 못했고" 검사)
+async function testPaneKeep(o: {
+  first: Terminal;
+  root: string;
+  member: string;
+  paneOf: () => HTMLElement | undefined;
+  termOf: () => Terminal | undefined;
+  starts: () => Promise<number>;
+  startsReach: (n: number, ms?: number) => Promise<boolean>;
+  send: (mode: string) => Promise<unknown>;
+  records: () => Promise<{ result: string; error?: string }[]>;
+  endedNote: () => boolean;
+  endedPane: () => boolean;
+  savedSid: () => Promise<string | undefined>;
+  sid: string | undefined;
+  ctl: string;
+}) {
+  const { first, root, member, paneOf, termOf, starts, startsReach, send, endedNote, endedPane, savedSid, sid } = o;
+  const restartBtn = () => paneOf()?.querySelector<HTMLElement>("[data-action=pane-restart]");
+  // ↻가 기다린 PTY 번호 (끝난 PTY의 정리를 기다리는지, 코드 리뷰 R21)
+  const waits: number[] = [];
+  devHooks.paneWaitClosed = (id) => {
+    waits.push(id);
+    return invoke<boolean>("pty_wait_closed", { id, timeoutMs: 8000 });
+  };
+  const members = () => invoke<string[]>("chat_members", { project: root });
+  const awake = () => invoke<boolean>("selftest_keep_awake");
+  const relaunch = async () => {
+    const n = await starts();
+    restartBtn()!.click();
+    const ok = await startsReach(n + 1);
+    await waitFor("새 터미널", () => restartBtn() && termOf() && !endedNote(), 10000).catch(() => null);
+    return ok;
+  };
+  const leftShell = async () => {
+    await send("trailing");
+    return waitFor("남은 셸", () => termOf() && screen(termOf()!).join("\n").includes("bye") && termOf(), 10000);
+  };
+  // 끝난 창의 ↻는 기다리지 않고 이어서 하기로 다시 띄운다
+  check("세션 창 유지: 끝난 창의 ↻로 바로 다시 띄움", await relaunch());
+
+  // 상태·깨우기가 있는 세션이 밖에서 끝나면 (시스템 종료 흉내: 이 창의 셸을 OS에서 끝냄. ddak의 pty_kill을 거치지 않는다) 창·
+  // 세션은 남고 상태 배지·사이드바 집계·깨우기 단추는 없어진다 (리뷰 R17). Rust 쪽도 정리한다: 채팅 참여자에서 빠지고 작업 중
+  // 상태가 잠자기를 막지 않는다. ↻는 그 PTY가 다 끝나기를 기다린 뒤 띄우고, 새 상태는 다시 보인다 (코드 리뷰 R21)
+  const shell = await leftShell();
+  const shellPid = (await run(shell, "echo PID:$$")).map((l) => l.trim()).find((l) => /^PID:\d+$/.test(l))?.slice(4);
+  await run(shell, `printf '\\033]7501;%s\\033\\\\' 'state=working'`);
+  const badge = () => paneOf()?.querySelector<HTMLElement>(".pane-badge.status");
+  const wakeBtn = () => paneOf()?.querySelector<HTMLElement>("[data-wake]");
+  const summary = () => projectRow(root)?.querySelector("button.project-select")?.getAttribute("aria-label") ?? "";
+  const working = await waitFor("작업 중 표시", () => badge()?.dataset.status === "working" && summary().includes("working"), 5000).then(() => true, () => false);
+  // 치는 중에 멘션이 오면 깨우기 단추를 띄우고 기다린다 (깨우기 단계와 같음)
+  typeKeys(shell, "abc");
+  await invoke("chat_post", { project: root, text: `@${member} ping` });
+  const waking = await waitFor("깨우기 단추", wakeBtn, 2000).then(() => true, () => false);
+  const pty = Number(paneOf()?.querySelector<HTMLElement>(".terminal")?.dataset.pty);
+  const before = { member: (await members()).includes(member), awake: await awake() };
+  await run(first, `kill -9 ${shellPid}`);
+  const killed = await waitFor("밖에서 끝냄", endedPane, 10000).then(() => true, () => false);
+  await sleep(500);
+  const cleared = !badge() && !wakeBtn() && !summary().includes("working");
+  const killedSid = await savedSid();
+  const after = await waitAsync("Rust 정리", async () => ((m, a) => !m && !a && { member: m, awake: a })((await members()).includes(member), await awake()), 5000).catch(
+    async () => ({ member: (await members()).includes(member), awake: await awake() }),
+  );
+  check(
+    "세션 창 유지: 셸이 밖에서 끝나도 창·저장된 세션(sid)이 남고, 상태 배지·사이드바 집계·깨우기 단추는 없어짐",
+    !!shellPid && working && waking && killed && cleared && !!sid && killedSid === sid,
+    `pid=${shellPid} ${working} ${waking} ${killed} badge=${!!badge()} wake=${!!wakeBtn()} ${summary()} ${killedSid}`,
+  );
+  // 잠자기 막기는 Windows에서 켜지지 않아 (작업 중에도 false) 거기서는 참여자만 본다
+  check(
+    "세션 창 유지: 끝난 세션은 채팅 참여자에서 빠지고 작업 중 상태가 잠자기를 막지 않음 (Rust 정리)",
+    before.member && !after.member && (IS_WINDOWS || (before.awake && !after.awake)),
+    `${JSON.stringify(before)} → ${JSON.stringify(after)}`,
+  );
+  waits.length = 0;
+  const again = await relaunch();
+  const waited = waits.includes(pty);
+  await send("status");
+  const back = await waitFor("새 세대의 상태", () => badge()?.dataset.status === "working" && summary().includes("working"), 5000).then(() => true, () => false);
+  const rejoined = (await members()).includes(member);
+  check("세션 창 유지: ↻는 끝난 PTY가 다 끝나기를 기다린 뒤 띄우고, 새 세대의 상태·채팅 참여가 다시 보임", again && waited && back && rejoined, `${again} waited=${waits.join(",")}/${pty} ${back} ${rejoined} ${summary()}`);
+
+  // CLI가 끝나 남은 셸에서 exit: 창과 탭이 그대로, 안내 줄, 저장된 세션 그대로 (그냥 셸 창의 exit은 닫기 단계가 본다)
+  const tabs = tabCount();
+  (await leftShell()).input("exit\r");
+  const exited = await waitFor("exit 뒤 남음", endedPane, 10000).then(() => true, () => false);
+  const exitedSid = await savedSid();
+  const left = await waitAsync("참여자에서 빠짐", async () => !(await members()).includes(member), 5000).then(() => true, () => false);
+  check(
+    "세션 창 유지: 세션 창에서 exit 해도 창·탭이 남고 안내 줄, 저장된 세션 그대로, 채팅 참여자에서는 빠짐",
+    exited && tabCount() === tabs && exitedSid === sid && left,
+    `${exited} ${tabCount()}/${tabs} ${exitedSid} left=${left}`,
+  );
+
+  // 생성 응답(PTY 번호)보다 종료가 먼저 옴: 끝난 번호를 창에 쓰지 않고 폰 다시 시작 결과는 failed, ↻가 바로 됨
+  await relaunch();
+  const recs = (await o.records()).length;
+  await run(first, `: > "${o.ctl}.die"`);
+  devHooks.spawnDelay = 2000;
+  let early: { result: string; error?: string } | undefined;
+  try {
+    await invoke("selftest_restart", { project: root, member });
+    early = await waitAsync("이른 종료의 기록", async () => (await o.records())[recs], 15000).catch(() => undefined);
+    await waitFor("끝난 창", endedPane, 10000).catch(() => null);
+    // 늦게 온 생성 응답이 끝난 번호를 창에 쓰지 않는다 (spawnDelay 뒤까지 본다)
+    await sleep(2500);
+  } finally {
+    devHooks.spawnDelay = undefined;
+  }
+  const ptyNow = paneOf()?.dataset.ptyNow;
+  const quick = await relaunch();
+  check(
+    "세션 창 유지: 생성 응답보다 종료가 먼저 오면 창이 남고 끝난 PTY 번호를 쓰지 않음, 폰 다시 시작은 failed, ↻가 바로 됨",
+    early?.result === "failed" && (early.error ?? "").includes("ended right after it started") && ptyNow === "null" && quick,
+    `${JSON.stringify(early)} pty=${ptyNow} ${quick}`,
+  );
+
+  // ×로 닫는다
+  devHooks.paneWaitClosed = undefined;
+  paneOf()!.querySelector<HTMLElement>("[data-action=pane-close]")!.click();
+  const closed = await waitFor("창 닫힘", () => !paneOf(), 5000).then(() => true, () => false);
+  check("세션 창 유지: ×로 닫음", closed);
+}
+
 async function testSessionRestart(root: string, first: Terminal) {
   const file = await groupsFile();
   const dir = `${root}/rs`;
@@ -7229,6 +7356,8 @@ async function testSessionRestart(root: string, first: Terminal) {
   const script = [
     "#!/bin/sh",
     'echo start >> "$1"',
+    // 시작하자마자 PTY째 끝남 (세션 창 유지: 생성 응답보다 종료가 먼저 오는 순서)
+    '[ -f "$2.die" ] && { rm -f "$2.die"; kill -9 $PPID; sleep 5; }',
     "while :; do",
     '  if [ -f "$2" ]; then',
     '    m=$(cat "$2"); rm -f "$2"',
@@ -7236,6 +7365,7 @@ async function testSessionRestart(root: string, first: Terminal) {
     '      update) printf "\\360\\237\\216\\211 Update ran successfully! Please restart Codex.\\n"; exit 0;;',
     '      trailing) printf "Update ran successfully! Please restart Codex.\\nbye\\n"; exit 0;;',
     '      fail) printf "Update ran successfully! Please restart Codex.\\n"; exit 1;;',
+    '      status) printf "\\033]7501;state=working\\033\\\\\\\\";;',
     "    esac",
     "  fi",
     "  sleep 0.2",
@@ -7334,16 +7464,33 @@ async function testSessionRestart(root: string, first: Terminal) {
     const busyStays = await stays(6, 1000);
     check("다시 시작 B: 그 창이 이미 다시 시작 중이면 busy로 기록하고 다시 띄우지 않음", busyRec?.result === "busy" && busyStays, `${JSON.stringify(busyRec)} ${busyStays}`);
 
-    // 가져가지 못했는데 (요청이 지남 등) 그 사이 터미널이 스스로 끝났으면 보류한 종료를 원래대로 처리한다 (창을 닫음)
+    // 가져가지 못했는데 (요청이 지남 등) 그 사이 터미널이 스스로 끝났으면 보류한 종료를 보통 종료처럼 처리한다: 세션 창은 닫지
+    // 않고 창·세션(sid)·저장 상태가 남는다 (리뷰 R16, docs/reviews/2026-12-10-session-pane-keep-on-exit.md)
+    const savedSession = async () =>
+      Object.values((JSON.parse((await invoke<string | null>("workspace_load", { project: root })) ?? "{}").sessions ?? {}) as Record<string, PaneSession>).find((x) => x.name === "fakecodex");
+    const sidBefore = (await savedSession())?.sid;
+    const endedNote = () => !!termOf() && screen(termOf()!).join("").includes("The session ended.");
+    const endedPane = () => !!paneOf()?.querySelector("[data-action=pane-restart]") && endedNote();
+    const keptSid = async () => {
+      await sleep(1000); // 저장은 0.3초 모았다가
+      return (await savedSession())?.sid;
+    };
     devHooks.restartTake = async (_request, pty) => {
       await invoke("pty_kill", { id: pty });
       await sleep(1500);
       return false;
     };
     await invoke("selftest_restart", { project: root, member });
-    const closed = await waitFor("창 닫힘", () => !paneOf(), 10000).then(() => true, () => false);
-    check("다시 시작 B: 가져가지 못했고 그 사이 터미널이 끝났으면 창을 닫음 (보류한 종료를 처리)", closed && (await stays(6, 500)));
+    const kept = await waitFor("끝난 세션 창", endedPane, 10000).then(() => true, () => false);
+    const keptStays = await stays(6, 500);
+    const keptSaved = await keptSid();
+    check(
+      "다시 시작 B: 가져가지 못했고 그 사이 터미널이 끝났으면 창을 닫지 않고 남김 (안내·↻, 저장된 세션의 sid 그대로)",
+      kept && keptStays && !!sidBefore && keptSaved === sidBefore,
+      `${kept} ${keptStays} ${sidBefore} ${keptSaved}`,
+    );
     devHooks.restartTake = undefined;
+    await testPaneKeep({ first, root, member, paneOf, termOf, starts, startsReach, send, records, endedNote, endedPane, savedSid: keptSid, sid: sidBefore, ctl });
 
     // 다시 시작 중에 프로젝트를 목록에서 빼면 failed로 기록하고, 같은 폴더를 다시 열어 뜬 같은 이름의 세션은 그 요청에 막히지
     // 않는다 (리뷰 R6)
@@ -8812,6 +8959,17 @@ async function testResumeSave(root: string) {
     "복원 준비: 탭·활성 탭·이름·세션 ID를 앱 데이터에 저장",
     facts.includes("TABS 3 True saved tab") && facts.includes(`SID keeps ${sidKeeps}`) && facts.includes(`SID fresh ${sidFresh}`),
     facts.join("|"),
+  );
+  // 세션 창은 터미널이 끝나도 남는다: fresh 창의 셸을 끝내 두면 저장된 상태에 남아, 다시 켤 때 그 자리에서 이어서 하기로 뜬다
+  // (resume-check의 "분할과 세션 자리", docs/reviews/2026-12-10-session-pane-keep-on-exit.md)
+  fresh.term.input("exit\r");
+  const ended = await waitFor("끝난 fresh 창", () => screen(fresh.term).join("").includes("The session ended."), 10000).then(() => true, () => false);
+  await sleep(1000);
+  const after = await savedFacts(keeps.term, root);
+  check(
+    "세션 창 유지: 끝난 세션 창도 창과 저장된 세션이 남음 (다시 켜면 이어서 하기)",
+    ended && visiblePanes().length === 3 && after.includes(`SID fresh ${sidFresh}`),
+    `${ended} ${visiblePanes().length} ${after.join("|")}`,
   );
 }
 

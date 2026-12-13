@@ -406,6 +406,7 @@ export const en = {
 
   "terminal.linkHint": "⌘-click to open",
   "terminal.spawnFailed": "Failed to start terminal: {error}",
+  "terminal.sessionEnded": "The session ended. Press ↻ to start it again, or × to close the pane.",
 
   "theme.dark": "Dark",
   "theme.light": "Light",

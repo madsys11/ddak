@@ -406,6 +406,7 @@ export const ko: Messages = {
 
   "terminal.linkHint": "⌘+클릭으로 열기",
   "terminal.spawnFailed": "터미널 실행 실패: {error}",
+  "terminal.sessionEnded": "세션이 끝났습니다. ↻로 다시 시작하거나 ×로 닫으세요.",
 
   "theme.dark": "다크",
   "theme.light": "라이트",
