@@ -203,14 +203,28 @@ fn create(home: &Path, project: &str, prefix: &str, in_use: &dyn Fn(&Path) -> bo
     let prefix = branch_safe(prefix);
     let commons: Vec<String> = repos.iter().map(|r| git(&r.path, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).unwrap_or_default()).collect();
     let busy = |d: &Path| in_use(d) || d.file_name().is_some_and(|n| taken.iter().any(|t| n == t.as_str()));
-    if let Some(made) = reuse(&base, &root, &prefix, &repos, &commons, &others, &busy) {
-        return Ok(made);
+    // 이름: <그룹>-<번호>. 1번부터 보고 처음 쓸 수 있는 번호 (사용자 결정 2026-12-13: 1·2를 쓰다 둘 다 지우면 1, 2만 지우면 2.
+    // 남은 높은 번호를 먼저 다시 쓰면 첫 그룹이 2번이 되었다). 그 번호의 폴더가 남아 있으면 다시 쓸 수 있을 때 다시 쓰고(reuse_one),
+    // 쓰는 중이거나 잃을 것이 있으면 다음 번호. 폴더가 없으면 실제로 만들 브랜치도 (항목 이름이 붙은 것까지) 없을 때 새로 (리뷰 지적 3)
+    let mut chosen = None;
+    for n in 1..1000 {
+        let name = format!("{prefix}-{n}");
+        if taken.iter().any(|t| *t == name) {
+            continue;
+        }
+        let dest = base.join(&name);
+        if dest.symlink_metadata().is_ok() {
+            if let Some(made) = reuse_one(&base, &root, &name, &repos, &commons, &others, &busy) {
+                return Ok(made);
+            }
+            continue;
+        }
+        if plan(&repos, &commons, &dest, &name).iter().all(|(repo, _, b)| !branch_exists(repo, b)) {
+            chosen = Some(name);
+            break;
+        }
     }
-    // 이름: <그룹>-<번호>. 폴더도, 실제로 만들 브랜치도 (항목 이름이 붙은 것까지) 아직 없는 첫 번호 (리뷰 지적 3)
-    let name = (1..1000)
-        .map(|n| format!("{prefix}-{n}"))
-        .find(|n| !base.join(n).exists() && !taken.iter().any(|t| t == n) && plan(&repos, &commons, &base.join(n), n).iter().all(|(repo, _, b)| !branch_exists(repo, b)))
-        .ok_or_else(|| code_err("io", "이름을 정하지 못함"))?;
+    let name = chosen.ok_or_else(|| code_err("io", "이름을 정하지 못함"))?;
     let dest = base.join(&name);
     std::fs::create_dir_all(&base).map_err(|e| code_err("io", e))?;
     std::fs::create_dir(&dest).map_err(|e| code_err("io", e))?;
@@ -265,8 +279,8 @@ fn create(home: &Path, project: &str, prefix: &str, in_use: &dyn Fn(&Path) -> bo
 }
 
 // 남은 작업그룹 다시 쓰기 (사용자 결정 2026-10-29): 탭을 닫으면 작업그룹 폴더·브랜치는 남아서, 새 작업그룹이 늘 다음 번호를
-// 만들었다. 같은 그룹의 남은 폴더(<그룹>-<번호>)를 번호 작은 것부터 보고, 잃을 것도 모르는 것도 없는 첫 폴더를 원본의 지금
-// 커밋으로 앞으로 감아(merge --ff-only) 새것처럼 쓴다. 모두 닫았으면 1번부터 다시 쓴다. 쓸 것이 없으면 None (새로 만든다).
+// 만들었다. 그 번호의 남은 폴더(<그룹>-<번호>)가 잃을 것도 모르는 것도 없으면 원본의 지금 커밋으로 앞으로 감아(merge --ff-only)
+// 새것처럼 쓴다. 쓸 수 없으면 None (create가 다음 번호를 본다. 번호는 create가 1번부터 고른다, 2026-12-13).
 // 다시 쓰는 조건:
 // - 지금 쓰지 않음 (in_use: 프론트의 탭이나 ddak 터미널, 닫는 중 포함)
 // - 만들 때 적은 기록이 있고, 기록의 (저장소, worktree, 브랜치)가 지금 프로젝트로 새로 만들 것과 같음 (저장소를 더하거나 뺐으면 아님)
@@ -274,82 +288,72 @@ fn create(home: &Path, project: &str, prefix: &str, in_use: &dyn Fn(&Path) -> bo
 //   어느 브랜치에도 없는 커밋. 그리고 빠진 worktree, 원본 HEAD에 병합 안 된 커밋도 없음
 // - 각 worktree가 기록한 브랜치에 있고, 그 HEAD가 원본의 지금 HEAD의 조상 (앞으로 감기만 하면 됨)
 // 원본의 저장소 아닌 항목 중 링크가 없는 것(나중에 생긴 메모 등)은 링크를 더한다. 확인하지 못하면(git 오류) 쓰지 않는다.
-fn reuse(base: &Path, root: &Path, prefix: &str, repos: &[Repo], commons: &[String], others: &[String], in_use: &dyn Fn(&Path) -> bool) -> Option<Created> {
-    let mut found: Vec<(u32, String)> = std::fs::read_dir(base)
-        .ok()?
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let n = name.strip_prefix(prefix)?.strip_prefix('-')?.parse::<u32>().ok()?;
-            (format!("{prefix}-{n}") == name && e.path().is_dir()).then_some((n, name))
-        })
-        .collect();
-    found.sort();
-    'next: for (_, name) in found {
+fn reuse_one(base: &Path, root: &Path, name: &str, repos: &[Repo], commons: &[String], others: &[String], in_use: &dyn Fn(&Path) -> bool) -> Option<Created> {
+    let name = name.to_string();
+    {
         let dest = base.join(&name);
-        if in_use(&dest) {
-            continue;
+        if !dest.is_dir() || in_use(&dest) {
+            return None;
         }
-        let Ok((made, true)) = members(base, &name, root) else { continue };
+        let Ok((made, true)) = members(base, &name, root) else { return None };
         let mut planned: Vec<Step> = plan(repos, commons, &dest, &name);
         let mut recorded: Vec<Step> = made.iter().map(|m| (m.repo.clone(), m.worktree.clone(), m.branch.clone())).collect();
         planned.sort();
         recorded.sort();
         if planned != recorded {
-            continue;
+            return None;
         }
-        let Ok(now) = status_of(&dest, root, &made, true) else { continue };
+        let Ok(now) = status_of(&dest, root, &made, true) else { return None };
         if now.blocked().is_some() || now.repos.iter().any(|r| r.missing || r.unmerged > 0) {
-            continue;
+            return None;
         }
         let mut targets = Vec::new();
         for m in &made {
-            let Ok(sha) = git(&m.repo, &["rev-parse", "--verify", "HEAD^{commit}"]) else { continue 'next };
+            let Ok(sha) = git(&m.repo, &["rev-parse", "--verify", "HEAD^{commit}"]) else { return None };
             let on_branch = git(&m.worktree, &["branch", "--show-current"]).is_ok_and(|b| b == m.branch);
-            let Ok(head) = git(&m.worktree, &["rev-parse", "HEAD"]) else { continue 'next };
+            let Ok(head) = git(&m.worktree, &["rev-parse", "HEAD"]) else { return None };
             if !on_branch || git(&m.repo, &["merge-base", "--is-ancestor", &head, &sha]).is_err() {
-                continue 'next;
+                return None;
             }
             // 다른 checkout(다른 worktree)이 이 브랜치를 쓰면 옮기지 않는다: 그쪽의 HEAD와 인덱스가 어긋난다 (리뷰 R2)
-            let Ok(own) = git(&m.worktree, &["rev-parse", "--absolute-git-dir"]) else { continue 'next };
+            let Ok(own) = git(&m.worktree, &["rev-parse", "--absolute-git-dir"]) else { return None };
             if branch_in_use_except(&m.repo, &m.branch, Some(Path::new(&own))).unwrap_or(true) {
-                continue 'next;
+                return None;
             }
             // 앞으로 감으며 새로 생길 파일 자리에 이미 무엇이 있으면 (커밋 안 한 변경이 없으니 무시된 파일) 덮어쓰므로 쓰지 않는다
             // (리뷰 R1: git merge는 무시된 파일을 지켜 주지 않는다). 그 자리의 상위 경로가 폴더가 아닌 것으로 있어도 마찬가지
-            let Ok(added) = git_bytes(&m.worktree, &["diff", "--name-only", "--no-renames", "--diff-filter=A", "-z", &head, &sha]) else { continue 'next };
+            let Ok(added) = git_bytes(&m.worktree, &["diff", "--name-only", "--no-renames", "--diff-filter=A", "-z", &head, &sha]) else { return None };
             for path in nul_paths(&added) {
                 let at = m.worktree.join(path);
                 let blocked = at.symlink_metadata().is_ok()
                     || at.ancestors().skip(1).take_while(|a| *a != m.worktree).any(|a| a.symlink_metadata().is_ok_and(|meta| !meta.is_dir()));
                 if blocked {
-                    continue 'next;
+                    return None;
                 }
             }
             targets.push(sha);
         }
         // 설치·복제 성공 기록은 지운다: 앞으로 감은 코드의 lockfile에 맞게 준비가 다시 설치한다 (리뷰 R3)
         if crate::prepare::forget_installs(base, &dest).is_err() {
-            continue;
+            return None;
         }
         // 확인을 마친 뒤에만 바꾼다. 앞으로 감기만 하고, 무시된 파일을 덮게 되면 git도 멈춘다 (--no-overwrite-ignore: 위 검사가
         // 놓친 경우의 두 번째 막이). 중간에 실패해도 잃는 것은 없다 (남은 것은 다음에 다시 본다)
         for (m, sha) in made.iter().zip(&targets) {
             if git(&m.worktree, &["merge", "--ff-only", "--no-overwrite-ignore", "--quiet", sha]).is_err() {
-                continue 'next;
+                return None;
             }
         }
         for other in others {
             let link = dest.join(other);
             if link.symlink_metadata().is_err() && crate::platform::symlink(&root.join(other), &link).is_err() {
-                continue 'next;
+                return None;
             }
         }
         let record = Record { repos: made.iter().zip(&targets).map(|(m, sha)| Made { start: sha.clone(), ..m.clone() }).collect() };
         let _ = write_record(&record_path(base, &name), &record);
-        return Some(Created { name, path: dest.to_string_lossy().into_owned(), setup: None });
+        Some(Created { name, path: dest.to_string_lossy().into_owned(), setup: None })
     }
-    None
 }
 
 // 작업그룹을 만들 때 적는 기록 (작업그룹 폴더들이 든 ddak 폴더의 .ddak-group-<이름>.json)
@@ -844,6 +848,30 @@ mod tests {
         assert_eq!(create(&home, &p, "fresh", none, &["fresh-1".to_string()]).unwrap().name, "fresh-2");
         // 다시 쓸 수 있는 g-9도 다른 탭이 그 이름을 쓰면 다시 쓰지 않는다
         assert_eq!(create(&home, &p, "g", none, &["g-9".to_string()]).unwrap().name, "g-10", "쓰는 이름의 남은 폴더는 다시 쓰지 않음");
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    // 번호는 1번부터 처음 쓸 수 있는 것 (사용자 결정 2026-12-13): 1·2를 쓰다 둘 다 끝내면 새로 1, 2만 끝내면 2. 1을 끝내고 2는 탭만
+    // 닫아 폴더가 남아도 새것은 1 (남은 2를 먼저 다시 쓰면 첫 그룹이 2가 되었다). 1이 쓰는 중이면 남은 2를 다시 쓴다
+    #[test]
+    fn picks_the_smallest_usable_number() {
+        let tmp = std::env::temp_dir().join(format!("ddak-wt-number-{}", std::process::id()));
+        let (_proj, home, p) = end_project(&tmp);
+        let all: &dyn Fn(&Path) -> bool = &|_| true;
+        let none: &dyn Fn(&Path) -> bool = &|_| false;
+        let g1 = create(&home, &p, "g", all, &[]).unwrap();
+        let g2 = create(&home, &p, "g", all, &[]).unwrap();
+        assert_eq!((g1.name.as_str(), g2.name.as_str()), ("g-1", "g-2"));
+        // 2만 끝내면 2
+        end(&home, &p, &g2.path, &Ptys::default()).unwrap();
+        let busy1 = |d: &Path| d.ends_with("g-1");
+        assert_eq!(create(&home, &p, "g", &busy1, &[]).unwrap().name, "g-2", "1이 쓰는 중이면 2");
+        // 1은 끝내고 2는 탭만 닫아 남김: 새것은 1 (남은 2보다 작은 번호)
+        end(&home, &p, &g1.path, &Ptys::default()).unwrap();
+        assert_eq!(create(&home, &p, "g", none, &[]).unwrap().name, "g-1", "끝낸 1을 새로 만듦");
+        // 1이 쓰는 중이면 남은 2를 다시 씀, 둘 다 쓰는 중이면 3
+        assert_eq!(create(&home, &p, "g", &busy1, &[]).unwrap().name, "g-2", "남은 2를 다시 씀");
+        assert_eq!(create(&home, &p, "g", all, &[]).unwrap().name, "g-3");
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 
