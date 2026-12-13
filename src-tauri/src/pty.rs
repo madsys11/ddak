@@ -281,6 +281,10 @@ fn now_ms() -> u64 {
 }
 
 // 셸 한 단어로 감싼다: 작은따옴표 안에서는 아무것도 해석되지 않고, 작은따옴표 자체만 '\''로 끊어 넣는다.
+// Windows에서 셸에 넘길 스크립트를 담는 환경 변수 (shell_command)
+#[cfg(windows)]
+const SCRIPT_VAR: &str = "DDAK_SCRIPT";
+
 fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -340,6 +344,16 @@ fn shell_command(cwd: &str, command: Option<&[String]>, fallback: Option<&[Strin
         }
         let notify = exit_url.map_or(String::new(), |url| format!("ddak_exit=$?; curl -s -o /dev/null --max-time 5 --data-binary \"$ddak_exit\" {} 2>/dev/null; ", sh_quote(url)));
         let script = if shell_after { format!("{line}; {notify}exec {} -l", sh_quote(&shell)) } else { line };
+        // Windows는 스크립트를 환경 변수로 넘긴다: 명령 줄로 넘기면 msys bash가 8천 자 남짓에서 잘린 -c를 받아 "unexpected EOF
+        // while looking for matching `''"로 끝났다 (오케스트레이션 lead의 이어서 하기: 역할 글이 이어서 하기와 새로 시작 명령에
+        // 두 번 들어가 넘었다, docs/reviews/2026-12-13-windows-long-command.md). 셸은 읽자마자 변수를 지워 CLI에 넘기지 않는다
+        #[cfg(windows)]
+        {
+            cmd.env(SCRIPT_VAR, &script);
+            // 임시 변수의 export 속성도 지운다 (사용자 설정의 set -a나 이미 export된 같은 이름이면 CLI에 넘어갔다, 코드 리뷰 R24)
+            cmd.args(["-i", "-c", &format!("ddak_run=${SCRIPT_VAR}; unset {SCRIPT_VAR}; export -n ddak_run; eval \"$ddak_run\"")]);
+        }
+        #[cfg(not(windows))]
         cmd.args(["-i", "-c", &script]);
     }
     cmd.cwd(cwd);
@@ -1376,6 +1390,42 @@ pub async fn pty_wait_closed(app: tauri::AppHandle, id: u32, timeout_ms: u64) ->
 }
 
 // 유닉스 권한·링크·sh를 쓰는 시험 (Windows 시험은 platform.rs·conpty.rs·fs.rs)
+// Windows: 긴 명령 (docs/reviews/2026-12-13-windows-long-command.md)
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    // 스크립트가 8천 자를 넘어도 (작은따옴표 포함) 셸이 그대로 받아 실행한다. 명령 줄로 넘기면 잘려서 "unexpected EOF"로 끝났다.
+    // CLI(여기서는 printf)에는 스크립트를 담은 변수가 넘어가지 않는다
+    #[test]
+    fn long_command_runs() {
+        let ptys = Ptys::default();
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let sink = out.clone();
+        // 작은따옴표는 '\''로 네 글자가 되어, 인자 둘(이어서 하기·새로 시작)을 합친 스크립트가 8천 자와 Windows 명령 줄 한도(32767) 사이
+        let long = "it's ".repeat(1000);
+        // CLI 흉내: 긴 인자($0)와, 스크립트 변수가 보이는지 찍는다
+        // 임시 변수 ddak_run이 이미 export된 환경이어도 (set -a와 같음) CLI에는 넘어가지 않는다 (코드 리뷰 R24). 다른 시험은
+        // 이 이름을 쓰지 않는다. Windows 환경 변수 이름은 대소문자를 가리지 않아 DDAK_SCRIPT와 겹치지 않는 이름이어야 한다
+        unsafe { std::env::set_var("ddak_run", "preset") };
+        let argv: Vec<String> = ["sh", "-c", "printf '%s|VAR=[%s]|TMP=[%s]|DONE' \"$0\" \"${DDAK_SCRIPT:-none}\" \"${ddak_run:-none}\"", &long].iter().map(|a| a.to_string()).collect();
+        let fallback: Vec<String> = ["printf", "%s", &long].iter().map(|a| a.to_string()).collect();
+        let size = PtySize { rows: 24, cols: 200, pixel_width: 0, pixel_height: 0 };
+        let cwd = std::env::temp_dir();
+        open(&ptys, &cwd.to_string_lossy(), Some(&argv), Some(&fallback), false, size, move |b| { sink.lock().unwrap().extend(b); true }, |_| (), None, None, None).unwrap();
+        let text = || String::from_utf8_lossy(&out.lock().unwrap()).replace(['\r', '\n'], "");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !text().contains("DONE") {
+            assert!(Instant::now() < deadline, "끝나지 않음: {}", text().chars().take(300).collect::<String>());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let t = text();
+        assert!(!t.contains("unexpected EOF"), "잘린 스크립트: {}", t.chars().take(300).collect::<String>());
+        assert!(t.contains("VAR=[none]|TMP=[none]|DONE"), "CLI에 스크립트 변수가 넘어감");
+        assert!(t.matches("it's").count() >= 1000, "긴 인자가 잘림");
+    }
+}
+
 // 막 뜬 터미널의 첫 깨우기를 미룰지 (모든 플랫폼)
 #[cfg(test)]
 mod startup_tests {

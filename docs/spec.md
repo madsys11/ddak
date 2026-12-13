@@ -872,6 +872,8 @@ Tauri 2 + React(TypeScript) + Rust. Electron은 쓰지 않는다 (무거움). �
 - 보장 범위: 새 알림을 넣지 않을 뿐이다. 이미 깨운 세션의 작업·도구 호출은 멈추지 않는다.
 - 프론트: 멈춘 작업그룹은 `chat_paused`, 바뀌면 `chat-limit` 이벤트 (`{ project }`).
 - 세션 실행: `$SHELL -l -i -c '<명령과 인자>; exec $SHELL -l'` (인자는 작은따옴표). CLI가 끝나면 셸이 남는다.
+  Windows는 스크립트를 환경 변수 `DDAK_SCRIPT`로 넘기고 셸이 읽자마자 지운 뒤 (임시 변수의 export 속성도 지움) `eval`한다: msys bash는 8천 자 남짓을 넘는 `-c`를
+  잘린 채 받아, 역할 글이 긴 세션(오케스트레이션 lead)의 이어서 하기가 뜨지 않았다 (`docs/reviews/2026-12-13-windows-long-command.md`).
   `command`가 비면 그냥 셸.
 - 터미널 환경에서 claude 세션 표시는 뺀다 (`pty.rs` CLAUDE_SESSION_VARS: `CLAUDECODE`, `CLAUDE_PID`,
   `CLAUDE_CODE_CHILD_SESSION`, `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_SESSION_ATTENDED`, `CLAUDE_CODE_ENTRYPOINT`,
