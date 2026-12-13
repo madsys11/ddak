@@ -633,6 +633,15 @@ button:hover {
   background: var(--sidebar-bg);
   border-bottom: 1px solid var(--border);
   user-select: none;
+  /* 창이 좁아도 한 줄. 한글 배지(읽기 전용)는 글자마다 줄이 바뀌어 이름 줄 밖으로 세로로 삐져나왔다.
+     넘치면 이름과 배지가 줄어 말줄임표로 끝나고, CLI 칩과 창 단추는 그대로 둔다. 이름 줄에 overflow를 걸면 CLI 칩 풍선이 잘린다. */
+  white-space: nowrap;
+}
+.pane-name,
+.pane-label > .pane-badge {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .pane.focused .pane-label {
   color: var(--fg);
@@ -646,6 +655,7 @@ button:hover {
 /* 이름 줄 오른쪽 끝의 창 단추 (세션 다시 시작 ↻, 창 닫기 ×) */
 .pane-actions {
   margin-left: auto;
+  flex-shrink: 0;
   display: flex;
   gap: 2px;
 }
@@ -668,6 +678,7 @@ button:hover {
 /* 세션 이름 줄의 CLI 칩 (claude ▾ / codex ▾): 눌러서 그 창의 CLI를 바꾼다. 마우스를 올리면 지금 대화의 모델·effort */
 .pane-cli-wrap {
   position: relative;
+  flex-shrink: 0;
   display: inline-flex;
 }
 .pane-cli {

@@ -1796,7 +1796,7 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
                 {/* 작업그룹 세션이면 역할 이름. 같은 탭에 CLI가 여럿이라 어느 창이 누구인지 보이게 */}
                 {session && (
                   <div className="pane-label">
-                    {session.setup ? t("session.setup") : session.name}
+                    <span className="pane-name">{session.setup ? t("session.setup") : session.name}</span>
                     {session.readOnly && <span className="pane-badge">{t("session.readOnly")}</span>}
                     {statuses[id] && <StatusBadge {...statuses[id]} />}
                     {/* CLI 칩: 잘 아는 CLI 세션만 (직접 입력 세션은 없음). 다시 시작·바꾸기 중에는 누를 수 없다 */}

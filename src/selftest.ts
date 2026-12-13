@@ -8931,6 +8931,56 @@ async function testGroupStart(root: string) {
   check("작업그룹: 탭이 하나이고 제목은 그룹 이름", tabCount() === 1 && document.querySelector(".tab-title")?.textContent === "Trio");
   const labels = panes.map((p) => paneLabel(p.el));
   check("작업그룹: 창마다 역할 이름, 읽기 전용 표시", labels.join(",") === "alpha,betaRead-only,gamma", labels.join(","));
+  // 좁은 창: 이름 줄이 한 줄 그대로이고 배지가 줄어들며, 창 단추는 이름 줄 안에 남는다 (한글 배지가 글자마다 줄이 바뀌어 삐져나왔다)
+  {
+    const label = panes[1].el.querySelector<HTMLElement>(".pane-label")!;
+    const badge = label.querySelector<HTMLElement>(".pane-badge")!;
+    const { width: full, height: oneLine } = badge.getBoundingClientRect();
+    label.style.right = "auto";
+    // 105px: 이름·줄어든 배지·창 단추는 들어가지만 배지 전체(약 58px)는 들어가지 않는 폭
+    label.style.width = "105px";
+    await sleep(50);
+    const lr = label.getBoundingClientRect();
+    const br = badge.getBoundingClientRect();
+    const ar = label.querySelector(".pane-actions")!.getBoundingClientRect();
+    const fine = lr.height === 23 && Math.abs(br.height - oneLine) < 0.5 && br.width < full && ar.width > 0 && ar.right <= lr.right + 0.5;
+    check("작업그룹: 좁은 창에서도 이름 줄은 한 줄, 배지는 줄어들고 창 단추는 남음", fine, `label ${lr.width}x${lr.height} badge ${full}x${oneLine}→${br.width}x${br.height} actions ${ar.left}-${ar.right}`);
+    label.style.right = "";
+    label.style.width = "";
+    // CLI 세션처럼 칩·상태·깨우기 배지가 있고 이름이 공백 든 긴 이름일 때 (리뷰 #195). React가 그리지 않는 복제본에 넣어 잰다
+    const fixture = label.cloneNode(true) as HTMLElement;
+    fixture.querySelector(".pane-name")!.textContent = "orchestration lead reviewer with a long role name";
+    const chip = document.createElement("span");
+    chip.className = "pane-cli-wrap";
+    chip.innerHTML = `<button class="pane-cli">codex <span class="pane-cli-caret">▾</span></button>`;
+    const status = document.createElement("span");
+    status.className = "pane-badge status";
+    status.textContent = "Waiting for answer";
+    const wake = document.createElement("button");
+    wake.className = "pane-badge wake";
+    wake.textContent = "Chat notice pending";
+    fixture.insertBefore(wake, fixture.querySelector(".pane-actions"));
+    fixture.insertBefore(chip, wake);
+    fixture.insertBefore(status, chip);
+    fixture.style.right = "auto";
+    panes[1].el.append(fixture);
+    const sizes: string[] = [];
+    let ok = true;
+    for (const w of [160, 220]) {
+      fixture.style.width = `${w}px`;
+      await sleep(50);
+      const fr = fixture.getBoundingClientRect();
+      const kids = [...fixture.children].map((el) => el.getBoundingClientRect());
+      // 한 줄인지는 이름과 배지로 본다 (창 단추는 18px 단추라 배지보다 높다)
+      const texts = [...fixture.querySelectorAll(":scope > .pane-name, :scope > .pane-badge")].map((el) => el.getBoundingClientRect());
+      const cr = chip.getBoundingClientRect();
+      const acts = fixture.querySelector(".pane-actions")!.getBoundingClientRect();
+      ok &&= fr.height === 23 && texts.length === 4 && texts.every((r) => r.height <= oneLine + 0.5) && acts.right <= fr.right + 0.5 && cr.right <= acts.left && cr.width > 30;
+      sizes.push(`${w}: h ${fr.height} kids ${kids.map((r) => `${Math.round(r.left - fr.left)}+${Math.round(r.width)}x${Math.round(r.height)}`).join(" ")} actions→${Math.round(acts.right - fr.right)}`);
+    }
+    fixture.remove();
+    check("작업그룹: 긴 이름·CLI 칩·배지가 있는 좁은 이름 줄도 한 줄, 칩과 창 단추는 줄 안에", ok, sizes.join(" | "));
+  }
 
   const [alpha, beta, gamma] = panes.map((p) => p.term);
   const shows = (term: Terminal, text: string) => waitFor(text, () => screen(term).some((l) => l.includes(text)), 10000).then(() => true, () => false);
