@@ -71,6 +71,10 @@ struct Session {
     awaiting_changes: u64,
     // 알림을 쓰고 Enter를 보낼 차례를 기다린다 (wake_tick)
     enter: Option<Enter>,
+    // 띄운 뒤의 출력 (읽기 스레드가 갱신). 막 뜬 터미널의 첫 깨우기를 미룬다 (startup_ready)
+    startup: Arc<Startup>,
+    // 시작을 마쳤다고 본 뒤 (한 번 참이면 다시 따지지 않는다)
+    ready: bool,
     // claude 훅으로 "사용자를 기다림"을 알린 때 (뒤따라 켜진 상태의 기다림이 같은 확인인지 본다, set_awaiting)
     hook_attention: Option<Instant>,
     // 앞에서 도는 프로그램이 작업 중이다 (OSC 7501 working, 프론트가 알린다). 하나라도 있으면 잠자기를 막는다 (keep_awake)
@@ -135,6 +139,49 @@ impl Input {
 // (한 번에 보내면 claude가 붙여넣기로 봐서 제출하지 않는다. docs/reviews/2026-10-24-chat-wake-experiment.md).
 pub const WAKE_IDLE: Duration = Duration::from_secs(3);
 const WAKE_GAP: Duration = Duration::from_millis(300);
+// 막 뜬 터미널의 첫 깨우기 (docs/reviews/2026-12-13-wake-new-session.md): CLI가 뜨기 전에 쓴 알림과 Enter는 터미널에 쌓였다가
+// 한꺼번에 읽혀 붙여넣기가 되어 제출되지 않았다. 출력이 STARTUP_MIN_BYTES 넘게 나온 뒤 STARTUP_QUIET 동안 조용하면 첫 화면을
+// 다 그리고 입력을 기다린다고 본다 (추정). 출력이 적은 동안은 조용해도 보지 않는다: 셸·node가 뜨는 동안 아무것도 쓰지 않고,
+// Windows ConPTY는 시작하자마자 짧은 제어 문자열을 쓴다. STARTUP_MAX가 지나면 출력과 관계없이 깨운다
+const STARTUP_QUIET: Duration = Duration::from_millis(1500);
+const STARTUP_MIN_BYTES: u64 = 256;
+const STARTUP_MAX: Duration = Duration::from_secs(30);
+
+// 띄운 시각과 그 뒤의 출력 (바이트 수, 마지막 출력의 띄운 뒤 시각). 읽기 스레드가 갱신하고 wake_tick이 읽는다.
+// 시각은 모두 띄운 시각(Instant) 기준이다. 바이트 수와 시각은 잠금 하나로 함께 쓰고 읽는다: 따로 읽으면 출력 전의 시각과 출력
+// 뒤의 바이트 수가 섞여, 조용한 적이 없는데도 준비로 볼 수 있었다 (코드 리뷰 R23)
+struct Startup {
+    at: Instant,
+    seen: Mutex<Seen>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Seen {
+    bytes: u64,
+    last: Duration,
+}
+
+impl Startup {
+    fn new() -> Startup {
+        Startup { at: Instant::now(), seen: Mutex::new(Seen::default()) }
+    }
+
+    fn output(&self, n: usize) {
+        let mut seen = self.seen.lock().unwrap();
+        seen.last = self.at.elapsed();
+        seen.bytes += n as u64;
+    }
+
+    fn ready(&self, now: Instant) -> bool {
+        let seen = *self.seen.lock().unwrap();
+        startup_ready(now.saturating_duration_since(self.at), seen.bytes, seen.last)
+    }
+}
+
+// 시작을 마쳤다고 볼지: elapsed 띄운 뒤 지난 시간, bytes 그동안의 출력, last 마지막 출력의 띄운 뒤 시각
+fn startup_ready(elapsed: Duration, bytes: u64, last: Duration) -> bool {
+    elapsed >= STARTUP_MAX || (bytes >= STARTUP_MIN_BYTES && elapsed.saturating_sub(last) >= STARTUP_QUIET)
+}
 // claude 훅의 알림 뒤 이 안에 켜진 상태의 기다림은 같은 확인으로 본다 (set_awaiting). 훅은 확인이 뜬 지 약 6초 뒤에 오고
 // 상태는 보통 먼저 오지만 순서 보장은 없다
 const ATTENTION_GAP: Duration = Duration::from_secs(10);
@@ -385,6 +432,8 @@ fn spawn(
     #[cfg(windows)]
     let drain: Option<Arc<Drain>> = None;
     let reader_drain = drain.clone();
+    let startup = Arc::new(Startup::new());
+    let seen = startup.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; 16 * 1024];
         loop {
@@ -399,6 +448,7 @@ fn spawn(
                     Ok(0) | Err(_) => break,
                     // 바이트 그대로 보낸다. 여기서 문자열로 바꾸면 경계에 걸린 한글이 깨진다.
                     Ok(n) => {
+                        seen.output(n);
                         if !output(buf[..n].to_vec()) {
                             break;
                         }
@@ -427,7 +477,7 @@ fn spawn(
         let _ = output_ended.recv_timeout(Duration::from_millis(500));
         exited(code);
     });
-    Ok(Session { master, page: None, writer, proc, cwd: real, leave: None, chat_token: None, input: Input::NONE, awaiting: false, awaiting_kind: String::new(), awaiting_changed: None, awaiting_changes: 0, enter: None, hook_attention: None, working: false, mode: None, argv, command_exit: None, drain })
+    Ok(Session { master, page: None, writer, proc, cwd: real, leave: None, chat_token: None, input: Input::NONE, awaiting: false, awaiting_kind: String::new(), awaiting_changed: None, awaiting_changes: 0, enter: None, startup, ready: false, hook_attention: None, working: false, mode: None, argv, command_exit: None, drain })
 }
 
 // 이 세션(setsid로 만든 세션, ID = 자식 PID)에 남은 프로세스. 좀비는 아무것도 못 하니 뺀다.
@@ -1006,7 +1056,11 @@ pub fn wake_tick(ptys: &Ptys, now: Instant) -> Vec<(u32, u64)> {
             gone.push(*id);
             continue;
         };
-        if session.enter.is_some() || !(p.now || (session.input.quiet(now) && !session.awaiting)) {
+        // 막 뜬 터미널은 시작을 마칠 때까지 미룬다 (바로 깨우기는 사용자가 고른 것이라 기다리지 않는다)
+        if !session.ready && session.startup.ready(now) {
+            session.ready = true;
+        }
+        if session.enter.is_some() || !(p.now || (session.ready && session.input.quiet(now) && !session.awaiting)) {
             continue;
         }
         if session.writer.write_all(wake_notice(&p.from).as_bytes()).is_err() {
@@ -1322,6 +1376,62 @@ pub async fn pty_wait_closed(app: tauri::AppHandle, id: u32, timeout_ms: u64) ->
 }
 
 // 유닉스 권한·링크·sh를 쓰는 시험 (Windows 시험은 platform.rs·conpty.rs·fs.rs)
+// 막 뜬 터미널의 첫 깨우기를 미룰지 (모든 플랫폼)
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn startup_ready_waits_for_output_then_quiet() {
+        let ms = Duration::from_millis;
+        // 출력이 없거나 적으면 조용해도 아님 (셸·node가 뜨는 동안, ConPTY의 첫 제어 문자열)
+        assert!(!startup_ready(ms(5000), 0, ms(0)));
+        assert!(!startup_ready(ms(5000), STARTUP_MIN_BYTES - 1, ms(100)));
+        // 충분히 그린 뒤 STARTUP_QUIET 동안 조용하면 준비 (경계 포함)
+        assert!(!startup_ready(ms(2000), STARTUP_MIN_BYTES, ms(600)), "조용한 지 1.4초에 준비");
+        assert!(startup_ready(ms(2100), STARTUP_MIN_BYTES, ms(600)));
+        // 0ms에 나온 출력도 출력이다
+        assert!(startup_ready(STARTUP_QUIET, STARTUP_MIN_BYTES, ms(0)));
+        // 계속 그려도, 아무것도 안 써도 STARTUP_MAX면 준비 (경계 포함)
+        assert!(!startup_ready(STARTUP_MAX - ms(1), 10_000, STARTUP_MAX - ms(1)));
+        assert!(startup_ready(STARTUP_MAX, 10_000, STARTUP_MAX));
+        assert!(startup_ready(STARTUP_MAX, 0, ms(0)));
+    }
+
+    #[test]
+    fn startup_counts_output() {
+        let s = Startup::new();
+        assert!(!s.ready(s.at + Duration::from_secs(5)), "출력 없이 준비");
+        s.output(STARTUP_MIN_BYTES as usize);
+        let last = s.seen.lock().unwrap().last;
+        assert!(!s.ready(s.at + last + STARTUP_QUIET - Duration::from_millis(1)));
+        assert!(s.ready(s.at + last + STARTUP_QUIET));
+    }
+
+    // 판정 중에 출력이 와도 출력 전(0바이트) 또는 출력 뒤(방금 출력)의 한 상태만 본다: 섞인 상태(출력 전의 시각 + 출력 뒤의
+    // 바이트)를 보면 조용한 적이 없는데 준비가 된다 (코드 리뷰 R23). 판정이 잠금을 잡은 동안 다른 스레드의 출력을 띄운다
+    #[test]
+    fn startup_ready_reads_one_state() {
+        let s = Arc::new(Startup::new());
+        // 띄운 지 2초 (조용함 1.5초는 출력이 0ms였을 때만 넘는다)
+        let now = s.at + Duration::from_secs(2);
+        let other = s.clone();
+        let writer = {
+            let seen = s.seen.lock().unwrap();
+            let h = std::thread::spawn(move || other.output(STARTUP_MIN_BYTES as usize * 2));
+            // 출력 스레드가 잠금을 기다리게 둔다 (잠금이 없으면 이 사이에 출력이 끝난다)
+            std::thread::sleep(Duration::from_millis(100));
+            let ready = startup_ready(now.saturating_duration_since(s.at), seen.bytes, seen.last);
+            assert!(!ready, "출력 전 상태로 준비");
+            h
+        };
+        writer.join().unwrap();
+        // 출력 뒤 상태: 방금 출력했으므로 아직 아님
+        let last = s.seen.lock().unwrap().last;
+        assert!(!s.ready(s.at + last + Duration::from_millis(100)), "방금 출력했는데 준비");
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -1892,6 +2002,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // 그 터미널을 시작을 마친 것으로 둔다 (깨우기 시험)
+    fn started(ptys: &Ptys, id: u32) {
+        ptys.sessions.lock().unwrap().get_mut(&id).unwrap().ready = true;
+    }
+
     // 입력 중인지: 한 번도 안 쳤거나 WAKE_IDLE 동안 입력이 없으면 깨울 수 있다 (마지막 키가 Enter가 아니어도).
     #[test]
     fn input_quiet_after_idle() {
@@ -1913,6 +2028,8 @@ mod tests {
         let argv: Vec<String> = ["/bin/sh", "-c", "stty -echo; while read l; do echo \"GOT:$l\"; done"].iter().map(|a| a.to_string()).collect();
         let joined = Joined { leave: Box::new(|| ()), token: "tok".into(), exit_url: "http://127.0.0.1:1/exit/tok".into() };
         let id = open(&ptys, "/", Some(&argv), None, false, SIZE, move |b| { sink.lock().unwrap().extend(b); true }, |_| (), Some(joined), None, None).unwrap();
+        // 아무것도 쓰지 않는 셸이라 시작을 마친 것으로 둔다 (막 뜬 터미널의 미루기는 startup_ready·자체 테스트가 본다)
+        started(&ptys, id);
         let text = || String::from_utf8_lossy(&out.lock().unwrap()).to_string();
         // 기다리는 동안 확인을 돌린다 (Enter는 알림을 쓴 뒤 WAKE_GAP이 지난 확인에서 간다)
         let wait = |what: &str| {
@@ -2018,6 +2135,8 @@ mod tests {
         let argv: Vec<String> = ["/bin/sh", "-c", "stty -echo; while read l; do echo \"GOT:$l\"; done"].iter().map(|a| a.to_string()).collect();
         let joined = Joined { leave: Box::new(|| ()), token: "tok".into(), exit_url: "http://127.0.0.1:1/exit/tok".into() };
         let id = open(&ptys, "/", Some(&argv), None, false, SIZE, move |b| { sink.lock().unwrap().extend(b); true }, |_| (), Some(joined), None, None).unwrap();
+        // 아무것도 쓰지 않는 셸이라 시작을 마친 것으로 둔다 (막 뜬 터미널의 미루기는 startup_ready·자체 테스트가 본다)
+        started(&ptys, id);
         let text = || String::from_utf8_lossy(&out.lock().unwrap()).to_string();
         let tick = || wake_tick(&ptys, Instant::now() + WAKE_IDLE + WAKE_GAP);
         let wait = |what: &str| {

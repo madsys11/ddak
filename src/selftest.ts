@@ -6890,7 +6890,8 @@ async function testAddSession(root: string, first: Terminal) {
   // listener: 받은 줄을 GOT:으로 찍는다 (깨우기가 입력한 알림을 본다)
   // 시작할 때 커서 위치를 물어서 xterm이 자동 응답(ESC[행;열R)을 보내게 한다 (사용자 입력이 아니다. 리뷰 P2)
   // 줄을 받을 때마다 상태(ESC[5n)·DEC 커서 위치(ESC[?6n)도 물어서, Enter 직후에 응답이 오게 한다 (리뷰 후속 P2)
-  const listener = `{"name":"listener","command":"sh","args":["-c","stty -echo; printf \\"\\\\033[6n\\"; while read l; do echo GOT:$l; printf \\"\\\\033[5n\\\\033[?6n\\"; done"],"readOnly":true}`;
+  // 시작할 때 첫 화면처럼 300바이트 남짓을 쓴다 (막 뜬 터미널의 깨우기는 첫 화면을 그리고 조용해진 뒤에 한다, pty.rs startup_ready)
+  const listener = `{"name":"listener","command":"sh","args":["-c","stty -echo; printf \\"%0300d\\\\n\\" 0; printf \\"\\\\033[6n\\"; while read l; do echo GOT:$l; printf \\"\\\\033[5n\\\\033[?6n\\"; done"],"readOnly":true}`;
   // chatter: 같은 작업그룹(origin)의 listener를 멘션한 메시지를 MCP로 WAKE_LIMIT + 1개 보낸다 (자동 깨우기 제한). $0은 주소, $1은 요청
   const chatRpc = `{\\"jsonrpc\\":\\"2.0\\",\\"id\\":1,\\"method\\":\\"tools/call\\",\\"params\\":{\\"name\\":\\"post_message\\",\\"arguments\\":{\\"text\\":\\"@origin/listener ping\\"}}}`;
   const chatter = `{"name":"chatter","command":"sh","args":["-c","for i in ${Array.from({ length: currentLimits().wakeLimit + 1 }, (_, i) => i + 1).join(" ")}; do curl -s -H Content-Type:application/json -d \\"$1\\" \\"$0\\"; echo; done","{chat}","${chatRpc}"],"readOnly":true}`;
@@ -6907,10 +6908,10 @@ async function testAddSession(root: string, first: Terminal) {
   const asker = `{"name":"asker","command":"sh","args":["-c","printf \\"$1\\"; sleep 1; curl -s -X POST \\"$0\\"; sleep 30","{attention}","\\\\033]7501;state=blocked:kind=question\\\\033\\\\\\\\"],"readOnly":true}`;
   // lateposter: 2초 뒤에 "@user ..."를 보낸다 (그 사이 다른 프로젝트로 옮겨 가서 받는다)
   const lateposter = `{"name":"lateposter","command":"sh","args":["-c","sleep 2; curl -s -H Content-Type:application/json -d \\"$1\\" \\"$0\\"","{chat}","${rpc}"],"readOnly":true}`;
-  // picker: 선택 창 흉내 (testChatPrompt가 picker.py를 만든다)
-  const picker = `{"name":"picker","command":"python3","args":["${root}/picker.py"],"readOnly":true}`;
+  // picker: 선택 창 흉내 (testChatPrompt가 picker.py를 만든다). 경로는 JSON 문자열로 넣는다 (Windows 경로의 \가 JSON을 깨뜨렸다)
+  const picker = `{"name":"picker","command":"python3","args":[${JSON.stringify(`${root}/picker.py`)}],"readOnly":true}`;
   // moder: claude 모드 줄 흉내 (testChatMode가 moder.py를 만든다)
-  const moder = `{"name":"moder","command":"python3","args":["${root}/moder.py"],"readOnly":true}`;
+  const moder = `{"name":"moder","command":"python3","args":[${JSON.stringify(`${root}/moder.py`)}],"readOnly":true}`;
   const pick = `{"name":"writer","command":"echo","args":["WRITER-UP"]},{"name":"reviewer","command":"echo","args":["REVIEWER-UP"],"readOnly":true},${poster},${listener},${chatter},${prompter},${attn},${asker},${hookfirst},${twice},${lateposter},${picker},${moder}`;
   // 터미널에 보내는 명령은 900바이트까지라 (run) 500자씩 나눠 붙인 뒤 옮긴다 (쓰는 도중의 반쪽 파일을 읽지 않게)
   const content = TEST_GROUPS.replace(/]}$/, `,{"id":"pick","name":"Pick","rules":"S2","sessions":[${pick}]}]}`);
@@ -7937,6 +7938,73 @@ while True:
 // 채팅 패널 (src/ChatPanel.tsx): 탭 바 버튼으로 연다. 세션이 보낸 메시지와 참여자를 보이고, 참여자를 누르면 멘션을
 // 넣고, Enter로 사용자(user)로 보낸다 (한글 조합 Enter는 아님). 닫혀 있는 동안 나에게 온 메시지는 버튼에 점으로 알린다.
 // 이때 지금 탭에는 poster(MCP로 "@user hello from poster"를 보냄)가 떠 있다.
+// 막 뜬 세션의 깨우기 (docs/reviews/2026-12-13-wake-new-session.md): 세션을 추가하자마자 멘션해도 첫 화면을 그리고 조용해진
+// 뒤에 알림을 쓴다. CLI가 뜨기 전에 쓰면 알림과 Enter가 터미널에 쌓였다가 한꺼번에 읽혀 붙여넣기가 되어 제출되지 않았다.
+// 그동안은 대기 배지를 보이고, 배지를 누르면(바로 깨우기) 기다리지 않는다. 메뉴를 쓰지 않아 Windows에서도 돈다
+async function testWakeNewSession(root: string, first: Terminal) {
+  const file = await groupsFile();
+  // booter: 2초 남짓 BOOT 줄을 그리다가 READY를 찍고 줄을 받는다 (막 뜬 CLI 흉내: 그동안은 입력을 읽지 않는다)
+  const booter = `{"name":"booter","command":"sh","args":["-c","stty -echo; for i in 1 2 3 4 5 6 7; do printf \\"BOOT%s %0100d\\\\n\\" $i 0; sleep 0.3; done; echo READY; while read l; do echo GOT:$l; done"],"readOnly":true}`;
+  const content = TEST_GROUPS.replace(/]}$/, `,{"id":"wk","name":"Wake","sessions":[${booter}]}]}`);
+  await run(first, `: > "${file}.part"`);
+  for (let i = 0; i < content.length; i += 500) await run(first, `printf '%s' '${content.slice(i, i + 500)}' >> "${file}.part"`);
+  await run(first, `mv "${file}.part" "${file}"`);
+  await waitFor("깨우기 설정", () => devHooks.groups?.groups.some((g) => g.id === "wk"), 3000);
+  const before = tabCount();
+  await menu("new_tab");
+  await waitFor("셸 탭", () => tabCount() === before + 1 && visiblePanes().length === 1);
+  const paneOf = () => visiblePanes().find((p) => p.el.querySelector(".pane-label")?.firstChild?.textContent === "booter");
+  const ptyOf = () => Number(paneOf()?.el.querySelector<HTMLElement>(".terminal")?.dataset.pty);
+  const badge = () => paneOf()?.el.querySelector<HTMLElement>("[data-wake]");
+  // 알림을 쓴 시각 (깨우기 대기에서 빠질 때 pending false)
+  const wrote: { pty: number; at: number }[] = [];
+  const unlisten = await listen<{ pty: number; pending: boolean }>("chat-wake", ({ payload }) => {
+    if (!payload.pending) wrote.push({ pty: payload.pty, at: performance.now() });
+  });
+  const readyAt = () => waitFor("READY", () => paneOf() && screen(paneOf()!.term).some((l) => l.trim() === "READY") && performance.now(), 10000).catch(() => 0);
+  const wroteAt = (pty: number) => wrote.find((w) => w.pty === pty)?.at ?? 0;
+  const realConfirm = devHooks.confirm;
+  devHooks.confirm = async () => true;
+  try {
+    rightClick(activeTabEl()!);
+    await waitFor("탭 메뉴", contextMenu);
+    await pickMenu("Add Session…");
+    const dialog = () => document.querySelector<HTMLElement>(".add-session-dialog");
+    (await waitFor("세션 추가 창", () => dialog()?.querySelector<HTMLElement>('[data-session="wk/booter"]'))).click();
+    await waitFor("booter 창", () => paneOf() && ptyOf(), 5000);
+    const pty = ptyOf();
+    await invoke("chat_post", { project: root, text: "@origin/booter hello" });
+    const held = await waitFor("대기 배지", badge, 2000).then(() => true, () => false);
+    const ready = await readyAt();
+    const got = await waitFor("제출된 알림", () => screen(paneOf()!.term).find((l) => l.startsWith("GOT:[ddak] New chat message from user")), 10000).catch(() => null);
+    check(
+      "깨우기: 막 뜬 세션은 첫 화면을 그리고 조용해진 뒤에 알림을 쓰고 (그동안 대기 배지), 한 줄로 제출됨",
+      held && !!ready && wroteAt(pty) > ready && !!got,
+      `held=${held} ready=${Math.round(ready)} wrote=${Math.round(wroteAt(pty))} ${got}`,
+    );
+
+    // 바로 깨우기(배지를 누름)는 첫 화면을 기다리지 않는다. ↻로 새로 띄운 터미널에서 본다
+    paneOf()!.el.querySelector<HTMLElement>("[data-action=pane-restart]")!.click();
+    await waitFor("새 터미널", () => ptyOf() && ptyOf() !== pty, 10000);
+    const pty2 = ptyOf();
+    await invoke("chat_post", { project: root, text: "@origin/booter now" });
+    (await waitFor("대기 배지", badge, 2000).catch(() => null))?.click();
+    const ready2 = await readyAt();
+    const forced = await waitFor("바로 깨운 알림", () => wroteAt(pty2), 5000).catch(() => 0);
+    check("깨우기: 막 뜬 세션도 바로 깨우기(배지)는 첫 화면을 기다리지 않음", !!forced && !!ready2 && forced < ready2, `wrote=${Math.round(forced)} ready=${Math.round(ready2)}`);
+  } finally {
+    devHooks.confirm = realConfirm;
+    unlisten();
+  }
+  if (tabCount() > before) {
+    const tab = document.querySelectorAll<HTMLElement>(".project-workspace:not([style*='none']) .tab")[before];
+    tab?.querySelector<HTMLElement>("[title='Close Tab']")?.click();
+  }
+  await waitFor("탭 정리", () => tabCount() === before, 5000).catch(() => null);
+  await run(first, `printf '%s' '${TEST_GROUPS}' > "${file}"`);
+  await waitFor("테스트 설정 복귀", () => userGroups() === 1, 3000);
+}
+
 async function testChatPanel(root: string, openAdd: (how: "menu" | "tab") => Promise<void>, choose: (id: string) => void) {
   const ws = () => document.querySelector<HTMLElement>(".project-workspace:not([style*='none'])")!;
   const panel = () => ws().querySelector<HTMLElement>(".chat-panel");
@@ -9200,6 +9268,7 @@ export async function runSelftest(root: string, scenario: string, only: string[]
     ["addSession", () => testAddSession(root, t())],
     ["sessionFollow", () => testSessionFollow(root, t())],
     ["sessionRestart", () => testSessionRestart(root, t())],
+    ["wakeNewSession", () => testWakeNewSession(root, t())],
     ["gitGraph", () => testGitGraph(root, t())],
     ["tabMove", testTabMove],
     ["tabScroll", testTabScroll],
