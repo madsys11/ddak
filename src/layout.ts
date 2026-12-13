@@ -41,6 +41,18 @@ export function setRatio(l: Layout, path: Path, ratio: number): Layout {
   return { ...l, [head]: setRatio(l[head], rest, ratio) };
 }
 
+// 같은 방향으로 이어 나눈 칸 수. 다른 방향으로 나눈 부분은 한 칸으로 센다.
+function cells(l: Layout, dir: "row" | "col"): number {
+  return "pane" in l || l.dir !== dir ? 1 : cells(l.a, dir) + cells(l.b, dir);
+}
+
+// 구분선을 더블클릭: 탭 전체에서 같은 방향으로 이어 나눈 칸들이 같은 크기가 되게 비율을 고친다 (트리 모양은 그대로).
+// 세션 추가처럼 한 창을 반으로 나누어 넣으면 [A|B] 옆의 C가 반을 차지하는데, 이것을 세 칸 1/3씩으로 맞춘다.
+export function equalize(l: Layout): Layout {
+  if ("pane" in l) return l;
+  return { ...l, ratio: cells(l.a, l.dir) / cells(l, l.dir), a: equalize(l.a), b: equalize(l.b) };
+}
+
 export type Divider = { path: Path; dir: "row" | "col"; parent: Rect; ratio: number };
 
 export function measure(l: Layout, rect: Rect = { x: 0, y: 0, w: 1, h: 1 }, path: Path = []) {

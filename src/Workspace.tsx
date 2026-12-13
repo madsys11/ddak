@@ -10,7 +10,7 @@ import { DocView } from "./DocView";
 import { baseName } from "./docs";
 import { GitGraph } from "./GitGraph";
 import { ChatIcon, DocIcon, GitIcon, MoreIcon, PlusIcon, WorktreeIcon } from "./icons";
-import { Layout, Path, measure, paneIds, remove, row, setRatio, split } from "./layout";
+import { Layout, Path, equalize, measure, paneIds, remove, row, setRatio, split } from "./layout";
 import { usePointerTrack } from "./pointerTrack";
 import { Terminal } from "./Terminal";
 import type { ProgramStatus } from "./programStatus";
@@ -98,6 +98,7 @@ type Action =
   | { type: "focus"; pane: number }
   | { type: "reveal"; pane: number }
   | { type: "ratio"; tab: number; path: Path; ratio: number }
+  | { type: "equalize"; tab: number }
   | { type: "title"; pane: number; title: string }
   | { type: "renameTab"; id: number; name: string }
   | { type: "moveTab"; id: number; index: number }
@@ -355,6 +356,9 @@ function step(s: State, a: Action): State {
     }
     case "ratio":
       return update(a.tab, (t) => ({ ...t, layout: setRatio(t.layout, a.path, a.ratio) }));
+    // 구분선 더블클릭: 그 탭의 창들을 같은 크기로 (layout.ts equalize)
+    case "equalize":
+      return update(a.tab, (t) => ({ ...t, layout: equalize(t.layout) }));
     case "title":
       return s.titles[a.pane] === a.title ? s : { ...s, titles: { ...s.titles, [a.pane]: a.title } };
     case "renameTab": {
@@ -1939,8 +1943,10 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
                   key={d.path.join("")}
                   className={`divider ${d.dir}`}
                   style={style}
+                  title={t("pane.dividerHint")}
                   onPointerDown={(e) => startDrag(e, tab.id, d)}
                   onMouseDown={(e) => e.preventDefault()}
+                  onDoubleClick={() => dispatch({ type: "equalize", tab: tab.id })}
                 />
               );
             })}

@@ -330,6 +330,7 @@ export const ko: Messages = {
   "endGroup.close": "확인",
 
   "pane.restart": "세션 다시 시작",
+  "pane.dividerHint": "끌어서 크기를 바꿉니다. 더블클릭하면 이 탭의 창들을 같은 크기로.",
   "pane.restartConfirm": "{name}을(를) 다시 시작할까요? 이 창에서 도는 프로그램이 끝나고, 작업그룹 설정대로 다시 띄웁니다 (이전 대화를 이어 가고 채팅도 연결됩니다).",
   "pane.restarting": "이전 프로그램이 끝나기를 기다리는 중…",
   "pane.restartFailed": "이전 프로그램이 끝나지 않아 세션을 다시 띄우지 않았습니다. ↻로 다시 해 보거나 창을 닫으세요.",

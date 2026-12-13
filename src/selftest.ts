@@ -32,6 +32,7 @@ import { DEFAULT_LIMITS, type Limits, currentLimits, devResetLimits, fillRules, 
 import { DESIGN_RULES_HEAD, fixedRuleGroups } from "./LimitsDialog";
 import { promptOf } from "./useGroups";
 import { ArgsError, joinArgs, splitArgs } from "./GroupsDialog";
+import { equalize, measure, type Layout } from "./layout";
 import { IS_WINDOWS } from "./platform";
 import { locale as phoneLocale, t as phoneT } from "./mobile/i18n";
 import { DEFAULT_SETTINGS as DEFAULT_PHONE_SETTINGS, parseSettings as parsePhoneSettings, resolveLocale as resolvePhoneLocale, resolveTheme as resolvePhoneTheme, type PhoneSettings } from "./mobile/settings";
@@ -2156,6 +2157,26 @@ async function testTabsAndSplits(root: string, first: Terminal) {
     () => check("분할: 구분선을 끌면 크기 변경", true),
     (e) => check("분할: 구분선을 끌면 크기 변경", false, String(e)),
   );
+  // 구분선 더블클릭: 탭의 창들을 같은 크기로 (layout.ts equalize. 같은 방향으로 이어 나눈 [A|B]|C는 testWorkspaceStateUnit).
+  // 지금은 왼쪽(30%) | (오른쪽 위 / 오른쪽 아래). 위아래 구분선도 끌어 20%로 비튼 뒤 더블클릭하면 좌우·위아래 모두 반반
+  const colDivider = document.querySelector<HTMLElement>(".tab-body:not([style*='none']) .divider.col")!;
+  const colBox = colDivider.getBoundingClientRect();
+  colDivider.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, clientX: colBox.left + 10, clientY: colBox.top }));
+  window.dispatchEvent(new PointerEvent("pointermove", { buttons: 1, clientX: colBox.left + 10, clientY: body.top + body.height * 0.2 }));
+  window.dispatchEvent(new PointerEvent("pointerup", {}));
+  await waitFor("위아래 구분선 이동", () => near(rightTop.el.getBoundingClientRect().height / body.height, 0.2)).catch(() => null);
+  const rel = (p: { el: HTMLElement }) => {
+    const r = p.el.getBoundingClientRect();
+    return { w: r.width / body.width, h: r.height / body.height };
+  };
+  const twisted = [left, rightTop].map((p) => `${rel(p).w.toFixed(2)}x${rel(p).h.toFixed(2)}`).join(" ");
+  divider.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+  await waitFor("같은 크기로", () => near(rel(left).w, 0.5) && near(rel(rightTop).h, 0.5)).catch(() => null);
+  check(
+    "분할: 구분선을 더블클릭하면 탭의 창들이 같은 크기 (좌우·위아래 모두, 다른 방향으로 나눈 부분은 한 칸)",
+    twisted === "0.30x1.00 0.70x0.20" && near(rel(left).w, 0.5) && near(rel(rightTop).h, 0.5) && near(rel(rightBottom).h, 0.5) && near(rel(rightTop).w, 0.5),
+    `${twisted} → ${[left, rightTop, rightBottom].map((p) => `${rel(p).w.toFixed(2)}x${rel(p).h.toFixed(2)}`).join(" ")}`,
+  );
 
   // 포커스 유지 (리뷰 지적 1)
   const tabs = () => document.querySelectorAll<HTMLElement>(".tab");
@@ -3080,6 +3101,14 @@ function testWorkspaceStateUnit() {
   const saved = (layout: unknown, tabs = 1) =>
     JSON.stringify({ version: 1, active: 1, tabs: Array.from({ length: tabs }, (_, i) => ({ id: 1 + i * 10, layout, focus: 2, cwd: "/x" })), sessions: { 2: session } });
   const split = (a: number, b: number) => ({ dir: "row", ratio: 0.5, a: { pane: a }, b: { pane: b } });
+  // 구분선 더블클릭 (layout.ts equalize): 세션 추가가 dev를 반으로 나눠 [dev|reviewer]|artist가 되어도 세 칸 1/3씩.
+  // 다른 방향으로 나눈 부분은 한 칸: [A | (B / C)]는 A 반, B·C는 위아래 반반. 트리 모양은 그대로
+  const widths = (l: Layout) => measure(l).panes.map((p) => `${p.id}:${p.rect.w.toFixed(3)}x${p.rect.h.toFixed(3)}`).join(" ");
+  const nested: Layout = { dir: "row", ratio: 0.5, a: { dir: "row", ratio: 0.5, a: { pane: 2 }, b: { pane: 13 } }, b: { pane: 4 } };
+  check("구분선 더블클릭: [A|B]|C는 세 칸 1/3씩", widths(equalize(nested)) === "2:0.333x1.000 13:0.333x1.000 4:0.333x1.000", widths(equalize(nested)));
+  const mixed: Layout = { dir: "row", ratio: 0.3, a: { pane: 1 }, b: { dir: "col", ratio: 0.2, a: { dir: "row", ratio: 0.7, a: { pane: 2 }, b: { pane: 3 } }, b: { pane: 4 } } };
+  check("구분선 더블클릭: 다른 방향으로 나눈 부분은 한 칸", widths(equalize(mixed)) === "1:0.500x1.000 2:0.250x0.500 3:0.250x0.500 4:0.500x0.500", widths(equalize(mixed)));
+  check("구분선 더블클릭: 창 하나는 그대로, 트리 모양 그대로", JSON.stringify(equalize({ pane: 7 })) === '{"pane":7}' && JSON.stringify(equalize(nested)).replace(/"ratio":[0-9.]+/g, "") === JSON.stringify(nested).replace(/"ratio":[0-9.]+/g, ""));
   check("복원 상태: 올바른 상태는 읽음", fromSaved(saved(split(2, 3)), "/x")?.tabs.length === 1);
   check("복원 상태: 같은 탭 안 중복 창 번호는 거부", fromSaved(saved(split(2, 2)), "/x") === null);
   check("복원 상태: 다른 탭과 중복 창 번호는 거부", fromSaved(saved(split(2, 3), 2), "/x") === null);
