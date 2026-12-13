@@ -185,7 +185,8 @@ VS Code + Claude Code 대신 쓰는, 필요한 기능만 담은 가벼운 개인
     값에 기대지 않는다. CLI 안에서만 바꾸고 앱을 끝내도 다음에 바뀐 값으로). claude는 이어 가면 모델은 되살리지만 effort는
     되살리지 않고 `/model` 뒤 메시지 없이 끝내면 그 전 모델로 이어 가서, 기록(`<CLAUDE_CONFIG_DIR 또는 ~/.claude>/projects/*/
     <id>.jsonl`)을 끝에서부터 읽어 assistant 줄의 `message.model`·`effort`와 `/model` 명령 줄의 인자 중 나중 것을 `--model`·
-    `--effort`로 준다. codex는 둘 다 되살리지 않아서 기록 파일의 `turn_context`(`model`·`effort`)와 `thread_settings_applied`
+    `--effort`로 준다. claude가 만든 오류 줄(모델 `<synthetic>`, `isApiErrorMessage`)은 건너뛴다 (`--model <synthetic>`으로
+    띄우면 오류가 나고 그 오류 줄이 다시 `<synthetic>`으로 남는다). codex는 둘 다 되살리지 않아서 기록 파일의 `turn_context`(`model`·`effort`)와 `thread_settings_applied`
     (`thread_settings.model`·`reasoning_effort`, 화면의 `/model` 뒤 메시지 없이 끝낸 경우) 중 나중 줄을 `-m`·`-c model_reasoning_effort=`로
     준다. 해석하지 못하는 줄과 null은 건너뛰고, 끝내 없으면 주지 않는다. 대화 기록이 설정보다 우선한다 (`withModel`): 기록에 값이
     있으면 설정(추가 인자)의 같은 옵션을 이어서 하기 인자에서 모든 형식으로 빼고 붙인다 (codex `-m X`·`-mX`·`--model X`·`--model=X`,

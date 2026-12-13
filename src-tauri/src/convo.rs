@@ -105,11 +105,14 @@ fn text(v: &serde_json::Value) -> Option<String> {
 }
 
 // claude: assistant 줄의 message.model·effort, `/model` 명령 줄의 인자. 모델은 둘 중 나중 것 (claude는 마지막 assistant 모델로
-// 이어 가서 `/model` 뒤 메시지 없이 끝내면 바꾼 모델이 빠진다), effort는 assistant 줄에서
+// 이어 가서 `/model` 뒤 메시지 없이 끝내면 바꾼 모델이 빠진다), effort는 assistant 줄에서.
+// claude가 직접 만든 assistant 줄(API 오류·중단 안내: 모델 `<synthetic>`, `isApiErrorMessage`)은 건너뛴다. 실제 모델이 아니어서
+// `--model <synthetic>`으로 띄우면 "model_not_found" 오류 줄이 다시 `<synthetic>`으로 남아 계속 되풀이됐다
 pub fn claude_model(path: &Path) -> std::io::Result<Model> {
     let mut m = Model::default();
     lines_from_end(path, |v| {
-        if v["type"] == "assistant" {
+        let synthetic = v["message"]["model"] == "<synthetic>" || v["isApiErrorMessage"] == true;
+        if v["type"] == "assistant" && !synthetic {
             if m.model.is_none() {
                 m.model = text(&v["message"]["model"]);
             }
@@ -512,6 +515,14 @@ mod tests {
         // 그 뒤 메시지가 있으면 그 메시지의 모델
         write(&path, &[model_cmd("sonnet"), assistant("claude-sonnet-5-5", "high".into())], "");
         assert_eq!(claude_model(&path).unwrap(), Model { model: Some("claude-sonnet-5-5".into()), effort: Some("high".into()) });
+        // claude가 만든 오류 줄(<synthetic>, isApiErrorMessage)은 건너뛰고 그 앞의 실제 모델
+        let api_error = serde_json::json!({ "type": "assistant", "isApiErrorMessage": true, "effort": null, "message": { "model": "<synthetic>" } });
+        let other_error = serde_json::json!({ "type": "assistant", "isApiErrorMessage": true, "effort": "max", "message": { "model": "claude-x" } });
+        write(&path, &[assistant("claude-opus-5-5", "high".into()), api_error.clone(), assistant("<synthetic>", "low".into()), other_error], "");
+        assert_eq!(claude_model(&path).unwrap(), Model { model: Some("claude-opus-5-5".into()), effort: Some("high".into()) });
+        // 오류 줄뿐이면 None (설정의 모델을 그대로 쓴다)
+        write(&path, &[api_error], "");
+        assert_eq!(claude_model(&path).unwrap(), Model::default());
         // 값이 없으면 None
         write(&path, &[serde_json::json!({ "type": "user", "message": { "content": "hi" } })], "");
         assert_eq!(claude_model(&path).unwrap(), Model::default());
