@@ -246,6 +246,7 @@ pub fn run() {
             git::git_status,
             worktrees::group_status,
             worktrees::group_end,
+            worktrees::group_keep_branch,
             workspace::workspace_load,
             workspace::workspace_save,
             workspace::workspace_set_aside,

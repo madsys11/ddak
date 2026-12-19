@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { codeError } from "./errors";
 import { useT } from "./prefs";
@@ -17,8 +17,9 @@ type RepoStatus = {
   error: string | null;
 };
 type Status = { repos: RepoStatus[]; recorded: boolean; unknown: string[] };
-type Kept = { label: string; branch: string; reason: "unmerged" | "inUse" | "unchecked" | "changed" | "noRecord" };
-type Ended = { kept: Kept[] };
+type Kept = { label: string; branch: string; reason: "unmerged" | "inUse" | "unchecked" | "changed" | "noRecord" | "keep" };
+// archived: 이 작업그룹에서 보관하고 끝내기로 보관한 폴더 (앞서 실패한 끝내기의 것 포함)
+type Ended = { kept: Kept[]; archived: string[] };
 
 const KEPT_REASON = {
   unmerged: "endGroup.keptUnmerged",
@@ -26,6 +27,7 @@ const KEPT_REASON = {
   unchecked: "endGroup.keptUnchecked",
   changed: "endGroup.keptChanged",
   noRecord: "endGroup.keptNoRecord",
+  keep: "endGroup.keptKeep",
 } as const;
 // group_end가 거부한 이유 (worktrees.rs GroupStatus::blocked, "running") → 문구
 const BLOCKED = {
@@ -34,6 +36,7 @@ const BLOCKED = {
   unknown: "endGroup.unknownError",
   incomplete: "endGroup.incompleteError",
   running: "endGroup.runningError",
+  archive: "endGroup.archiveError",
 } as const;
 
 // 작업그룹 끝내기: 저장소마다 상태(커밋 안 한 변경, 브랜치에 없는 커밋, 원본에 병합 안 된 커밋)를 보이고, 끝내면 worktree를
@@ -43,6 +46,9 @@ const BLOCKED = {
 // 커밋을 잃지 않게, 리뷰 P1). onStopping: 부르기 직전 (세션이 끝나도 창을 닫지 않게). onFailed(stopped): 끝내지 못함,
 // stopped면 세션을 끝낸 뒤라 다시 띄워야 한다.
 // onCloseTab: 작업그룹의 마지막 탭을 닫으려다 열린 창이면 "탭만 닫기"로 할 일 (안내와 단추가 더해진다)
+// 풀기 (docs/group-cleanup-plan.md 2단계): 커밋 안 한 변경만 막으면 "보관하고 끝내기"(확인 뒤 group_end archive: 변경을
+// ~/.ddak/archive에 보관하고 확인한 뒤 버리고 끝냄. 같은 잠금 안에서), 브랜치에 없는 커밋이 있는 줄에는 "브랜치 만들기"
+// (group_keep_branch: 그 HEAD에 ddak-keep/… 브랜치. 끝내면 남긴 목록에 보인다)
 export function EndGroupDialog({ project, group, name, onClose, onCloseTab, onStopping, onFailed, onEnded }: {
   project: string;
   group: string;
@@ -57,27 +63,57 @@ export function EndGroupDialog({ project, group, name, onClose, onCloseTab, onSt
   const [status, setStatus] = useState<Status | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // 끝냈고 남긴 브랜치가 있으면 알려 주고 닫는다
-  const [kept, setKept] = useState<Kept[] | null>(null);
+  // 끝냈고 남긴 브랜치나 보관한 곳이 있으면 알려 주고 닫는다
+  const [ended, setEnded] = useState<Ended | null>(null);
+  // 보관하고 끝내기를 확인하는 중
+  const [confirmArchive, setConfirmArchive] = useState(false);
+  // 브랜치 만들기로 만든 브랜치 (안내)
+  const [madeBranch, setMadeBranch] = useState<string | null>(null);
+  // 끝내기가 실패했어도 이미 보관한 폴더 (보관하고 버린 뒤 실패. src-tauri/src/worktrees.rs EndError.archived, 리뷰 R2)
+  const [archivedPaths, setArchivedPaths] = useState<string[]>([]);
   // 세션을 끝낸 뒤 실패해서 다시 띄웠다
   const [restarted, setRestarted] = useState(false);
 
-  useEffect(() => {
-    let alive = true;
+  // 읽는 차례: 늦게 온 옛 응답이 새 상태를 덮지 않게
+  const loads = useRef(0);
+  const load = () => {
+    const n = ++loads.current;
     invoke<Status>("group_status", { project, group }).then(
-      (s) => alive && setStatus(s),
-      (e) => alive && setError(codeError(e).detail),
+      (s) => loads.current === n && setStatus(s),
+      (e) => loads.current === n && setError(codeError(e).detail),
     );
+  };
+  useEffect(() => {
+    load();
     return () => {
-      alive = false;
+      loads.current++;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [project, group]);
 
-  const blocked = !!status && (status.unknown.length > 0 || status.repos.some((r) => r.changes > 0 || r.unsaved > 0 || r.incomplete || !!r.error));
+  const dirty = !!status && status.repos.some((r) => r.changes > 0);
+  // 커밋 안 한 변경 말고 막는 것 (이것이 있으면 보관하고 끝내기도 하지 않는다)
+  const blockedOther = !!status && (status.unknown.length > 0 || status.repos.some((r) => r.unsaved > 0 || r.incomplete || !!r.error));
+  const blocked = blockedOther || dirty;
+  const archivable = dirty && !blockedOther;
   const labelOf = (r: { label: string }) => r.label || baseName(project);
 
-  async function end() {
-    if (busy || !status || blocked) return;
+  async function keepBranch(label: string) {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      setMadeBranch(await invoke<string>("group_keep_branch", { project, group, label }));
+      load();
+    } catch (raw) {
+      setError(codeError(raw).detail);
+    }
+    setBusy(false);
+  }
+
+  async function end(archive = false) {
+    if (busy || !status || (archive ? !archivable : blocked)) return;
+    setConfirmArchive(false);
     setBusy(true);
     setError(null);
     const fail = (raw: unknown) => {
@@ -87,16 +123,20 @@ export function EndGroupDialog({ project, group, name, onClose, onCloseTab, onSt
     };
     onStopping();
     try {
-      const ended = await invoke<Ended>("group_end", { project, group });
+      const done = await invoke<Ended>("group_end", { project, group, archive });
       onEnded();
-      if (ended.kept.length) setKept(ended.kept);
+      if (done.kept.length || done.archived.length) setEnded(done);
       else onClose();
     } catch (raw) {
       fail(raw);
-      // src-tauri/src/worktrees.rs EndError.stopped
-      const stopped = typeof raw === "object" && raw !== null && (raw as { stopped?: boolean }).stopped === true;
+      // src-tauri/src/worktrees.rs EndError.stopped·archived
+      const err = typeof raw === "object" && raw !== null ? (raw as { stopped?: boolean; archived?: string[] }) : {};
+      const stopped = err.stopped === true;
+      if (err.archived?.length) setArchivedPaths(err.archived);
       onFailed(stopped);
       setRestarted(stopped);
+      // 보관하고 버린 뒤 멈췄을 수 있어 지금 상태를 다시 읽는다
+      load();
     }
   }
 
@@ -104,8 +144,9 @@ export function EndGroupDialog({ project, group, name, onClose, onCloseTab, onSt
     if (r.error) return { text: t("endGroup.checkFailed", { error: r.error }), error: true };
     if (r.missing) return { text: t("endGroup.missing"), error: false };
     if (r.incomplete) return { text: t("endGroup.incomplete"), error: true };
-    if (r.changes > 0) return { text: t("endGroup.changes", { n: r.changes }), error: true };
-    if (r.unsaved > 0) return { text: t("endGroup.unsaved", { n: r.unsaved }), error: true };
+    // 브랜치 만들기는 변경 표시와 따로: 같은 줄에 변경과 브랜치에 없는 커밋이 함께 있어도 단추를 보인다 (리뷰 R1)
+    if (r.changes > 0) return { text: t("endGroup.changes", { n: r.changes }), error: true, keep: r.unsaved > 0 };
+    if (r.unsaved > 0) return { text: t("endGroup.unsaved", { n: r.unsaved }), error: true, keep: true };
     if (r.unmerged > 0) return { text: t("endGroup.unmerged", { n: r.unmerged }), error: false };
     return { text: t(status?.recorded ? "endGroup.merged" : "endGroup.mergedKept"), error: false };
   };
@@ -121,10 +162,16 @@ export function EndGroupDialog({ project, group, name, onClose, onCloseTab, onSt
       >
         <div className="modal-title">{t("endGroup.title")}</div>
         <div className="modal-sub">{name}</div>
-        {kept ? (
+        {ended ? (
           <>
-            <div className="modal-hint">{t("endGroup.kept")}</div>
-            {kept.map((k) => (
+            {/* 앞서 실패한 끝내기가 알린 곳도 함께 (응답에 빠져도 이 창에서 잃지 않게, 리뷰 R2 재리뷰) */}
+            {[...new Set([...archivedPaths, ...ended.archived])].map((path) => (
+              <div key={path} className="modal-hint" data-archived={path}>
+                {t("endGroup.archived", { path })}
+              </div>
+            ))}
+            {ended.kept.length > 0 && <div className="modal-hint">{t("endGroup.kept")}</div>}
+            {ended.kept.map((k) => (
               <div key={k.label + k.branch} className="end-row" data-kept={labelOf(k)}>
                 <span className="check-dir">{labelOf(k)}</span>
                 <code>{k.branch}</code>
@@ -137,26 +184,54 @@ export function EndGroupDialog({ project, group, name, onClose, onCloseTab, onSt
               </button>
             </div>
           </>
+        ) : confirmArchive && status ? (
+          <>
+            <div className="modal-hint" data-archive-confirm>
+              {t("endGroup.archiveConfirm", {
+                items: status.repos.filter((r) => r.changes > 0).map(labelOf).join(", "),
+                path: `~/.ddak/archive/${baseName(project)}/`,
+              })}
+            </div>
+            <div className="modal-actions">
+              <button className="secondary" onClick={() => setConfirmArchive(false)}>
+                {t("common.cancel")}
+              </button>
+              <button data-action="archive-confirm" autoFocus onClick={() => void end(true)}>
+                {t("endGroup.archiveConfirmSubmit")}
+              </button>
+            </div>
+          </>
         ) : (
           <>
             {onCloseTab && <div className="modal-hint" data-last-tab>{t("endGroup.lastTab")}</div>}
             <div className="modal-hint">{t("endGroup.hint")}</div>
             {!status && !error && <div className="modal-hint">{t("endGroup.loading")}</div>}
             {status?.repos.map((r) => {
-              const { text, error: bad } = row(r);
+              const { text, error: bad, keep } = row(r);
               return (
                 <div key={r.label} className="end-row" data-repo={labelOf(r)}>
                   <span className="check-dir">{labelOf(r)}</span>
                   {r.branch && <code>{r.branch}</code>}
                   <span className={`end-state${bad ? " error" : ""}`}>{text}</span>
+                  {keep && (
+                    <button className="secondary" data-action="keep-branch" disabled={busy} title={t("endGroup.keepBranchHint")} onClick={() => void keepBranch(r.label)}>
+                      {t("endGroup.keepBranch")}
+                    </button>
+                  )}
                 </div>
               );
             })}
             {status && !status.recorded && <div className="modal-hint">{t("endGroup.noRecord")}</div>}
             {!!status?.unknown.length && <div className="modal-error">{t("endGroup.unknownError", { items: status.unknown.join(", ") })}</div>}
-            {status?.repos.some((r) => r.changes > 0) && <div className="modal-error">{t("endGroup.commitFirst")}</div>}
+            {dirty && <div className="modal-error">{t(archivable ? "endGroup.commitOrArchive" : "endGroup.commitFirst")}</div>}
+            {madeBranch && <div className="modal-hint" data-made-branch={madeBranch}>{t("endGroup.keepBranchMade", { branch: madeBranch })}</div>}
+            {archivedPaths.map((path) => (
+              <div key={path} className="modal-hint" data-archived={path}>
+                {t("endGroup.archived", { path })}
+              </div>
+            ))}
             {status?.repos.some((r) => r.unsaved > 0) && <div className="modal-error">{t("endGroup.branchFirst")}</div>}
-            {error && <div className="modal-error">{error}</div>}
+            {error && <div className="modal-error" data-end-error>{error}</div>}
             {error && restarted && <div className="modal-hint">{t("endGroup.restarted")}</div>}
             <div className="modal-actions">
               <button className="secondary" disabled={busy} onClick={onClose}>
@@ -175,9 +250,15 @@ export function EndGroupDialog({ project, group, name, onClose, onCloseTab, onSt
                   {t("endGroup.closeTabOnly")}
                 </button>
               )}
-              <button data-action="end-group" disabled={busy || !status || blocked} onClick={end}>
-                {t("endGroup.submit")}
-              </button>
+              {archivable ? (
+                <button data-action="archive-end" disabled={busy} onClick={() => setConfirmArchive(true)}>
+                  {t("endGroup.archiveEnd")}
+                </button>
+              ) : (
+                <button data-action="end-group" disabled={busy || !status || blocked} onClick={() => void end()}>
+                  {t("endGroup.submit")}
+                </button>
+              )}
             </div>
           </>
         )}

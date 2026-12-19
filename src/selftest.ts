@@ -5232,10 +5232,12 @@ async function testGroupEnd(root: string, first: Terminal) {
 
   await sh(`echo x > "${path}/server/end-new.txt"`);
   await openDialog();
+  // 커밋 안 한 변경만 막으면 끝내기 대신 "보관하고 끝내기" (docs/group-cleanup-plan.md 2단계)
+  const archiveButton = () => dialog()?.querySelector<HTMLButtonElement>("[data-action=archive-end]");
   check(
-    "작업그룹 끝내기: 커밋 안 한 변경이 있으면 보이고 끝낼 수 없음",
-    repoState("server") === "1 uncommitted changes" && repoState("cloned") === "merged · branch deleted" && !!endButton()?.disabled && !!dialog()?.querySelector(".modal-error"),
-    `${repoState("server")} | ${repoState("cloned")} | ${endButton()?.disabled}`,
+    "작업그룹 끝내기: 커밋 안 한 변경이 있으면 보이고 그냥 끝낼 수는 없음 (보관하고 끝내기만)",
+    repoState("server") === "1 uncommitted changes" && repoState("cloned") === "merged · branch deleted" && !endButton() && !!archiveButton() && !!dialog()?.querySelector(".modal-error"),
+    `${repoState("server")} | ${repoState("cloned")} | ${!!endButton()} ${!!archiveButton()}`,
   );
   dialog()!.querySelector<HTMLElement>("button.secondary")!.click();
   await waitFor("창 닫기", () => !dialog());
@@ -5261,7 +5263,8 @@ async function testGroupEnd(root: string, first: Terminal) {
   await run(old, `trap 'echo x > "${path}/server/late.txt"' HUP`);
   await openDialog();
   endButton()!.click();
-  const stopError = () => dialog()?.querySelector(".modal-error")?.textContent ?? "";
+  // 끝내기 오류 (실패 뒤 상태를 다시 읽어 변경 안내가 앞에 더해진다)
+  const stopError = () => dialog()?.querySelector("[data-end-error]")?.textContent ?? "";
   await waitFor("세션을 끝낸 뒤 멈춤", () => !endButton()?.disabled && stopError(), 20000);
   const restartHint = [...dialog()!.querySelectorAll(".modal-hint")].some((el) => el.textContent?.includes("started again"));
   await waitFor("다시 띄운 터미널", () => shellTerm() && shellTerm() !== old, 10000);
@@ -5302,6 +5305,66 @@ async function testGroupEnd(root: string, first: Terminal) {
     "작업그룹 끝내기: 세션을 모두 끝내고, 폴더·worktree·병합된 브랜치·기록을 지우고 병합 안 된 브랜치만 남김",
     !facts.includes("late-there") && !facts.includes("dir-there") && facts.includes(`server=ddak/${name}`) && facts.includes("cloned=") && facts.includes("linked=") && facts.slice(-2).join(",") === "0,0",
     facts.join("|"),
+  );
+
+  // 끝내기 창에서 풀기 (docs/group-cleanup-plan.md 2단계): 브랜치에 없는 커밋은 "브랜치 만들기", 커밋 안 한 변경은
+  // "보관하고 끝내기"(확인 뒤 보관하고 버리고 끝냄). 브랜치에 없는 커밋이 있는 동안은 보관하고 끝내기도 없다.
+  // cloned는 같은 저장소에 브랜치에 없는 커밋과 커밋 안 한 변경이 함께 있다 (리뷰 R1). server worktree를 잠가 두면 보관하고 버린
+  // 뒤 지우기에서 멈추는데, 그때도 보관한 곳을 보이고, 잠금을 풀고 다시 끝내면 끝낸 창에도 보인다 (리뷰 R2)
+  await clickMenu("Terminal", "New Work Group");
+  await waitFor("풀 작업그룹", () => tabCount() === before + 1 && visiblePanes().length >= 2, 60000);
+  const path2 = activeTabEl()!.querySelector<HTMLElement>(".tab-title")!.title;
+  const name2 = activeTabEl()!.querySelector(".tab-title")!.textContent!;
+  await sh(
+    `cd "${path2}/cloned" && git checkout -q --detach && echo k > keep.txt && git add -A && git -c user.name=t -c user.email=t@example.com commit -qm keep && echo c > dirty.txt && cd - > /dev/null; ` +
+      `echo s > "${path2}/server/staged.txt" && git -C "${path2}/server" add staged.txt && echo u > "${path2}/server/untracked.txt"`,
+  );
+  await openDialog();
+  const keepButton = () => dialog()?.querySelector<HTMLButtonElement>(`[data-repo='cloned'] [data-action=keep-branch]`);
+  check(
+    "작업그룹 끝내기: 변경과 브랜치에 없는 커밋이 같은 줄에 있어도 브랜치 만들기, 그동안 보관하고 끝내기는 없음",
+    repoState("cloned") === "1 uncommitted changes" && !!keepButton() && !archiveButton() && !!endButton()?.disabled,
+    `${repoState("cloned")} | ${!!keepButton()} ${!!archiveButton()} ${endButton()?.disabled}`,
+  );
+  keepButton()!.click();
+  await waitFor("브랜치 만듦", () => dialog()?.querySelector("[data-made-branch]") && !keepButton() && archiveButton(), 10000);
+  const madeBranch = dialog()!.querySelector<HTMLElement>("[data-made-branch]")!.dataset.madeBranch!;
+  check("작업그룹 끝내기: 브랜치 만들기로 ddak-keep 브랜치를 만들면 그 줄은 변경만 남아 보관하고 끝내기가 됨", madeBranch.startsWith(`ddak-keep/${name2}-`), madeBranch);
+  await sh(`git -C "${root}/server" worktree lock "${path2}/server"`);
+  archiveButton()!.click();
+  await waitFor("보관 확인", () => dialog()?.querySelector("[data-archive-confirm]"), 3000);
+  const confirmText = dialog()!.querySelector("[data-archive-confirm]")!.textContent ?? "";
+  dialog()!.querySelector<HTMLButtonElement>("[data-action=archive-confirm]")!.click();
+  await waitFor("잠긴 worktree에서 멈춤", () => dialog()?.querySelector(".modal-error") && dialog()?.querySelector("[data-archived]") && endButton() && !endButton()!.disabled, 30000);
+  const failedArchive = dialog()!.querySelector<HTMLElement>("[data-archived]")!.dataset.archived!;
+  const failedError = stopError();
+  check(
+    "작업그룹 끝내기: 보관하고 버린 뒤 지우기에서 멈추면 보관한 곳을 보이고, 다시 읽은 상태는 깨끗해 그냥 끝내기",
+    failedError.includes("locked") && tabCount() === before + 1 && !archiveButton(),
+    `${failedError} | ${failedArchive} | ${tabCount()}`,
+  );
+  await sh(`git -C "${root}/server" worktree unlock "${path2}/server"`);
+  endButton()!.click();
+  await waitFor("보관하고 끝냄", () => tabCount() === before && dialog()?.querySelector(".end-row code"), 30000);
+  const archived = dialog()!.querySelector<HTMLElement>("[data-archived]")?.dataset.archived ?? "";
+  const keptRows = [...dialog()!.querySelectorAll(".end-row")].map((el) => el.textContent).join(",");
+  dialog()!.querySelector<HTMLElement>("button")!.click();
+  await waitFor("창 닫기", () => !dialog());
+  const saved = [
+    ...(await sh(`cd "${archived}" && ls -1 server cloned && tar -tf server/untracked.tar && tar -tf cloned/untracked.tar; cd - > /dev/null`)),
+    ...(await sh(`test -e "${path2}" && echo dir-there; git -C "${root}/cloned" branch --list "${madeBranch}" | tr -d ' *'`)),
+  ];
+  check(
+    "작업그룹 끝내기: 보관하고 끝내면 확인 문구에 저장소, 보관 폴더에 저장소마다 staged·추적 안 하는 파일, 끝낸 창에도 같은 보관 폴더, 만든 브랜치는 남김",
+    confirmText.includes("server") &&
+      confirmText.includes("cloned") &&
+      archived === failedArchive &&
+      ["README.txt", "head", "staged.patch", "untracked.tar", "untracked.txt", "dirty.txt"].every((f) => saved.includes(f)) &&
+      !saved.includes("unstaged.patch") &&
+      !saved.includes("dir-there") &&
+      saved.includes(madeBranch) &&
+      keptRows === `cloned${madeBranch}created to keep commits`,
+    `${confirmText} | ${archived} ${failedArchive} | ${saved.join(",")} | ${keptRows}`,
   );
 }
 

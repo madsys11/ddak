@@ -336,10 +336,12 @@ fn create(home: &Path, project: &str, prefix: &str, in_use: &dyn Fn(&Path) -> bo
         branch: branch.clone(),
         start: sha.clone(),
     });
-    if let Err(e) = write_record(&record_path(&base, &name), &Record { repos: made.collect(), left_out: layout.left_out.clone() }) {
+    if let Err(e) = write_record(&record_path(&base, &name), &Record { repos: made.collect(), left_out: layout.left_out.clone(), keeps: Vec::new() }) {
         undo.run();
         return Err(e);
     }
+    // 같은 이름의 예전 그룹이 남긴 보관 목록은 이 새 그룹의 것이 아니다
+    let _ = std::fs::remove_file(archived_path(&base, &name));
     Ok(Created { name, path: dest.to_string_lossy().into_owned(), setup: None })
 }
 
@@ -416,8 +418,9 @@ fn reuse_one(base: &Path, root: &Path, name: &str, layout: &Layout, commons: &[S
                 return None;
             }
         }
-        let record = Record { repos: made.iter().zip(&targets).map(|(m, sha)| Made { start: sha.clone(), ..m.clone() }).collect(), left_out: layout.left_out.clone() };
+        let record = Record { repos: made.iter().zip(&targets).map(|(m, sha)| Made { start: sha.clone(), ..m.clone() }).collect(), left_out: layout.left_out.clone(), keeps: Vec::new() };
         let _ = write_record(&record_path(base, &name), &record);
+        let _ = std::fs::remove_file(archived_path(base, &name));
         Some(Created { name, path: dest.to_string_lossy().into_owned(), setup: None })
     }
 }
@@ -429,6 +432,38 @@ struct Record {
     // 같은 저장소라 빼고 만든 항목 이름 (group_repos. 이 필드가 생기기 전의 기록은 빈 목록)
     #[serde(default)]
     left_out: Vec<String>,
+    // 끝내기 창의 "브랜치 만들기"로 만든 브랜치 (group_keep_branch). 끝낼 때 남긴 목록에 보인다
+    #[serde(default)]
+    keeps: Vec<KeepRec>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+struct KeepRec {
+    label: String,
+    repo: PathBuf,
+    branch: String,
+}
+
+// 보관하고 끝내기로 보관한 폴더 목록 (ddak 폴더의 .ddak-archived-<이름>.json). 만든 기록(.ddak-group-…)과 따로 둔다: 기록이 없는
+// 옛 그룹도 적을 수 있어야 하고 (리뷰 R2 재리뷰), 만든 기록이 생기면 "기록 없음 → 브랜치를 지우지 않음" 보호가 바뀐다.
+// 버리기 전에 적어, 그 뒤 끝내기가 실패해도 다시 끝낼 때 알린다. 끝내면 지운다
+fn archived_path(base: &Path, name: &str) -> PathBuf {
+    base.join(format!(".ddak-archived-{name}.json"))
+}
+
+fn read_archived(base: &Path, name: &str) -> Vec<String> {
+    std::fs::read(archived_path(base, name)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn write_archived(base: &Path, name: &str, list: &[String]) -> Result<(), CodeError> {
+    let path = archived_path(base, name);
+    let tmp = path.with_extension("json.tmp");
+    let json = serde_json::to_vec_pretty(list).map_err(|e| code_err("io", e))?;
+    std::fs::write(&tmp, json).and_then(|()| std::fs::rename(&tmp, &path)).map_err(|e| code_err("io", e))
+}
+
+fn read_record(base: &Path, name: &str) -> Option<Record> {
+    serde_json::from_slice(&std::fs::read(record_path(base, name)).ok()?).ok()
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
@@ -496,6 +531,11 @@ pub struct GroupStatus {
 
 impl GroupStatus {
     fn blocked(&self) -> Option<(&'static str, String)> {
+        self.blocked_unless(false)
+    }
+
+    // allow_dirty: 커밋 안 한 변경은 막지 않는다 (보관하고 끝내기가 보관한 뒤 버린다. docs/group-cleanup-plan.md 2단계)
+    fn blocked_unless(&self, allow_dirty: bool) -> Option<(&'static str, String)> {
         let names = |f: fn(&RepoStatus) -> bool| self.repos.iter().filter(|r| f(r)).map(|r| r.label.clone()).collect::<Vec<_>>().join(", ");
         if !self.unknown.is_empty() {
             return Some(("unknown", self.unknown.join(", ")));
@@ -505,6 +545,9 @@ impl GroupStatus {
             return Some(("git", format!("{}: {}", r.label, r.error.as_deref().unwrap_or_default())));
         }
         for (code, f) in [("incomplete", (|r: &RepoStatus| r.incomplete) as fn(&RepoStatus) -> bool), ("dirty", |r| r.changes > 0), ("unsaved", |r| r.unsaved > 0)] {
+            if allow_dirty && code == "dirty" {
+                continue;
+            }
             let list = names(f);
             if self.repos.iter().any(f) {
                 return Some((code, list));
@@ -675,13 +718,15 @@ pub struct Kept {
     label: String,
     branch: String,
     // "unmerged": 원본 HEAD에 병합 안 됨, "inUse": 다른 worktree에 체크아웃됨·rebase·bisect 중, "unchecked": 쓰는지
-    // 확인하지 못함, "changed": 확인한 뒤 브랜치가 움직임, "noRecord": 기록 없음
+    // 확인하지 못함, "changed": 확인한 뒤 브랜치가 움직임, "noRecord": 기록 없음, "keep": 끝내기 창에서 만든 브랜치
     reason: &'static str,
 }
 
 #[derive(serde::Serialize, Debug)]
 pub struct Ended {
     kept: Vec<Kept>,
+    // 이 작업그룹에서 보관하고 끝내기로 보관한 폴더 (그 아래 저장소마다 폴더. 앞서 실패한 끝내기의 것 포함)
+    archived: Vec<String>,
 }
 
 // 끝내기가 실패한 이유. stopped: 세션을 끝낸 뒤라 프론트가 다시 띄워야 한다.
@@ -690,11 +735,13 @@ pub struct EndError {
     code: &'static str,
     detail: String,
     stopped: bool,
+    // 이미 보관한 폴더 (보관하고 버린 뒤 끝내기가 실패해도 창이 알린다. 리뷰 R2)
+    archived: Vec<String>,
 }
 
 impl From<CodeError> for EndError {
     fn from(e: CodeError) -> Self {
-        EndError { code: e.code, detail: e.detail, stopped: false }
+        EndError { code: e.code, detail: e.detail, stopped: false, archived: Vec::new() }
     }
 }
 
@@ -703,28 +750,55 @@ impl From<CodeError> for EndError {
 // 2. 끝날 때까지 이 폴더를 잠가 새 터미널을 막고 (리뷰 후속 P1), ddak이 이 폴더에서 띄운 터미널(닫는 중인 것 포함)을
 //    모두 끝내고 기다린다 (pty::stop_under).
 // 3. 다시 확인하고 지운다 (finish).
-fn end(home: &Path, project: &str, group: &str, ptys: &Ptys) -> Result<Ended, EndError> {
-    if let Some((code, detail)) = status(home, project, group)?.blocked() {
+// archive: 커밋 안 한 변경을 보관하고 버린 뒤 끝낸다 (보관하고 끝내기). 보관과 버리기를 이 잠금 안에서 해서, 그 사이 세션이
+// 바꾼 것이 보관 없이 지워지지 않는다 (계획 리뷰 R3)
+fn end(home: &Path, project: &str, group: &str, ptys: &Ptys, archive: bool) -> Result<Ended, EndError> {
+    if let Some((code, detail)) = status(home, project, group)?.blocked_unless(archive) {
         return Err(code_err(code, detail).into());
     }
     let (base, name, _) = locate(home, project, group)?;
     let dest = base.join(&name);
     let real = crate::platform::canonical(&dest).unwrap_or(dest);
     let _ending = crate::pty::hold(ptys, &real);
-    let stopped = |e: CodeError| EndError { code: e.code, detail: e.detail, stopped: true };
+    let stopped = |e: CodeError, archived: Vec<String>| EndError { code: e.code, detail: e.detail, stopped: true, archived };
     if !crate::pty::stop_under(ptys, &real) {
-        return Err(stopped(code_err("running", real.display())));
+        return Err(stopped(code_err("running", real.display()), Vec::new()));
     }
-    finish(home, project, group).map_err(stopped)
+    let mut archived = Vec::new();
+    finish(home, project, group, archive, &mut archived).map_err(|e| stopped(e, archived))
 }
 
-fn finish(home: &Path, project: &str, group: &str) -> Result<Ended, CodeError> {
+// archived: 이 작업그룹에서 보관한 폴더 (기록에 적힌 앞의 것과 이번 것). 실패해도 부른 쪽이 알린다
+fn finish(home: &Path, project: &str, group: &str, archive: bool, archived: &mut Vec<String>) -> Result<Ended, CodeError> {
     let (base, name, root) = locate(home, project, group)?;
+    archived.extend(read_archived(&base, &name));
     let dest = base.join(&name);
     let (made, recorded) = members(&base, &name, &root)?;
-    let now = status_of(&dest, &root, &made, recorded)?;
-    if let Some((code, detail)) = now.blocked() {
+    let mut now = status_of(&dest, &root, &made, recorded)?;
+    if let Some((code, detail)) = now.blocked_unless(archive) {
         return Err(code_err(code, detail));
+    }
+    // 보관하고 끝내기: 변경이 있는 저장소를 모두 보관하고 확인한 뒤에만 버린다. 하나라도 실패하면 아무것도 버리지 않는다
+    if archive && now.repos.iter().any(|r| r.changes > 0) {
+        let out = archive_dir(home, &root, &name).map_err(|e| code_err("archive", e))?;
+        let dirty: Vec<(&Made, &RepoStatus)> = made.iter().zip(&now.repos).filter(|(_, s)| s.changes > 0).collect();
+        for (m, s) in &dirty {
+            let sub = if s.label.is_empty() { root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "repo".into()) } else { s.label.clone() };
+            archive_repo(&m.worktree, &out.join(sub)).map_err(|e| code_err("archive", format!("{}: {e}", s.label)))?;
+        }
+        // 버리기 전에 보관한 곳을 알리고 적는다: 버린 뒤 실패해도 (잠긴 worktree 등) 경로를 잃지 않는다 (리뷰 R2). 적지 못하면
+        // 버리지 않는다. 만든 기록이 없는 옛 그룹도 따로 된 파일에 적는다 (리뷰 R2 재리뷰)
+        archived.push(out.to_string_lossy().into_owned());
+        write_archived(&base, &name, archived)?;
+        for (m, s) in &dirty {
+            let discard = git(&m.worktree, &["reset", "--hard", "--quiet"]).and_then(|_| git(&m.worktree, &["clean", "-fd", "--quiet"]));
+            discard.map_err(|e| code_err("git", format!("{}: {e}", s.label)))?;
+        }
+        // 버린 뒤 다시 확인한다 (버리지 못한 것이 있으면 끝내지 않는다. 보관한 것은 남는다)
+        now = status_of(&dest, &root, &made, recorded)?;
+        if let Some((code, detail)) = now.blocked() {
+            return Err(code_err(code, detail));
+        }
     }
     // 원본 폴더가 없으면 주 checkout에서 (source_dir. 점검과 같은 폴더)
     let sources: Vec<PathBuf> = made.iter().map(source_dir).collect();
@@ -765,9 +839,182 @@ fn finish(home: &Path, project: &str, group: &str) -> Result<Ended, CodeError> {
         }
         std::fs::remove_dir(&dest).map_err(|e| code_err("leftover", format!("{}: {e}", dest.display())))?;
     }
+    // 끝내기 창에서 만든 브랜치는 지우지 않고 알린다 (아직 있는 것만)
+    for k in read_record(&base, &name).map(|r| r.keeps).unwrap_or_default() {
+        if git(&k.repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{}", k.branch)]).is_ok() {
+            kept.push(Kept { label: k.label, branch: k.branch, reason: "keep" });
+        }
+    }
     let _ = std::fs::remove_file(record_path(&base, &name));
+    let _ = std::fs::remove_file(archived_path(&base, &name));
     let _ = std::fs::remove_file(base.join(format!(".ddak-state-{name}.json")));
-    Ok(Ended { kept })
+    Ok(Ended { kept, archived: archived.clone() })
+}
+
+// 보관 폴더 이름에 쓰는 지금 시각 (UTC, YYYYMMDD-HHMMSS). 날짜 계산은 Howard Hinnant의 civil_from_days
+fn utc_stamp() -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
+    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}{m:02}{d:02}-{:02}{:02}{:02}", rest / 3_600, rest % 3_600 / 60, rest % 60)
+}
+
+// 보관 폴더: ~/.ddak/archive/<프로젝트 폴더 이름>/<그룹>-<시각>/ (사용자 결정 2026-12-19: 자동으로 지우지 않는다). 같은 이름이
+// 있으면 -2, -3을 붙인다 (만들기로 확인: create_dir는 있으면 실패)
+fn archive_dir(home: &Path, root: &Path, name: &str) -> Result<PathBuf, String> {
+    let project = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "project".into());
+    let parent = home.join("archive").join(project);
+    std::fs::create_dir_all(&parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    let stem = format!("{name}-{}", utc_stamp());
+    for k in 1..100 {
+        let dir = parent.join(if k == 1 { stem.clone() } else { format!("{stem}-{k}") });
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
+        }
+    }
+    Err(format!("{}: no free name", parent.display()))
+}
+
+// 임시 인덱스(GIT_INDEX_FILE)로 git을 돌린다 (보관 확인이 실제 인덱스를 건드리지 않게)
+fn git_index(dir: &Path, index: &Path, args: &[&str]) -> Result<String, String> {
+    let out = git_command().arg("-C").arg(dir).args(args).env("GIT_INDEX_FILE", index).env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+// 패치를 만드는 diff: 사용자 설정(외부 diff·textconv·접두사 없음·색)이 패치 모양을 바꾸지 않게 고정한다
+const PATCH_DIFF: [&str; 7] = ["diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/"];
+
+// 저장소 하나의 커밋 안 한 변경을 out에 보관하고 내용을 확인한다 (docs/group-cleanup-plan.md 2단계). HEAD·인덱스·작업 파일을
+// 나눠 둔다 (계획 리뷰 R2): head, staged.patch(HEAD → 인덱스), unstaged.patch(인덱스 → 작업 파일), untracked.tar(추적 안 하는
+// 파일, 무시된 파일 제외), README.txt. 빈 것은 만들지 않는다 (계획 리뷰 R6: git apply는 빈 입력에 실패한다).
+// 확인: 임시 인덱스에 HEAD + staged를 적용한 tree = 지금 인덱스 tree, 거기에 unstaged를 더한 tree = 지금 작업 파일의 tree
+// (실제 인덱스를 복사한 임시 인덱스에 add -u), tar 목록 = 추적 안 하는 파일 목록. 하나라도 다르면 오류 (버리지 않는다)
+fn archive_repo(wt: &Path, out: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let write = |file: &str, bytes: &[u8]| std::fs::write(out.join(file), bytes).map_err(|e| format!("{file}: {e}"));
+    let head = git(wt, &["rev-parse", "HEAD"])?;
+    write("head", format!("{head}\n").as_bytes())?;
+    let staged = git_bytes(wt, &[&PATCH_DIFF[..], &["--cached"]].concat())?;
+    let unstaged = git_bytes(wt, &PATCH_DIFF)?;
+    let untracked = git_bytes(wt, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    let mut steps = vec![format!("git checkout --detach {head}   (or any branch at that commit)")];
+    if !staged.is_empty() {
+        write("staged.patch", &staged)?;
+        steps.push("git apply --index staged.patch".into());
+    }
+    if !unstaged.is_empty() {
+        write("unstaged.patch", &unstaged)?;
+        steps.push("git apply unstaged.patch".into());
+    }
+    if !untracked.is_empty() {
+        // 목록은 파일로 넘긴다: 표준 입력으로 쓰는 동안 tar의 오류 출력이 파이프를 채우면 서로 기다려 멈췄다 (리뷰 R3).
+        // output()은 표준 출력·오류를 함께 읽는다
+        let list = out.join(".untracked-list");
+        std::fs::write(&list, &untracked).map_err(|e| format!("untracked list: {e}"))?;
+        let done = crate::platform::background("tar")
+            .current_dir(wt)
+            .arg("-cf")
+            .arg(out.join("untracked.tar"))
+            .arg("--null")
+            .arg("-T")
+            .arg(&list)
+            .stdin(Stdio::null())
+            .output();
+        let _ = std::fs::remove_file(&list);
+        let done = done.map_err(|e| format!("tar: {e}"))?;
+        if !done.status.success() {
+            let err = String::from_utf8_lossy(&done.stderr);
+            // 오류가 많으면 앞부분만
+            return Err(format!("tar: {}", err.trim().chars().take(2000).collect::<String>()));
+        }
+        steps.push("tar -xf untracked.tar".into());
+    }
+    let readme = format!(
+        "Uncommitted changes saved by ddak before ending the work group.\nTo restore, in a checkout of the same repository run (in order, with paths to these files):\n\n{}\n",
+        steps.iter().map(|s| format!("  {s}")).collect::<Vec<_>>().join("\n")
+    );
+    write("README.txt", readme.as_bytes())?;
+
+    // 확인: 임시 인덱스 두 개 (보관 폴더 안에 두고 끝나면 지운다)
+    let tmp = out.join(".verify-index");
+    let tmp_wt = out.join(".verify-index-worktree");
+    let check = || -> Result<(), String> {
+        let index_tree = git(wt, &["write-tree"])?;
+        git_index(wt, &tmp, &["read-tree", "HEAD"])?;
+        if !staged.is_empty() {
+            git_index(wt, &tmp, &["apply", "--cached", &out.join("staged.patch").to_string_lossy()])?;
+        }
+        if git_index(wt, &tmp, &["write-tree"])? != index_tree {
+            return Err("staged.patch does not reproduce the index".into());
+        }
+        let real_index = git(wt, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
+        std::fs::copy(&real_index, &tmp_wt).map_err(|e| format!("index: {e}"))?;
+        git_index(wt, &tmp_wt, &["add", "-u"])?;
+        let worktree_tree = git_index(wt, &tmp_wt, &["write-tree"])?;
+        if !unstaged.is_empty() {
+            git_index(wt, &tmp, &["apply", "--cached", &out.join("unstaged.patch").to_string_lossy()])?;
+        }
+        if git_index(wt, &tmp, &["write-tree"])? != worktree_tree {
+            return Err("unstaged.patch does not reproduce the working files".into());
+        }
+        if !untracked.is_empty() {
+            let listed = crate::platform::background("tar").arg("-tf").arg(out.join("untracked.tar")).stdin(Stdio::null()).output().map_err(|e| format!("tar: {e}"))?;
+            let mut got: Vec<String> = String::from_utf8_lossy(&listed.stdout).lines().map(str::to_string).collect();
+            let mut want: Vec<String> = untracked.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect();
+            got.sort();
+            want.sort();
+            if !listed.status.success() || got != want {
+                return Err("untracked.tar does not list the untracked files".into());
+            }
+        }
+        Ok(())
+    };
+    let result = check();
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(&tmp_wt);
+    result
+}
+
+// 끝내기 창의 "브랜치 만들기" (docs/group-cleanup-plan.md 2단계): 그 저장소 worktree의 HEAD에 ddak-keep/<그룹>-<시각> 브랜치를
+// 없을 때만 만든다 (update-ref의 빈 기대값). 어느 브랜치에도 없는 커밋이 브랜치에 들어가 끝낼 수 있게 된다. 만들기만 하므로
+// 잠그지 않는다. 기록이 있으면 적어 끝낼 때 남긴 목록에 보인다
+fn keep_branch(home: &Path, project: &str, group: &str, label: &str) -> Result<String, CodeError> {
+    let (base, name, root) = locate(home, project, group)?;
+    let dest = base.join(&name);
+    let (made, _) = members(&base, &name, &root)?;
+    let m = made
+        .iter()
+        .find(|m| m.worktree.strip_prefix(&dest).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default() == label)
+        .ok_or_else(|| code_err("io", format!("{label}: not in the work group")))?;
+    let fail = |e: String| code_err("git", format!("{label}: {e}"));
+    let head = git(&m.worktree, &["rev-parse", "--verify", "HEAD^{commit}"]).map_err(fail)?;
+    let repo = source_dir(m);
+    let stem = format!("ddak-keep/{name}-{}", utc_stamp());
+    for k in 1..100 {
+        let branch = if k == 1 { stem.clone() } else { format!("{stem}-{k}") };
+        if git(&repo, &["update-ref", "-m", "ddak: keep", &format!("refs/heads/{branch}"), &head, ""]).is_ok() {
+            if let Some(mut record) = read_record(&base, &name) {
+                record.keeps.push(KeepRec { label: label.to_string(), repo: repo.clone(), branch: branch.clone() });
+                let _ = write_record(&record_path(&base, &name), &record);
+            }
+            return Ok(branch);
+        }
+    }
+    Err(fail("no free branch name".into()))
 }
 
 // 사이드바 작업그룹 목록의 브랜치 (docs/orchestration-plan.md 4단계): 그 폴더가 저장소면 그 저장소, 아니면 바로 아래 첫 저장소
@@ -793,11 +1040,18 @@ pub async fn group_status(project: String, group: String) -> Result<GroupStatus,
 }
 
 #[tauri::command]
-pub async fn group_end(app: AppHandle, project: String, group: String) -> Result<Ended, EndError> {
+pub async fn group_end(app: AppHandle, project: String, group: String, archive: Option<bool>) -> Result<Ended, EndError> {
     let home = ddak_home()?;
-    tauri::async_runtime::spawn_blocking(move || end(&home, &project, &group, &app.state::<Ptys>()))
+    let archive = archive.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || end(&home, &project, &group, &app.state::<Ptys>(), archive))
         .await
         .map_err(|e| EndError::from(code_err("io", e)))?
+}
+
+#[tauri::command]
+pub async fn group_keep_branch(project: String, group: String, label: String) -> Result<String, CodeError> {
+    let home = ddak_home()?;
+    tauri::async_runtime::spawn_blocking(move || keep_branch(&home, &project, &group, &label)).await.map_err(|e| code_err("io", e))?
 }
 
 // git 명령이 몇 초 걸릴 수 있어 별도 스레드에서 돈다.
@@ -966,11 +1220,11 @@ mod tests {
         let g2 = create(&home, &p, "g", all, &[]).unwrap();
         assert_eq!((g1.name.as_str(), g2.name.as_str()), ("g-1", "g-2"));
         // 2만 끝내면 2
-        end(&home, &p, &g2.path, &Ptys::default()).unwrap();
+        end(&home, &p, &g2.path, &Ptys::default(), false).unwrap();
         let busy1 = |d: &Path| d.ends_with("g-1");
         assert_eq!(create(&home, &p, "g", &busy1, &[]).unwrap().name, "g-2", "1이 쓰는 중이면 2");
         // 1은 끝내고 2는 탭만 닫아 남김: 새것은 1 (남은 2보다 작은 번호)
-        end(&home, &p, &g1.path, &Ptys::default()).unwrap();
+        end(&home, &p, &g1.path, &Ptys::default(), false).unwrap();
         assert_eq!(create(&home, &p, "g", none, &[]).unwrap().name, "g-1", "끝낸 1을 새로 만듦");
         // 1이 쓰는 중이면 남은 2를 다시 씀, 둘 다 쓰는 중이면 3
         assert_eq!(create(&home, &p, "g", &busy1, &[]).unwrap().name, "g-2", "남은 2를 다시 씀");
@@ -1040,12 +1294,12 @@ mod tests {
         // 커밋 안 한 파일 → 끝내지 않음
         std::fs::write(dest.join("a/new.txt"), "x").unwrap();
         assert_eq!(status(&home, &p, &g.path).unwrap().repos[0].changes, 1);
-        assert_eq!(end(&home, &p, &g.path, &Ptys::default()).unwrap_err().code, "dirty");
+        assert_eq!(end(&home, &p, &g.path, &Ptys::default(), false).unwrap_err().code, "dirty");
         assert!(dest.join("a/.git").exists());
         // 커밋 → 병합 안 됨 → 그 브랜치는 남기고 나머지는 지움
         sh(&dest.join("a"), COMMIT);
         assert_eq!(status(&home, &p, &g.path).unwrap().repos[0].unmerged, 1);
-        let ended = end(&home, &p, &g.path, &Ptys::default()).unwrap();
+        let ended = end(&home, &p, &g.path, &Ptys::default(), false).unwrap();
         assert_eq!(ended.kept, vec![Kept { label: "a".into(), branch: "ddak/g-1".into(), reason: "unmerged" }]);
         assert!(branch("a", "ddak/g-1") && !branch("b", "ddak/g-1"));
         assert!(!dest.exists() && !record_path(dest.parent().unwrap(), "g-1").exists());
@@ -1055,11 +1309,11 @@ mod tests {
         // worktree에서 브랜치를 바꿨으면: 우리 브랜치(병합됨)만 지우고 사용자 브랜치는 둔다
         let g2 = create(&home, &p, "g", &|_| true, &[]).unwrap();
         sh(&PathBuf::from(&g2.path).join("b"), "git checkout -q -b mine");
-        end(&home, &p, &g2.path, &Ptys::default()).unwrap();
+        end(&home, &p, &g2.path, &Ptys::default(), false).unwrap();
         assert!(branch("b", "mine") && !branch("b", &format!("ddak/{}", g2.name)));
 
         // 이 프로젝트의 작업그룹이 아니면 거부
-        assert!(end(&home, &p, &tmp.join("proj").to_string_lossy(), &Ptys::default()).is_err());
+        assert!(end(&home, &p, &tmp.join("proj").to_string_lossy(), &Ptys::default(), false).is_err());
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 
@@ -1075,7 +1329,7 @@ mod tests {
         std::fs::create_dir_all(dest.join("drafts")).unwrap();
         std::fs::write(dest.join(".DS_Store"), "").unwrap(); // Finder가 만드는 것은 괜찮다
         assert_eq!(status(&home, &p, &g.path).unwrap().unknown, ["drafts", "todo.md"]);
-        assert_eq!(end(&home, &p, &g.path, &Ptys::default()).unwrap_err().code, "unknown");
+        assert_eq!(end(&home, &p, &g.path, &Ptys::default(), false).unwrap_err().code, "unknown");
         assert!(dest.join("todo.md").exists() && dest.join("a/.git").exists() && dest.join("b/.git").exists());
         std::fs::remove_file(dest.join("todo.md")).unwrap();
         std::fs::remove_dir(dest.join("drafts")).unwrap();
@@ -1084,11 +1338,11 @@ mod tests {
         std::fs::write(dest.join("b/work.txt"), "keep").unwrap();
         std::fs::rename(dest.join("b/.git"), tmp.join("b.git")).unwrap();
         assert!(status(&home, &p, &g.path).unwrap().repos[1].incomplete);
-        assert_eq!(end(&home, &p, &g.path, &Ptys::default()).unwrap_err().code, "incomplete");
+        assert_eq!(end(&home, &p, &g.path, &Ptys::default(), false).unwrap_err().code, "incomplete");
         assert!(dest.join("b/work.txt").exists() && dest.join("a/.git").exists());
         std::fs::rename(tmp.join("b.git"), dest.join("b/.git")).unwrap();
         std::fs::remove_file(dest.join("b/work.txt")).unwrap();
-        end(&home, &p, &g.path, &Ptys::default()).unwrap();
+        end(&home, &p, &g.path, &Ptys::default(), false).unwrap();
         assert!(!dest.exists());
 
         // 기록 없는 작업그룹(이전 버전)에서 b를 프로젝트에서 뺐으면, b의 worktree는 모르는 항목
@@ -1100,7 +1354,7 @@ mod tests {
         std::fs::rename(proj.join("b"), tmp.join("b-elsewhere")).unwrap();
         let st = status(&home, &p, &g2.path).unwrap();
         assert!(!st.recorded && st.unknown.contains(&"b".to_string()), "{st:?}");
-        assert_eq!(end(&home, &p, &g2.path, &Ptys::default()).unwrap_err().code, "unknown");
+        assert_eq!(end(&home, &p, &g2.path, &Ptys::default(), false).unwrap_err().code, "unknown");
         assert!(dest2.join("b/uncommitted.txt").exists());
         std::fs::remove_dir_all(&tmp).unwrap();
     }
@@ -1116,10 +1370,10 @@ mod tests {
         sh(&a, COMMIT);
         let st = status(&home, &p, &g.path).unwrap();
         assert_eq!((st.repos[0].unsaved, st.repos[0].unmerged), (1, 0), "{st:?}");
-        assert_eq!(end(&home, &p, &g.path, &Ptys::default()).unwrap_err().code, "unsaved");
+        assert_eq!(end(&home, &p, &g.path, &Ptys::default(), false).unwrap_err().code, "unsaved");
         sh(&a, "git branch saved");
         assert_eq!(status(&home, &p, &g.path).unwrap().repos[0].unsaved, 0);
-        end(&home, &p, &g.path, &Ptys::default()).unwrap();
+        end(&home, &p, &g.path, &Ptys::default(), false).unwrap();
         assert!(git(&proj.join("a"), &["rev-parse", "--verify", "--quiet", "refs/heads/saved"]).is_ok());
         std::fs::remove_dir_all(&tmp).unwrap();
     }
@@ -1132,7 +1386,7 @@ mod tests {
         let g = create(&home, &p, "g", &|_| true, &[]).unwrap();
         sh(&PathBuf::from(&g.path).join("a"), "git checkout -q -b mine");
         sh(&proj.join("a"), "git checkout -q ddak/g-1");
-        let ended = end(&home, &p, &g.path, &Ptys::default()).unwrap();
+        let ended = end(&home, &p, &g.path, &Ptys::default(), false).unwrap();
         assert_eq!(ended.kept, vec![Kept { label: "a".into(), branch: "ddak/g-1".into(), reason: "inUse" }]);
         assert_eq!(git(&proj.join("a"), &["branch", "--show-current"]).unwrap(), "ddak/g-1");
         assert!(git(&proj.join("a"), &["rev-parse", "HEAD"]).is_ok());
@@ -1155,7 +1409,7 @@ mod tests {
         let st = status(&home, &p, &g.path).unwrap();
         assert!(st.repos[0].error.is_some() && st.repos[1].error.is_none() && st.repos[1].changes == 1, "{st:?}");
         assert_eq!(st.blocked().unwrap().0, "git");
-        assert_eq!(end(&home, &p, &g.path, &Ptys::default()).unwrap_err().code, "git");
+        assert_eq!(end(&home, &p, &g.path, &Ptys::default(), false).unwrap_err().code, "git");
         assert!(a.join("f.txt").exists(), "worktree를 지움");
         std::fs::remove_dir_all(&tmp).unwrap();
     }
@@ -1234,11 +1488,187 @@ mod tests {
         sh(&server, "git worktree remove ../proj/web");
         let st = status(&home, &p, &g.path).unwrap();
         assert!(st.repos.iter().all(|r| r.error.is_none()) && st.blocked().is_none(), "{st:?}");
-        let ended = end(&home, &p, &g.path, &Ptys::default()).unwrap();
+        let ended = end(&home, &p, &g.path, &Ptys::default(), false).unwrap();
         assert!(ended.kept.is_empty(), "{:?}", ended.kept);
         assert!(!dest.exists());
         assert!(git(&server, &["branch", "--list", "ddak/*"]).unwrap().is_empty(), "브랜치가 남음");
         assert!(!git(&server, &["worktree", "list"]).unwrap().contains("dev-1"));
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    // 보관하고 끝내기 (docs/group-cleanup-plan.md 2단계): 변경 모양마다 보관한 뒤 버리고 끝내며, 보관 폴더의 README 순서로 같은
+    // 커밋의 새 checkout에 되살리면 인덱스·작업 파일·추적 안 하는 파일이 원래와 같다. 빈 패치·tar는 만들지 않는다 (계획 리뷰 R6)
+    #[test]
+    #[cfg(unix)]
+    fn archive_and_end_restores_each_case() {
+        let tmp = std::env::temp_dir().join(format!("ddak-wt-archive-{}", std::process::id()));
+        // (이름, 변경을 만드는 명령, 보관 폴더에 있어야 할 파일)
+        let cases: [(&str, &str, &[&str]); 6] = [
+            ("untracked", "echo u > u.txt && mkdir -p d && echo v > d/v.txt", &["untracked.tar"]),
+            ("staged", "echo B > f && git add f", &["staged.patch"]),
+            ("unstaged", "echo B > f", &["unstaged.patch"]),
+            ("all", "echo B > f && git add f && echo C > f && echo G > g && echo u > u.txt", &["staged.patch", "unstaged.patch", "untracked.tar"]),
+            ("staged-new-deleted", "echo n > n.txt && git add n.txt && rm n.txt", &["staged.patch", "unstaged.patch"]),
+            ("index-only", "echo B > f && git add f && echo A > f", &["staged.patch", "unstaged.patch"]),
+        ];
+        for (case, change, files) in cases {
+            let _ = std::fs::remove_dir_all(&tmp);
+            let proj = tmp.join("proj");
+            let a = proj.join("a");
+            std::fs::create_dir_all(&a).unwrap();
+            sh(&a, "git init -q && echo A > f && echo g > g && echo 'ign*' > .gitignore");
+            sh(&a, COMMIT);
+            let home = tmp.join("home");
+            let p = proj.to_string_lossy().into_owned();
+            let g = create(&home, &p, "g", &|_| true, &[]).unwrap();
+            let wt = PathBuf::from(&g.path).join("a");
+            sh(&wt, change);
+            std::fs::write(wt.join("ignored.log"), "x").unwrap(); // 무시된 파일은 보관하지 않고, 남아 있어도 끝낸다
+            // 원래 상태: 인덱스 tree, 작업 파일 tree, 추적 안 하는 파일
+            let state = |dir: &Path| {
+                let index = git(dir, &["write-tree"]).unwrap();
+                let tmp_index = tmp.join(format!("state-index-{}", dir.file_name().unwrap().to_string_lossy()));
+                std::fs::copy(git(dir, &["rev-parse", "--path-format=absolute", "--git-path", "index"]).unwrap(), &tmp_index).unwrap();
+                git_index(dir, &tmp_index, &["add", "-u"]).unwrap();
+                let work = git_index(dir, &tmp_index, &["write-tree"]).unwrap();
+                let mut untracked: Vec<(String, String)> = git(dir, &["ls-files", "--others", "--exclude-standard"])
+                    .unwrap()
+                    .lines()
+                    .map(|f| (f.to_string(), std::fs::read_to_string(dir.join(f)).unwrap()))
+                    .collect();
+                untracked.sort();
+                (index, work, untracked)
+            };
+            let before = state(&wt);
+            let head = git(&wt, &["rev-parse", "HEAD"]).unwrap();
+            assert_eq!(status(&home, &p, &g.path).unwrap().blocked().unwrap().0, "dirty", "{case}");
+            let ended = end(&home, &p, &g.path, &Ptys::default(), true).unwrap();
+            assert!(!PathBuf::from(&g.path).exists(), "{case}: 끝내지 않음");
+            assert_eq!(ended.archived.len(), 1, "{case}");
+            let out = PathBuf::from(&ended.archived[0]).join("a");
+            let mut got: Vec<String> = std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            got.sort();
+            let mut want: Vec<String> = files.iter().map(|f| f.to_string()).chain(["README.txt".into(), "head".into()]).collect();
+            want.sort();
+            assert_eq!(got, want, "{case}");
+            // README 순서로 되살린다 (첫 단계는 그 커밋의 checkout: 새 worktree로)
+            let restore = tmp.join("restore");
+            sh(&a, &format!("git worktree add -q --detach '{}' {head}", restore.display()));
+            let readme = std::fs::read_to_string(out.join("README.txt")).unwrap();
+            for step in readme.lines().filter_map(|l| l.strip_prefix("  ")).skip(1) {
+                let file = |w: &str| if ["staged.patch", "unstaged.patch", "untracked.tar"].contains(&w) { format!("'{}'", out.join(w).display()) } else { w.to_string() };
+                let cmd = step.split(' ').map(file).collect::<Vec<_>>().join(" ");
+                sh(&restore, &cmd);
+            }
+            assert_eq!(state(&restore), before, "{case}: 되살린 상태가 다름");
+            sh(&a, &format!("git worktree remove --force '{}'", restore.display()));
+        }
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    // 보관을 확인하지 못하면 아무것도 버리지 않고 끝내지 않는다: 이름에 줄바꿈이 든 추적 안 하는 파일은 tar 목록과 맞지 않는다
+    #[test]
+    #[cfg(unix)]
+    fn archive_failure_discards_nothing() {
+        let tmp = std::env::temp_dir().join(format!("ddak-wt-archfail-{}", std::process::id()));
+        let (_proj, home, p) = end_project(&tmp);
+        let g = create(&home, &p, "g", &|_| true, &[]).unwrap();
+        let a = PathBuf::from(&g.path).join("a");
+        std::fs::write(a.join("we\nird"), "keep").unwrap();
+        std::fs::write(a.join("plain"), "keep").unwrap();
+        let err = end(&home, &p, &g.path, &Ptys::default(), true).unwrap_err();
+        assert_eq!(err.code, "archive", "{err:?}");
+        assert!(a.join("we\nird").exists() && a.join("plain").exists(), "버림");
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    // 보관하고 버린 뒤 끝내기가 실패해도 (잠긴 worktree라 remove가 거부) 보관한 폴더를 오류와 함께 알리고, 다시 끝낼 때(이미
+    // 깨끗해 새로 보관하지 않음)도 기록의 그 폴더를 알린다 (리뷰 R2)
+    #[test]
+    fn archive_path_survives_a_failed_end() {
+        let tmp = std::env::temp_dir().join(format!("ddak-wt-archlock-{}", std::process::id()));
+        let (proj, home, p) = end_project(&tmp);
+        let g = create(&home, &p, "g", &|_| true, &[]).unwrap();
+        let a = PathBuf::from(&g.path).join("a");
+        std::fs::write(a.join("new.txt"), "keep").unwrap();
+        sh(&proj.join("a"), &format!("git worktree lock '{}'", a.display()));
+        let err = end(&home, &p, &g.path, &Ptys::default(), true).unwrap_err();
+        assert_eq!((err.code, err.stopped, err.archived.len()), ("git", true, 1), "{err:?}");
+        let out = PathBuf::from(&err.archived[0]);
+        assert!(out.join("a/untracked.tar").is_file() && !a.join("new.txt").exists(), "보관하고 버린 뒤 멈춰야 함");
+        sh(&proj.join("a"), &format!("git worktree unlock '{}'", a.display()));
+        let ended = end(&home, &p, &g.path, &Ptys::default(), true).unwrap();
+        assert_eq!(ended.archived, err.archived, "다시 끝낼 때도 앞서 보관한 곳을 알림");
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    // 만든 기록이 없는 옛 그룹도 보관한 곳을 잃지 않는다 (리뷰 R2 재리뷰): 보관 목록은 만든 기록과 따로 적어, 기록 없음 →
+    // 브랜치는 모두 남김(noRecord) 보호도 그대로다
+    #[test]
+    fn archive_path_survives_a_failed_end_without_record() {
+        let tmp = std::env::temp_dir().join(format!("ddak-wt-archnorec-{}", std::process::id()));
+        let (proj, home, p) = end_project(&tmp);
+        let g = create(&home, &p, "g", &|_| true, &[]).unwrap();
+        let dest = PathBuf::from(&g.path);
+        let record = record_path(dest.parent().unwrap(), &g.name);
+        std::fs::remove_file(&record).unwrap();
+        let a = dest.join("a");
+        std::fs::write(a.join("new.txt"), "keep").unwrap();
+        sh(&proj.join("a"), &format!("git worktree lock '{}'", a.display()));
+        let err = end(&home, &p, &g.path, &Ptys::default(), true).unwrap_err();
+        assert_eq!((err.code, err.archived.len()), ("git", 1), "{err:?}");
+        assert!(!record.exists(), "만든 기록을 새로 만들면 noRecord 보호가 바뀐다");
+        sh(&proj.join("a"), &format!("git worktree unlock '{}'", a.display()));
+        let ended = end(&home, &p, &g.path, &Ptys::default(), true).unwrap();
+        assert_eq!(ended.archived, err.archived, "다시 끝낼 때도 앞서 보관한 곳을 알림");
+        let reasons: Vec<&str> = ended.kept.iter().map(|k| k.reason).collect();
+        assert_eq!(reasons, ["noRecord", "noRecord"], "{:?}", ended.kept);
+        assert!(!archived_path(dest.parent().unwrap(), &g.name).exists(), "끝내면 보관 목록 파일도 지움");
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    // tar가 오류를 많이 내도 (읽을 수 없는 추적 안 하는 파일 수천 개) 멈추지 않고 보관 오류로 돌아오며 아무것도 버리지 않는다
+    // (리뷰 R3: 목록을 표준 입력으로 쓰는 동안 오류 출력 파이프가 차서 서로 기다렸다)
+    #[test]
+    #[cfg(unix)]
+    fn archive_tar_errors_do_not_hang() {
+        let tmp = std::env::temp_dir().join(format!("ddak-wt-tarerr-{}", std::process::id()));
+        let (_proj, home, p) = end_project(&tmp);
+        let g = create(&home, &p, "g", &|_| true, &[]).unwrap();
+        let a = PathBuf::from(&g.path).join("a");
+        let locked = a.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        for i in 0..3000 {
+            std::fs::write(locked.join(format!("file-with-a-fairly-long-name-to-fill-the-error-pipe-{i:05}.txt")), "x").unwrap();
+        }
+        sh(&locked, "chmod 000 *");
+        let started = std::time::Instant::now();
+        let err = end(&home, &p, &g.path, &Ptys::default(), true).unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_secs(60), "{:?}", started.elapsed());
+        assert_eq!(err.code, "archive", "{}", err.detail.chars().take(200).collect::<String>());
+        assert!(locked.join("file-with-a-fairly-long-name-to-fill-the-error-pipe-00000.txt").exists(), "버림");
+        sh(&locked, "chmod 644 *");
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    // 끝내기 창의 "브랜치 만들기": 어느 브랜치에도 없는 커밋에 ddak-keep 브랜치를 만들면 끝낼 수 있고, 그 브랜치는 남고 알린다.
+    // 보관하고 끝내기도 커밋 안 한 변경 말고 막는 것(브랜치에 없는 커밋)이 있으면 하지 않는다
+    #[test]
+    fn keep_branch_lets_the_group_end() {
+        let tmp = std::env::temp_dir().join(format!("ddak-wt-keep-{}", std::process::id()));
+        let (proj, home, p) = end_project(&tmp);
+        let g = create(&home, &p, "g", &|_| true, &[]).unwrap();
+        let a = PathBuf::from(&g.path).join("a");
+        sh(&a, "git checkout -q --detach && echo x > f.txt");
+        sh(&a, COMMIT);
+        assert_eq!(end(&home, &p, &g.path, &Ptys::default(), true).unwrap_err().code, "unsaved");
+        let branch = keep_branch(&home, &p, &g.path, "a").unwrap();
+        assert!(branch.starts_with("ddak-keep/g-1-"), "{branch}");
+        assert_eq!(status(&home, &p, &g.path).unwrap().repos[0].unsaved, 0);
+        let ended = end(&home, &p, &g.path, &Ptys::default(), false).unwrap();
+        assert!(ended.kept.contains(&Kept { label: "a".into(), branch: branch.clone(), reason: "keep" }), "{:?}", ended.kept);
+        assert!(git(&proj.join("a"), &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok());
+        assert!(ended.archived.is_empty());
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 
@@ -1268,7 +1698,7 @@ mod tests {
         .unwrap();
         sh(&tmp, "chmod +x git-wrapper.sh");
         TEST_GIT.with(|g| *g.borrow_mut() = Some(wrapper.clone()));
-        let ended = end(&home, &p, &g.path, &Ptys::default());
+        let ended = end(&home, &p, &g.path, &Ptys::default(), false);
         TEST_GIT.with(|g| *g.borrow_mut() = None);
         assert!(mark.exists(), "래퍼가 끼어들지 않음");
         assert_eq!(ended.unwrap().kept, vec![Kept { label: "a".into(), branch: "ddak/g-1".into(), reason: "changed" }]);
@@ -1289,7 +1719,7 @@ mod tests {
         // 커밋 하나를 다시 적용한 뒤 exec가 실패해서 rebase가 멈춘다 (HEAD는 detached, 같은 커밋)
         let _ = Command::new("git").arg("-C").arg(&repo).args(["rebase", "-q", "--exec", "false", "HEAD~1"]).output();
         assert!(git(&repo, &["branch", "--show-current"]).unwrap().is_empty(), "rebase가 멈추지 않음");
-        let ended = end(&home, &p, &g.path, &Ptys::default()).unwrap();
+        let ended = end(&home, &p, &g.path, &Ptys::default(), false).unwrap();
         assert_eq!(ended.kept, vec![Kept { label: "a".into(), branch: "ddak/g-1".into(), reason: "inUse" }]);
         std::fs::remove_dir_all(&tmp).unwrap();
     }
@@ -1307,7 +1737,7 @@ mod tests {
         sh(&repo, &format!("git worktree add -q '{}' ddak/g-1", tmp.join("other").display()));
         let head = repo.join(".git/worktrees/other/HEAD");
         sh(&tmp, &format!("chmod 000 '{}'", head.display()));
-        let ended = end(&home, &p, &g.path, &Ptys::default());
+        let ended = end(&home, &p, &g.path, &Ptys::default(), false);
         sh(&tmp, &format!("chmod 644 '{}'", head.display()));
         assert_eq!(ended.unwrap().kept, vec![Kept { label: "a".into(), branch: "ddak/g-1".into(), reason: "unchecked" }]);
         assert_eq!(git(&tmp.join("other"), &["branch", "--show-current"]).unwrap(), "ddak/g-1");
@@ -1390,7 +1820,7 @@ mod tests {
         sh(&main, "git worktree remove ../proj/web");
         let st = status(&home, &p, &g.path).unwrap();
         assert!(st.repos.iter().all(|r| r.error.is_none()), "{st:?}");
-        assert!(end(&home, &p, &g.path, &Ptys::default()).unwrap().kept.is_empty());
+        assert!(end(&home, &p, &g.path, &Ptys::default(), false).unwrap().kept.is_empty());
         assert!(git(&main, &["branch", "--list", "ddak/*"]).unwrap().is_empty(), "브랜치가 남음");
         std::fs::remove_dir_all(&tmp).unwrap();
     }

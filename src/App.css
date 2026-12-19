@@ -1327,6 +1327,16 @@ button.secondary {
 .end-state.error {
   color: var(--error);
 }
+/* 브랜치 만들기 (브랜치에 없는 커밋이 있는 줄) */
+.end-row button {
+  flex: none;
+  padding: 1px 8px;
+  font-size: 12px;
+}
+/* 보관한 폴더 경로는 길어서 아무 곳에서나 줄을 바꾼다 */
+.end-group-dialog [data-archived] {
+  overflow-wrap: anywhere;
+}
 
 /* 세션 추가: 작업그룹 설정의 세션 목록 */
 .session-choices {
