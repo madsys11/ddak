@@ -454,24 +454,47 @@ pub async fn codex_model_of(id: String) -> Model {
 }
 
 // claude 대화의 모델 (복원한 claude 창을 띄우기 전에). 기록이 있는지도 알린다 (기록이 있는 id로 --session-id를 쓰면 오류)
+// missing: 기록 폴더를 읽었는데 그 대화의 기록이 없음 (확인된 없음). 폴더가 없거나 읽지 못하면 false (모름): 이어서 하기가
+// 실패해도 묻는 길(pty.rs fallback)이 있지만, 기록이 있는 ID로 새로 시작하면 claude가 거절하고 물을 길이 없다.
+// 새로 시작한 뒤 아무것도 보내지 않은 대화는 기록 파일이 생기지 않아, 이어서 하기(--resume)가 늘 실패했다 (리얼당구 lead, 12-19).
 #[derive(Debug, Default, Serialize)]
 pub struct ClaudeConvo {
     pub exists: bool,
+    pub missing: bool,
     pub model: Option<String>,
     pub effort: Option<String>,
 }
 
+// 기록 폴더 projects에서 대화 id를 찾는다
+fn claude_convo_in(projects: &Path, id: &str) -> ClaudeConvo {
+    let name = format!("{id}.jsonl");
+    let Ok(dirs) = std::fs::read_dir(projects) else { return ClaudeConvo::default() };
+    let mut unsure = false;
+    for d in dirs {
+        let Ok(d) = d else {
+            unsure = true;
+            continue;
+        };
+        let path = d.path().join(&name);
+        match std::fs::metadata(&path) {
+            Ok(m) if m.is_file() => {
+                let m = claude_model(&path).unwrap_or_default();
+                return ClaudeConvo { exists: true, missing: false, model: m.model, effort: m.effort };
+            }
+            Ok(_) => {}
+            // 항목이 폴더가 아니면(.DS_Store 같은 일반 파일, 리뷰 #804 R1) 그 아래에 기록이 있을 수 없다
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
+            Err(_) => unsure = true,
+        }
+    }
+    ClaudeConvo { missing: !unsure && !id.is_empty(), ..ClaudeConvo::default() }
+}
+
 #[tauri::command]
 pub async fn claude_convo(id: String) -> ClaudeConvo {
-    tauri::async_runtime::spawn_blocking(move || {
-        let path = claude_projects().and_then(|p| claude_transcript(&p, &id))?;
-        let m = claude_model(&path).unwrap_or_default();
-        Some(ClaudeConvo { exists: true, model: m.model, effort: m.effort })
-    })
-    .await
-    .ok()
-    .flatten()
-    .unwrap_or_default()
+    tauri::async_runtime::spawn_blocking(move || claude_projects().map(|p| claude_convo_in(&p, &id)).unwrap_or_default())
+        .await
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -528,6 +551,19 @@ mod tests {
         assert_eq!(claude_model(&path).unwrap(), Model::default());
         assert_eq!(claude_transcript(&dir, "id1"), Some(path.clone()));
         assert_eq!(claude_transcript(&dir, "nope"), None);
+        // 기록이 있는지: 있으면 exists, 폴더를 읽었는데 없으면 missing, 폴더가 없으면 둘 다 false (모름)
+        let c = claude_convo_in(&dir, "id1");
+        assert!(c.exists && !c.missing);
+        let c = claude_convo_in(&dir, "nope");
+        assert!(!c.exists && c.missing);
+        // 기록 폴더에 일반 파일이 섞여 있어도 없음은 없음 (리뷰 #804 R1)
+        std::fs::write(dir.join(".DS_Store"), "x").unwrap();
+        let c = claude_convo_in(&dir, "nope");
+        assert!(!c.exists && c.missing);
+        assert!(claude_convo_in(&dir, "id1").exists);
+        let c = claude_convo_in(&dir.join("no-such-dir"), "nope");
+        assert!(!c.exists && !c.missing);
+        assert!(!claude_convo_in(&dir, "").missing);
         // 큰 기록: 조각 경계를 넘는 줄도 읽는다
         let big: Vec<serde_json::Value> = (0..3000).map(|i| serde_json::json!({ "type": "user", "message": { "content": "x".repeat(300 + i % 7) } })).collect();
         let mut lines = vec![assistant("claude-haiku-5-5", "low".into())];

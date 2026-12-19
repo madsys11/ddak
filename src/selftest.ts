@@ -6196,6 +6196,17 @@ async function testCliChip(root: string, first: Terminal) {
     await emit("session-id", { key: cxSid, id: cur });
     const unfresh = await waitAsync("fresh 지움", async () => ((x) => x && !x.fresh && x)(await savedOf("cx")), 5000).catch(() => undefined);
     check("CLI 칩: claude 훅이 미리 정한 cur를 알리면 fresh 표시를 지움", !!unfresh && unfresh.cur === cur, JSON.stringify(unfresh && { fresh: unfresh.fresh, cur: unfresh.cur }));
+    // fresh가 아닌 창도 기록이 없는 것이 확인되면(missing) 같은 ID로 새로 시작, 기록이 있는지 모르면 이어서 하기 그대로
+    // (새로 시작한 뒤 아무것도 보내지 않은 대화: 기록이 없어 이어서 하기가 늘 실패했다, convo.rs claude_convo)
+    devHooks.claudeConvo = async () => ({ exists: false, missing: true, model: null, effort: null });
+    const missingAgain = await relaunched("cx");
+    devHooks.claudeConvo = async () => ({ exists: false, missing: false, model: null, effort: null });
+    const unknownAgain = await relaunched("cx");
+    check(
+      "세션 CLI: 기록이 없는 것이 확인된 대화는 --session-id <cur>로 새로 시작, 모르면 --resume <cur>",
+      missingAgain?.[1] === "--session-id" && missingAgain[2] === cur && !missingAgain.includes("--resume") && unknownAgain?.[1] === "--resume" && unknownAgain[2] === cur,
+      `${missingAgain?.slice(0, 3).join(" ")} / ${unknownAgain?.slice(0, 3).join(" ")}`,
+    );
 
     // claude → codex → claude → codex: codex로 돌아올 때마다 새 세대 표시 (옛 codex 대화를 잇지 않음), claude로 돌아와도 새 cur
     const marks: string[] = [];

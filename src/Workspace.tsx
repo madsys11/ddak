@@ -61,7 +61,7 @@ type Resolve =
   | { kind: "resume"; id: string; model: string | null; effort: string | null }
   | { kind: "fresh" }
   | { kind: "ask"; candidates: Candidate[]; error: string | null };
-type ClaudeConvo = { exists: boolean; model: string | null; effort: string | null };
+type ClaudeConvo = { exists: boolean; missing?: boolean; model: string | null; effort: string | null };
 // 오케스트레이션 아래에 여는 하위 그룹 (Workspace openChild): 머리의 orchId, 만들기 바로 전의 시작(예약이 지났으면 false), 결과
 // seat: 자리 예약 번호 (newGroupTab에 실어 리듀서가 결과를 적는다)
 type Child = { parent: string; seat: number; start: () => Promise<boolean>; fail: () => void };
@@ -707,9 +707,10 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
       const get = (import.meta.env.DEV && devHooks.claudeConvo) || ((id: string) => invoke<ClaudeConvo>("claude_convo", { id }));
       const c = (await get(session.cur ?? session.sid ?? "").catch(() => null)) as ClaudeConvo | null;
       // CLI를 바꿔 새로 시작한 창(fresh)은 미리 정한 cur의 기록이 아직 없으면 그 ID로 새로 시작한다 (3단계 리뷰 #670.
-      // 기록이 있는 ID의 --session-id는 오류라 있으면 잇는다)
+      // 기록이 있는 ID의 --session-id는 오류라 있으면 잇는다). 다른 창도 기록이 없는 것이 확인되면(missing) 같은 ID로 새로 시작한다:
+      // 새로 시작한 뒤 아무것도 보내지 않은 대화는 기록이 없어 이어서 하기가 늘 실패하고 다시 켤 때마다 물었다 (convo.rs claude_convo)
       if (!still()) return;
-      if (session.fresh && c && !c.exists) setLaunch(pane, key, { key, state: "ready", launch: { fresh: true } });
+      if (c && !c.exists && (session.fresh || c.missing)) setLaunch(pane, key, { key, state: "ready", launch: { fresh: true } });
       else setLaunch(pane, key, { key, state: "ready", launch: { model: c?.model ?? undefined, effort: c?.effort ?? undefined } });
       return;
     }
