@@ -4914,10 +4914,10 @@ async function testGroupWorktree(root: string, first: Terminal) {
   );
 
   const out = async (cmd: string) => (await run(g.term, cmd)).map((l) => l.trim()).filter(Boolean);
-  const branches = await out("for d in server web cloned linked; do printf '%s=' $d; git -C $d branch --show-current; done");
+  const branches = await out("for d in server cloned linked; do printf '%s=' $d; git -C $d branch --show-current; done; test -e web && echo web-there");
   check(
-    "작업그룹 추가: 저장소마다 worktree, 브랜치 ddak/test-1 (같은 저장소의 두 번째는 이름을 붙임)",
-    ["server=ddak/test-1", "web=ddak/test-1-web", "cloned=ddak/test-1", "linked=ddak/test-1"].every((x) => branches.includes(x)),
+    "작업그룹 추가: 저장소마다 worktree, 브랜치 ddak/test-1 (같은 저장소의 보조 worktree web은 만들지 않음)",
+    ["server=ddak/test-1", "cloned=ddak/test-1", "linked=ddak/test-1"].every((x) => branches.includes(x)) && !branches.includes("web-there"),
     branches.join("|"),
   );
   const links = await out("readlink A_dir a.txt");

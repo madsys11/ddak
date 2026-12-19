@@ -128,6 +128,70 @@ pub fn project_repos(root: &Path) -> Result<(Vec<Repo>, Vec<String>), CodeError>
     Ok((repos, others))
 }
 
+// 작업그룹에 만들 것 (group_repos)
+pub struct Layout {
+    pub repos: Vec<Repo>,
+    // 원본으로 링크할 저장소 아닌 항목
+    pub others: Vec<String>,
+    // 같은 저장소의 다른 checkout이 있어 만들지 않은 항목 이름 (기록에 적어 준비가 그 안의 항목을 건너뛴다, prepare.rs)
+    pub left_out: Vec<String>,
+}
+
+// 주 checkout인지: 그 폴더의 git dir이 common dir과 같다 (보조 worktree는 <common>/worktrees/<이름>). 별도 git 폴더
+// (--separate-git-dir)·서브모듈(.git/modules/<이름>)도 git이 알려 주는 대로 본다 (리뷰 R1: .git 모양으로 보면 그런 저장소의
+// 보조 worktree도 주 checkout으로 보였다). 읽지 못하면 아님. 경로마다 따로 읽어 바이트 그대로 비교한다 (리뷰 R3: 한 번에 두 경로를
+// 받아 줄로 나누면 경로 안의 줄바꿈에서 잘렸다. git은 경로를 이스케이프하지 않고 찍고 끝에 줄바꿈 하나를 붙인다)
+fn is_main_checkout(dir: &Path) -> bool {
+    let path = |arg: &str| git_bytes(dir, &["rev-parse", "--path-format=absolute", arg]).map(|mut out| {
+        if out.last() == Some(&b'\n') {
+            out.pop();
+        }
+        out
+    });
+    matches!((path("--git-dir"), path("--git-common-dir")), (Ok(a), Ok(b)) if a == b)
+}
+
+// 작업그룹에 만들 저장소 (docs/group-cleanup-plan.md 1단계, 사용자 결정 2026-12-19): project_repos에서 같은 저장소(git common
+// dir)의 checkout이 여럿이면 하나만 둔다. 주 checkout(is_main_checkout)이 있으면 그것, 없으면 (다른 곳 저장소의 worktree만
+// 있음) 이름순 첫째. 빠진 보조 worktree는 그룹 폴더에 만들지도 링크하지도 않는다 (링크하면 여러 그룹이 같은 원본 checkout을
+// 고친다). common dir을 읽지 못하면 묶지 않고 그대로 둔다. 이 목록은 작업그룹 만들기·다시 쓰기·준비 창 후보만 쓴다 (Git Graph의
+// 저장소 고르기와 기록 없는 옛 그룹의 짐작은 project_repos 그대로)
+pub fn group_repos(root: &Path) -> Result<Layout, CodeError> {
+    let (repos, others) = project_repos(root)?;
+    let commons: Vec<Option<String>> = repos.iter().map(|r| git(&r.path, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).ok()).collect();
+    let mains: Vec<bool> = repos.iter().map(|r| is_main_checkout(&r.path)).collect();
+    let keep: Vec<bool> = (0..repos.len())
+        .map(|i| {
+            let Some(common) = &commons[i] else { return true };
+            let same: Vec<usize> = (0..repos.len()).filter(|j| commons[*j].as_ref() == Some(common)).collect();
+            // 이름순으로 들어 있다 (project_repos). 주 checkout이 있으면 그것, 없으면 첫째
+            let main = same.iter().copied().find(|j| mains[*j]).unwrap_or(same[0]);
+            main == i
+        })
+        .collect();
+    let mut kept = Vec::new();
+    let mut left_out = Vec::new();
+    for (r, k) in repos.into_iter().zip(keep) {
+        if k {
+            kept.push(r);
+        } else if let Some(name) = r.name {
+            left_out.push(name);
+        }
+    }
+    Ok(Layout { repos: kept, others, left_out })
+}
+
+// 준비(prepare.rs)가 볼 것: 이 작업그룹을 만들 때 같은 저장소라 빼고 만든 항목 이름. 기록이 없거나 읽지 못하면 빈 목록
+// (그러면 준비는 빠진 폴더를 건너뛰지 않고 전처럼 실패로 알린다)
+pub fn left_out_of(group: &Path) -> Vec<String> {
+    let (Some(base), Some(name)) = (group.parent(), group.file_name()) else { return Vec::new() };
+    std::fs::read(record_path(base, &name.to_string_lossy()))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Record>(&bytes).ok())
+        .map(|r| r.left_out)
+        .unwrap_or_default()
+}
+
 #[derive(Debug, serde::Serialize)]
 pub struct Created {
     name: String,
@@ -195,7 +259,8 @@ fn create(home: &Path, project: &str, prefix: &str, in_use: &dyn Fn(&Path) -> bo
     let root = crate::platform::canonical(project).map_err(|e| code_err("io", e))?;
     let base = home.join("worktrees").join(project_slug(&root));
 
-    let (repos, others) = project_repos(&root)?;
+    let layout = group_repos(&root)?;
+    let (repos, others) = (&layout.repos, &layout.others);
     if repos.is_empty() {
         return Err(code_err("noRepos", root.to_string_lossy()));
     }
@@ -214,7 +279,7 @@ fn create(home: &Path, project: &str, prefix: &str, in_use: &dyn Fn(&Path) -> bo
         }
         let dest = base.join(&name);
         if dest.symlink_metadata().is_ok() {
-            if let Some(made) = reuse_one(&base, &root, &name, &repos, &commons, &others, &busy) {
+            if let Some(made) = reuse_one(&base, &root, &name, &layout, &commons, &busy) {
                 return Ok(made);
             }
             continue;
@@ -255,7 +320,7 @@ fn create(home: &Path, project: &str, prefix: &str, in_use: &dyn Fn(&Path) -> bo
             return fail(undo, e);
         }
     }
-    for other in &others {
+    for other in others {
         if let Err(e) = crate::platform::symlink(&root.join(other), &dest.join(other)) {
             undo.run();
             if crate::platform::link_privilege_missing(&e) {
@@ -271,7 +336,7 @@ fn create(home: &Path, project: &str, prefix: &str, in_use: &dyn Fn(&Path) -> bo
         branch: branch.clone(),
         start: sha.clone(),
     });
-    if let Err(e) = write_record(&record_path(&base, &name), &Record { repos: made.collect() }) {
+    if let Err(e) = write_record(&record_path(&base, &name), &Record { repos: made.collect(), left_out: layout.left_out.clone() }) {
         undo.run();
         return Err(e);
     }
@@ -288,7 +353,8 @@ fn create(home: &Path, project: &str, prefix: &str, in_use: &dyn Fn(&Path) -> bo
 //   어느 브랜치에도 없는 커밋. 그리고 빠진 worktree, 원본 HEAD에 병합 안 된 커밋도 없음
 // - 각 worktree가 기록한 브랜치에 있고, 그 HEAD가 원본의 지금 HEAD의 조상 (앞으로 감기만 하면 됨)
 // 원본의 저장소 아닌 항목 중 링크가 없는 것(나중에 생긴 메모 등)은 링크를 더한다. 확인하지 못하면(git 오류) 쓰지 않는다.
-fn reuse_one(base: &Path, root: &Path, name: &str, repos: &[Repo], commons: &[String], others: &[String], in_use: &dyn Fn(&Path) -> bool) -> Option<Created> {
+fn reuse_one(base: &Path, root: &Path, name: &str, layout: &Layout, commons: &[String], in_use: &dyn Fn(&Path) -> bool) -> Option<Created> {
+    let (repos, others) = (&layout.repos, &layout.others);
     let name = name.to_string();
     {
         let dest = base.join(&name);
@@ -350,7 +416,7 @@ fn reuse_one(base: &Path, root: &Path, name: &str, repos: &[Repo], commons: &[St
                 return None;
             }
         }
-        let record = Record { repos: made.iter().zip(&targets).map(|(m, sha)| Made { start: sha.clone(), ..m.clone() }).collect() };
+        let record = Record { repos: made.iter().zip(&targets).map(|(m, sha)| Made { start: sha.clone(), ..m.clone() }).collect(), left_out: layout.left_out.clone() };
         let _ = write_record(&record_path(base, &name), &record);
         Some(Created { name, path: dest.to_string_lossy().into_owned(), setup: None })
     }
@@ -360,6 +426,9 @@ fn reuse_one(base: &Path, root: &Path, name: &str, repos: &[Repo], commons: &[St
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Record {
     repos: Vec<Made>,
+    // 같은 저장소라 빼고 만든 항목 이름 (group_repos. 이 필드가 생기기 전의 기록은 빈 목록)
+    #[serde(default)]
+    left_out: Vec<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
@@ -1091,18 +1160,78 @@ mod tests {
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 
-    // 프로젝트 폴더의 보조 worktree(web: server의 worktree)를 지운 뒤에도 끝낼 수 있다 (사용자 리포트 2026-12-19: 기록한
-    // 원본 폴더로 git을 돌려 "cannot change to"로 점검이 멈췄다). 그 저장소는 주 checkout(server)에서 보고 지운다
+    // 주 checkout은 git이 알려 주는 git dir = common dir로 판정한다 (리뷰 R1: .git 모양(git_kind)으로 보면 별도 git 폴더·서브모듈의
+    // 보조 worktree도 주 checkout으로 보여, 이름이 앞선 보조 worktree a-aux를 골랐다). 주 checkout z-main이 이름순으로 뒤이고 보조
+    // worktree는 다른 커밋에 있다. 빼고 만든 a-aux는 기록에 적힌다 (left_out_of)
+    #[test]
+    fn main_checkout_of_separate_git_dir() {
+        let tmp = std::env::temp_dir().join(format!("ddak-wt-sepdir-{}", std::process::id()));
+        // 별도 git 폴더 (--separate-git-dir), 서브모듈 모양 (git 폴더가 다른 저장소의 .git/modules/<이름>)
+        for (case, meta) in [("sep", "meta"), ("sub", "outer/.git/modules/z-main")] {
+            let _ = std::fs::remove_dir_all(&tmp);
+            let proj = tmp.join("proj");
+            std::fs::create_dir_all(&proj).unwrap();
+            let meta = tmp.join(meta);
+            std::fs::create_dir_all(meta.parent().unwrap()).unwrap();
+            sh(&proj, &format!("git init -q --separate-git-dir '{}' z-main", meta.display()));
+            let main = proj.join("z-main");
+            sh(&main, "git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m init");
+            sh(&main, "git worktree add -q -b aux ../a-aux");
+            sh(&proj.join("a-aux"), "git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m aux");
+            let home = tmp.join("home");
+            let made = create(&home, &proj.to_string_lossy(), "dev", &|_| true, &[]).unwrap();
+            let dest = PathBuf::from(&made.path);
+            let names: Vec<String> = std::fs::read_dir(&dest).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            assert_eq!(names, ["z-main"], "{case}");
+            let head = |d: &Path| git(d, &["rev-parse", "HEAD"]).unwrap();
+            assert_eq!(head(&dest.join("z-main")), head(&main), "{case}: 주 checkout의 커밋에서 시작");
+            assert_eq!(left_out_of(&dest), ["a-aux"], "{case}");
+        }
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    // 프로젝트 안 주 checkout의 경로에 줄바꿈이 있어도 주 checkout을 고른다 (리뷰 R3: git dir·common dir을 한 번에 받아 줄로
+    // 나눠 비교해서 주 checkout도 아닌 것으로 보고 이름순 앞인 보조 worktree를 골랐다). 보조 a-aux는 다른 커밋에 있다
+    #[test]
+    #[cfg(unix)]
+    fn main_checkout_with_newline_in_path() {
+        let tmp = std::env::temp_dir().join(format!("ddak-wt-nlmain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let proj = tmp.join("proj");
+        let main = proj.join("z-ma\nin");
+        std::fs::create_dir_all(&main).unwrap();
+        sh(&main, INIT);
+        sh(&main, "git worktree add -q -b aux ../a-aux");
+        sh(&proj.join("a-aux"), "git -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m aux");
+        let made = create(&tmp.join("home"), &proj.to_string_lossy(), "dev", &|_| true, &[]).unwrap();
+        let dest = PathBuf::from(&made.path);
+        let names: Vec<String> = std::fs::read_dir(&dest).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["z-ma\nin"]);
+        let head = |d: &Path| git(d, &["rev-parse", "HEAD"]).unwrap();
+        assert_eq!(head(&dest.join("z-ma\nin")), head(&main), "주 checkout의 커밋에서 시작");
+        assert_eq!(left_out_of(&dest), ["a-aux"]);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    // 프로젝트 폴더의 worktree(web: 프로젝트 밖 저장소 server의 worktree)를 지운 뒤에도 끝낼 수 있다 (사용자 리포트 2026-12-19:
+    // 기록한 원본 폴더로 git을 돌려 "cannot change to"로 점검이 멈췄다). 그 저장소는 주 checkout(server)에서 보고 지운다.
+    // 같은 저장소의 checkout이 프로젝트 안에 둘이면 하나만 만들므로 (group_repos), 주 checkout을 프로젝트 밖에 둔다
     #[test]
     fn end_works_after_source_worktree_removed() {
         let tmp = std::env::temp_dir().join(format!("ddak-wt-srcgone-{}", std::process::id()));
-        let proj = shared_repo_project(&tmp, &["web"]);
-        let server = proj.join("server");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let server = tmp.join("server");
+        let proj = tmp.join("proj");
+        std::fs::create_dir_all(&server).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        sh(&server, INIT);
+        sh(&server, "git worktree add -q -b w0 ../proj/web");
         let home = tmp.join("home");
         let p = proj.to_string_lossy().into_owned();
         let g = create(&home, &p, "dev", &|_| true, &[]).unwrap();
         let dest = PathBuf::from(&g.path);
-        sh(&server, "git worktree remove ../web");
+        assert!(dest.join("web/.git").is_file());
+        sh(&server, "git worktree remove ../proj/web");
         let st = status(&home, &p, &g.path).unwrap();
         assert!(st.repos.iter().all(|r| r.error.is_none()) && st.blocked().is_none(), "{st:?}");
         let ended = end(&home, &p, &g.path, &Ptys::default()).unwrap();
@@ -1242,21 +1371,23 @@ mod tests {
         proj
     }
 
-    // 주 checkout 경로에 줄바꿈이 있어도 원본을 찾는다 (리뷰 R1: --porcelain을 줄로 나눠 경로를 잘랐다). 윈도에는 그런 이름이 없다
+    // 주 checkout 경로에 줄바꿈이 있어도 원본을 찾는다 (리뷰 R1: --porcelain을 줄로 나눠 경로를 잘랐다). 윈도에는 그런 이름이 없다.
+    // 주 checkout은 프로젝트 밖 (위 시험과 같은 이유)
     #[test]
     #[cfg(unix)]
     fn end_finds_main_checkout_with_newline_in_path() {
         let tmp = std::env::temp_dir().join(format!("ddak-wt-nlpath-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let proj = tmp.join("proj");
-        let main = proj.join("ser\nver");
+        let main = tmp.join("ser\nver");
         std::fs::create_dir_all(&main).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
         sh(&main, INIT);
-        sh(&main, "git worktree add -q -b w0 ../web");
+        sh(&main, "git worktree add -q -b w0 ../proj/web");
         let home = tmp.join("home");
         let p = proj.to_string_lossy().into_owned();
         let g = create(&home, &p, "dev", &|_| true, &[]).unwrap();
-        sh(&main, "git worktree remove ../web");
+        sh(&main, "git worktree remove ../proj/web");
         let st = status(&home, &p, &g.path).unwrap();
         assert!(st.repos.iter().all(|r| r.error.is_none()), "{st:?}");
         assert!(end(&home, &p, &g.path, &Ptys::default()).unwrap().kept.is_empty());
@@ -1264,47 +1395,63 @@ mod tests {
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 
-    // 리뷰 지적 1: git 명령이 실패해도 그 명령이 만든 브랜치·worktree 등록은 지운다 (훅 실패 등)
+    // 리뷰 지적 1: git 명령이 실패해도 그 명령이 만든 브랜치·worktree 등록은 지운다 (훅 실패 등). 앞서 만든 저장소(a)의 것도
     #[test]
     fn failed_add_cleans_up_its_own_branch() {
         let tmp = std::env::temp_dir().join(format!("ddak-wt-hook-{}", std::process::id()));
-        let proj = shared_repo_project(&tmp, &["web"]);
-        let server = proj.join("server");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let proj = tmp.join("proj");
+        for d in ["a", "web"] {
+            std::fs::create_dir_all(proj.join(d)).unwrap();
+            sh(&proj.join(d), INIT);
+        }
+        let web = proj.join("web");
         let home = tmp.join("home");
         let p = proj.to_string_lossy().into_owned();
-        // web(두 번째 항목)을 만들 때만 실패하는 post-checkout 훅
-        let hook = server.join(".git/hooks/post-checkout");
-        std::fs::write(&hook, "#!/bin/sh\ncase \"$(pwd)\" in */web) exit 1;; esac\n").unwrap();
-        sh(&server, "chmod +x .git/hooks/post-checkout");
+        // web(두 번째 항목)을 만들 때 실패하는 post-checkout 훅
+        let hook = web.join(".git/hooks/post-checkout");
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        sh(&web, "chmod +x .git/hooks/post-checkout");
         assert_eq!(create(&home, &p, "dev", &|_| true, &[]).unwrap_err().code, "git");
-        assert!(git(&server, &["branch", "--list", "ddak/*"]).unwrap().is_empty(), "브랜치가 남음");
-        let list = git(&server, &["worktree", "list"]).unwrap();
-        assert!(!list.contains("dev-1"), "{list}");
+        for d in ["a", "web"] {
+            assert!(git(&proj.join(d), &["branch", "--list", "ddak/*"]).unwrap().is_empty(), "{d}: 브랜치가 남음");
+            let list = git(&proj.join(d), &["worktree", "list"]).unwrap();
+            assert!(!list.contains("dev-1"), "{list}");
+        }
         // 남은 것이 없으니 다시 하면 같은 이름으로 된다
         std::fs::remove_file(&hook).unwrap();
         assert_eq!(create(&home, &p, "dev", &|_| true, &[]).unwrap().name, "dev-1");
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 
-    // 리뷰 지적 3·4: 이름을 정할 때 실제로 만들 브랜치를 모두 검사하고, 항목 이름에서 만든 브랜치가 겹치지 않는다
+    // 같은 저장소(git common dir)의 checkout이 프로젝트에 여럿이면 주 checkout 하나만 만든다 (docs/group-cleanup-plan.md 1단계,
+    // 사용자 결정 2026-12-19). 보조 worktree는 그룹 폴더에 만들지도 링크하지도 않는다. 이름을 정할 때 만들 브랜치가 이미 있으면
+    // 그 번호를 건너뛴다. 주 checkout이 프로젝트 밖이면 프로젝트 안의 worktree 중 이름순 첫째 하나
     #[test]
-    fn derived_branches_are_checked_and_unique() {
-        let tmp = std::env::temp_dir().join(format!("ddak-wt-derived-{}", std::process::id()));
-        let proj = shared_repo_project(&tmp, &["web", "z.lock", "리뷰", "한글"]);
+    fn one_worktree_per_repository() {
+        let tmp = std::env::temp_dir().join(format!("ddak-wt-onerepo-{}", std::process::id()));
+        let proj = shared_repo_project(&tmp, &["web", "z.lock", "리뷰"]);
         let server = proj.join("server");
-        sh(&server, "git branch ddak/dev-1-web");
+        sh(&server, "git branch ddak/dev-1");
         let home = tmp.join("home");
         let made = create(&home, &proj.to_string_lossy(), "dev", &|_| true, &[]).unwrap();
-        assert_eq!(made.name, "dev-2", "ddak/dev-1-web이 이미 있어서 dev-1은 건너뛴다");
+        assert_eq!(made.name, "dev-2", "ddak/dev-1이 이미 있어서 dev-1은 건너뛴다");
         let dest = PathBuf::from(&made.path);
-        let mut branches: Vec<String> = ["server", "web", "z.lock", "리뷰", "한글"]
-            .iter()
-            .map(|d| git(&dest.join(d), &["branch", "--show-current"]).unwrap())
-            .collect();
-        assert!(branches.iter().all(|b| b.starts_with("ddak/dev-2")), "{branches:?}");
-        branches.sort();
-        branches.dedup();
-        assert_eq!(branches.len(), 5, "{branches:?}");
+        let names: Vec<String> = std::fs::read_dir(&dest).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["server"]);
+        assert_eq!(git(&dest.join("server"), &["branch", "--show-current"]).unwrap(), "ddak/dev-2");
+        assert_eq!(git(&server, &["branch", "--list", "ddak/*"]).unwrap().lines().count(), 2, "ddak/dev-1, ddak/dev-2만");
+
+        // 주 checkout이 프로젝트 밖: 프로젝트 안의 worktree api·web 중 api 하나
+        let outside = tmp.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        sh(&outside, INIT);
+        let proj2 = tmp.join("proj2");
+        std::fs::create_dir_all(&proj2).unwrap();
+        sh(&outside, "git worktree add -q -b x1 ../proj2/web && git worktree add -q -b x2 ../proj2/api");
+        let made = create(&home, &proj2.to_string_lossy(), "dev", &|_| true, &[]).unwrap();
+        let names: Vec<String> = std::fs::read_dir(&made.path).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["api"]);
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 }

@@ -52,7 +52,14 @@ VS Code + Claude Code 대신 쓰는, 필요한 기능만 담은 가벼운 개인
 - 프로젝트 맨 위의 저장소 아닌 항목(`CLAUDE.md`, 메모 등)은 원본으로 링크한다 (작업그룹끼리 공유). 복제하지 않으므로
   작업그룹을 끝내도 그 안의 수정이 사라지지 않는다.
 - 브랜치는 `git update-ref refs/heads/<브랜치> <커밋> ""`로 없을 때만 만들고 `git worktree add <폴더> <브랜치>`.
-  같은 저장소가 프로젝트에 둘 있으면 두 번째에 항목 이름을 붙인다 (`ddak/<이름>-web`). 이름은 git 규칙에 맞추고 겹치면 `-2`.
+- 같은 저장소(git common dir)의 checkout이 프로젝트에 여럿이면 (주 checkout과 그 보조 worktree) 작업그룹에는 하나만 만든다:
+  주 checkout(git이 알려 주는 git dir과 common dir이 같은 것. 별도 git 폴더·서브모듈도 같다), 없으면 (프로젝트 밖 저장소의
+  worktree만 있음) 이름순 첫째. 뺀 항목 이름은 작업그룹 기록(`left_out`)에 적는다. 빠진 보조 worktree는 그룹 폴더에
+  만들지도 링크하지도 않는다 (링크하면 여러 그룹이 같은 원본 checkout을 고친다). 이 목록(`group_repos`)은 작업그룹 만들기·다시
+  쓰기와 준비 창 후보만 쓴다. Git Graph의 저장소 고르기와 기록 없는 옛 그룹의 짐작은 프로젝트의 모든 저장소를 본다. 이렇게
+  바꾸기 전에 만든 작업그룹(보조 worktree까지 든 것)은 저장소 구성이 달라 다시 쓰지 않고, 기록대로 끝낼 수 있다.
+  common dir을 읽지 못한 저장소는 묶지 않는다. 그래도 한 그룹에서 같은 브랜치가 겹치면 두 번째에 항목 이름을 붙인다
+  (`ddak/<이름>-web`). 이름은 git 규칙에 맞추고 겹치면 `-2`.
 - 중간에 실패하면 이번에 만든 것만 지운다 (브랜치는 아직 우리가 만든 커밋을 가리킬 때만 `update-ref -d`).
   실패 오류는 그 프로젝트 화면의 오류 줄(아래 "프로젝트 화면의 오류")에 보이고, 다음 만들기가 성공하면 지운다.
   저장소가 하나도 없으면 (`noRepos`) 할 일을 함께 알린다: 프로젝트 줄의 +로 저장소를 추가하거나 ⌘T로 원본 폴더의 셸 탭을 연다.
@@ -112,6 +119,8 @@ VS Code + Claude Code 대신 쓰는, 필요한 기능만 담은 가벼운 개인
     폴더라도 worktree에서는 밖을 가리키는 링크일 수 있다).
   - dist·알 수 없는 캐시·DB·로그는 후보로 내지 않는다.
   아무것도 기본으로 고르지 않는다. 고른 것만 가져오고 자동으로 늘리지 않는다. 저장돼 있지만 지금 없는 항목도 보여서 뺄 수 있다.
+  저장한 항목(가져오기·설치)이 작업그룹 기록에 "같은 저장소라 빼고 만듦"(`left_out`)으로 적힌 항목 안을 가리키면 준비 때 그
+  항목을 건너뛰고 준비 창에 알린다 (실패 아님). 기록에 없는 저장소 폴더가 그룹에 없으면 전처럼 실패한다.
 - **설치 명령 제안**: 저장소에 커밋된 lockfile에서 (새 worktree에는 커밋된 파일만 있다). `package-lock.json`·
   `npm-shrinkwrap.json` → `npm ci`, `yarn.lock` → `yarn install --frozen-lockfile` (`.yarnrc.yml`이 있으면 `--immutable`),
   `pnpm-lock.yaml` → `pnpm install --frozen-lockfile`, `bun.lock(b)` → `bun install --frozen-lockfile`, `uv.lock` →

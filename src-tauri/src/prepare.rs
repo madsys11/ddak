@@ -136,6 +136,13 @@ fn repo_of(rel: &str, origin_is_repo: bool) -> PathBuf {
     Path::new(rel).components().next().map(|c| PathBuf::from(c.as_os_str())).unwrap_or_default()
 }
 
+// 그 항목이 든 저장소 폴더를 이 작업그룹에 일부러 만들지 않았는지: 같은 저장소의 다른 checkout이 있어 뺀 보조 worktree
+// (worktrees.rs group_repos가 작업그룹 기록에 적은 것, docs/group-cleanup-plan.md 1단계). 이미 저장한 준비 항목이 그 안을
+// 가리키면 건너뛰고 알린다. 기록에 없으면 (만들어야 했는데 없어진 저장소 등) 전처럼 실패한다 (리뷰 R2)
+fn repo_left_out(left_out: &[String], repo_rel: &Path) -> bool {
+    !repo_rel.as_os_str().is_empty() && left_out.iter().any(|n| Path::new(n) == repo_rel)
+}
+
 // 새 작업그룹에 쓸 자리가 그 worktree 안인지: 부모 폴더를 실제로 따라간 곳이 worktree의 실제 경로 안이고, 그 자리가
 // 링크가 아니어야 한다. 원본에서는 일반 폴더라도 새 worktree에서는 밖을 가리키는 링크일 수 있다 (리뷰 P1: config가
 // 밖을 가리키는 링크라 config/.env를 밖에 썼다).
@@ -174,8 +181,9 @@ pub fn run_helper(args: &[String]) -> i32 {
     clean_stale(temp_root);
     let origin_is_repo = git_kind(origin).is_some();
     let mut progress = Progress::open(temp_root, group);
-    let ok = spec.clone.iter().all(|rel| bring(origin, group, temp_root, origin_is_repo, rel, &mut progress))
-        && spec.install.iter().all(|i| install(group, origin_is_repo, &i.dir, &i.command, &mut progress));
+    let left_out = crate::worktrees::left_out_of(group);
+    let ok = spec.clone.iter().all(|rel| bring(origin, group, temp_root, origin_is_repo, &left_out, rel, &mut progress))
+        && spec.install.iter().all(|i| install(group, origin_is_repo, &left_out, &i.dir, &i.command, &mut progress));
     if !ok {
         eprintln!("[ddak] setup stopped");
         return 1;
@@ -215,7 +223,7 @@ fn run_script(script: &str, origin: &Path, name: &str) -> i32 {
 
 // 고른 항목 하나를 새 작업그룹으로: 파일은 복사, 파이썬 가상 환경은 새로 만들기, 그 밖의 폴더는 복제.
 // 계속해도 되면 true (건너뛰기는 실패가 아니다).
-fn bring(origin: &Path, group: &Path, temp_root: &Path, origin_is_repo: bool, rel: &str, progress: &mut Progress) -> bool {
+fn bring(origin: &Path, group: &Path, temp_root: &Path, origin_is_repo: bool, left_out: &[String], rel: &str, progress: &mut Progress) -> bool {
     let fail = |e: String| {
         eprintln!("[ddak] {rel}: {e}");
         false
@@ -230,6 +238,10 @@ fn bring(origin: &Path, group: &Path, temp_root: &Path, origin_is_repo: bool, re
     }
     // 그 항목이 든 저장소: 원본과 새 작업그룹에서 (쓸 자리·링크가 가리켜도 되는 범위, lockfile을 볼 범위)
     let repo_rel = repo_of(rel, origin_is_repo);
+    if repo_left_out(left_out, &repo_rel) {
+        println!("[ddak] skipped {rel}: {} is not in the work group (another folder has the same repository)", repo_rel.display());
+        return true;
+    }
     let (src_repo, dst_repo) = (origin.join(&repo_rel), group.join(&repo_rel));
     if let Err(e) = place_inside(&dst, &dst_repo) {
         return fail(e);
@@ -339,7 +351,7 @@ fn venv(src: &Path, dst: &Path, rel: &str, progress: &mut Progress) -> bool {
 // 고른 설치 명령 하나를 새 작업그룹의 그 폴더에서 돌린다 (출력은 준비 창으로). Node 설치는 그 폴더의 node_modules가
 // 우리가 복제했거나 이 설치가 성공해서 생긴 것이면 건너뛴다: npm ci처럼 지우고 다시 받는 명령이 복제를 버리지 않게
 // (사양). 실패한 설치가 남긴 node_modules면 다시 한다 (리뷰 P2).
-fn install(group: &Path, origin_is_repo: bool, dir: &str, command: &str, progress: &mut Progress) -> bool {
+fn install(group: &Path, origin_is_repo: bool, left_out: &[String], dir: &str, command: &str, progress: &mut Progress) -> bool {
     let label = if dir.is_empty() { command.to_string() } else { format!("{dir}: {command}") };
     let fail = |e: String| {
         eprintln!("[ddak] {label}: {e}");
@@ -349,6 +361,11 @@ fn install(group: &Path, origin_is_repo: bool, dir: &str, command: &str, progres
         return fail("not a folder inside the project".into());
     }
     let at = group.join(dir);
+    let repo_rel = repo_of(dir, origin_is_repo);
+    if repo_left_out(left_out, &repo_rel) {
+        println!("[ddak] skipped {label}: {} is not in the work group (another folder has the same repository)", repo_rel.display());
+        return true;
+    }
     if !at.is_dir() {
         return fail("the folder is not in the work group".into());
     }
@@ -448,6 +465,8 @@ mod tests {
         origin: PathBuf,
         group: PathBuf,
         ddak: PathBuf,
+        // 작업그룹 기록의 빼고 만든 항목 (worktrees.rs left_out_of)
+        left_out: Vec<String>,
     }
     impl Dirs {
         fn new(name: &str) -> Dirs {
@@ -457,22 +476,43 @@ mod tests {
             for d in [origin.join("web"), group.join("web"), base.join("outside")] {
                 std::fs::create_dir_all(d).unwrap();
             }
-            Dirs { base, origin, group, ddak }
+            Dirs { base, origin, group, ddak, left_out: Vec::new() }
         }
         fn progress(&self) -> Progress {
             Progress::open(&self.ddak, &self.group)
         }
         fn bring(&self, rel: &str) -> bool {
-            bring(&self.origin, &self.group, &self.ddak, false, rel, &mut self.progress())
+            bring(&self.origin, &self.group, &self.ddak, false, &self.left_out, rel, &mut self.progress())
         }
         fn install(&self, dir: &str, command: &str) -> bool {
-            install(&self.group, false, dir, command, &mut self.progress())
+            install(&self.group, false, &self.left_out, dir, command, &mut self.progress())
         }
     }
     impl Drop for Dirs {
         fn drop(&mut self) {
             remove_tree(&self.base);
         }
+    }
+
+    // 작업그룹 기록에 "같은 저장소라 빼고 만듦"으로 적힌 web-aux 안을 가리키는 준비 항목은 건너뛰고 알린다 (실패로 멈추지 않음).
+    // 기록에 없는 저장소(api: 만들어야 했는데 그룹에 없음)는 원본에서 저장소여도 전처럼 실패 (리뷰 R2, docs/group-cleanup-plan.md 1단계)
+    #[test]
+    fn skips_items_in_a_repo_left_out_of_the_group() {
+        let mut d = Dirs::new("leftout");
+        d.left_out = vec!["web-aux".into()];
+        for repo in ["web-aux", "api"] {
+            std::fs::create_dir_all(d.origin.join(repo).join(".git")).unwrap();
+            std::fs::create_dir_all(d.origin.join(repo).join("node_modules/x")).unwrap();
+            std::fs::write(d.origin.join(repo).join(".env"), "TOKEN=1").unwrap();
+        }
+        assert!(d.bring("web-aux/node_modules"));
+        assert!(d.bring("web-aux/.env"));
+        assert!(d.install("web-aux", "touch ran"));
+        assert!(!d.group.join("web-aux").exists(), "작업그룹에 없는 저장소 폴더를 만듦");
+        assert!(!d.origin.join("web-aux/ran").exists());
+        assert!(!d.bring("api/.env"), "만들어야 했던 저장소가 없는데 건너뜀");
+        assert!(!d.install("api", "true"), "만들어야 했던 저장소가 없는데 건너뜀");
+        assert!(!d.group.join("api").exists());
     }
 
     // 새 worktree의 부모 폴더가 밖을 가리키는 링크면 그 밖에 쓰지 않는다 (리뷰 P1). 파일 복사·폴더 복제·설치 모두.

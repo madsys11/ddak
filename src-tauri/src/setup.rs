@@ -9,7 +9,7 @@
 use crate::fs::{code_err, CodeError};
 use crate::projects::data_dir;
 use crate::prepare::HELPER;
-use crate::worktrees::{git, project_repos, project_slug};
+use crate::worktrees::{git, group_repos, project_slug};
 use std::path::{Component, Path, PathBuf};
 use tauri::{AppHandle, Runtime};
 
@@ -220,7 +220,8 @@ pub async fn setup_load(app: AppHandle, project: String) -> Result<SetupInfo, Co
     let config = load_config(&setup_file(&app, Path::new(&project), "json")?)?;
     let root = crate::platform::canonical(&project).map_err(|e| code_err("io", e))?;
     let (candidates, suggestions) = tauri::async_runtime::spawn_blocking(move || {
-        let (repos, _) = project_repos(&root)?;
+        // 작업그룹에 만들 저장소만 (같은 저장소의 보조 worktree는 그룹에 없다)
+        let repos = group_repos(&root)?.repos;
         let candidates = candidates(&repos);
         let venvs: Vec<&str> = candidates.iter().filter(|c| c.kind == "venv").map(|c| c.path.as_str()).collect();
         let suggestions = suggestions(&repos, &venvs);
@@ -407,7 +408,7 @@ mod tests {
         git(&["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "init"]);
         std::fs::write(root.join("notes.md"), "").unwrap();
         let root = std::fs::canonicalize(&root).unwrap();
-        let (repos, _) = project_repos(&root).unwrap();
+        let repos = group_repos(&root).unwrap().repos;
         let mut got = candidates(&repos);
         got.sort_by(|a, b| a.path.cmp(&b.path));
         let want = [
