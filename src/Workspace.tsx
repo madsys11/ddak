@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { AddSessionDialog, type PickedSession, isWriter } from "./AddSessionDialog";
 import { ContextMenu, type MenuItem, type MenuState } from "./ContextMenu";
 import { EndGroupDialog } from "./EndGroupDialog";
+import { endDetail } from "./orchRequest";
 import { devHooks } from "./devHooks";
 import { codeError } from "./errors";
 import { DocView } from "./DocView";
@@ -47,6 +48,10 @@ import {
 } from "./workspaceState";
 
 // 새로 만든 worktree 작업그룹 (src-tauri/src/worktrees.rs Created). setup: 준비 창에서 돌릴 명령 (복제 + 준비 스크립트)
+// 하위 탭만의 표시 (lead의 닫기 요청이 가리킴, src-tauri/src/orch.rs Child.uid): 이 화면(페이지)마다 다른 값 + 탭 번호. 탭 번호는
+// 한 화면 안에서 다시 쓰지 않고, 화면이 다시 읽히면 값이 달라져 옛 요청이 새 탭을 가리키지 않는다 (리뷰 R1)
+const PAGE_UID = Math.random().toString(36).slice(2, 10);
+const tabUid = (tab: Tab) => `${PAGE_UID}:${tab.id}`;
 // claim: 폴더를 탭에 넘긴 표시의 세대 번호 (src-tauri/src/worktrees.rs Claims. 개발용 groupCreate 바꾸기에는 없음)
 type Created = { name: string; path: string; setup: string[] | null; claim?: number | null };
 
@@ -1201,6 +1206,42 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
   }, []);
   const openChildRef = useRef(openChild);
   openChildRef.current = openChild;
+  // 사용자가 승인한 lead의 닫기 요청 (src-tauri/src/orch.rs close_group, docs/group-cleanup-plan.md 4단계): 그 오케스트레이션이 이
+  // 화면에 있으면 받아(orch_close_start, 15초 안) 그 하위 탭을 닫거나(tab) 작업그룹을 끝내고(end: 끝내기 창과 같이 세션을 끝낸 뒤
+  // group_end. 막는 것이 있으면 끝내지 않는다) 결과를 알린다 (orch_close_done)
+  async function closeChild(p: { request: string; orch: string; tab: string; mode: string; uid: string }) {
+    if (!latest.current.tabs.some((tab) => tab.orchId === p.orch)) return;
+    const done = (result: string, error?: string, detail?: string) =>
+      void invoke("orch_close_done", { request: p.request, result, error: error ?? null, detail: detail ?? null }).catch(() => {});
+    if (!(await invoke("orch_close_start", { request: p.request }).then(() => true, () => false))) return;
+    // 요청을 만들 때의 그 탭(uid)만: 같은 이름을 다시 쓴 새 탭은 닫지 않는다 (리뷰 R1)
+    const tab = latest.current.tabs.find((t) => t.parent === p.orch && childKey(t) === p.tab && tabUid(t) === p.uid);
+    if (!tab) return done("failed", "gone");
+    if (p.mode !== "end" || !tab.worktree) {
+      dispatch({ type: "closeTab", id: tab.id });
+      return done("closed");
+    }
+    const ids = tabsIn(tab.cwd);
+    ids.forEach((id) => stopping.current.add(runKey(id)));
+    try {
+      const ended = await invoke<{ kept: { label: string; branch: string; reason: string }[]; archived: string[] }>("group_end", { project: s.root, group: tab.cwd });
+      ids.forEach((id) => dispatch({ type: "closeTab", id }));
+      done("ended", undefined, endDetail(ended.kept, ended.archived) || undefined);
+    } catch (raw) {
+      // src-tauri/src/worktrees.rs EndError.stopped·archived: 세션을 끝낸 뒤 실패했으면 다시 띄운다. 앞서 보관한 곳도 알린다 (리뷰 R2)
+      const err = typeof raw === "object" && raw !== null ? (raw as { stopped?: boolean; archived?: string[] }) : {};
+      if (err.stopped === true) relaunchTabs(ids);
+      else ids.forEach((id) => stopping.current.delete(runKey(id)));
+      const { code, detail } = codeError(raw);
+      done("failed", "blocked", [`${code}: ${detail}`, endDetail([], err.archived ?? [])].filter(Boolean).join(" "));
+    }
+  }
+  const closeChildRef = useRef(closeChild);
+  closeChildRef.current = closeChild;
+  useEffect(() => {
+    const unlisten = listen<{ request: string; orch: string; tab: string; mode: string; uid: string }>("orch-close", ({ payload }) => void closeChildRef.current(payload));
+    return () => void unlisten.then((u) => u());
+  }, []);
   // 열린 하위 탭이 닫히거나 단독으로 빠지면 자리를 돌려준다. 처음 읽은 뒤에는 복원한 하위 탭으로 다시 센다
   const orchSeen = useRef<Map<string, Set<string>> | null>(null);
   useEffect(() => {
@@ -1384,11 +1425,13 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
   // 없음으로 알린다 (Rust가 그 전 오케스트레이션의 답을 기다리는 요청을 취소한다)
   const headOrch = s.loaded ? (s.tabs.find((tab) => tab.orchId)?.orchId ?? null) : undefined;
   const kindsKey = JSON.stringify(choices.filter((g) => !g.orchestration).map((g) => ({ id: g.id, name: g.name, opens: g.opens ?? "worktree", description: g.description ?? null })));
+  // 하위 탭도 알린다 (작업그룹 정리 4단계, lead의 group_status·close_group): 채팅 이름의 탭 키, 폴더, 새 worktree인지
+  const childrenKey = JSON.stringify(headOrch ? s.tabs.filter((tab) => tab.parent === headOrch).map((tab) => ({ tab: childKey(tab), cwd: tab.cwd, worktree: !!tab.worktree, uid: tabUid(tab) })) : []);
   useEffect(() => {
     if (headOrch === undefined) return;
-    void invoke("orch_state", { project: s.root, orch: headOrch, kinds: headOrch ? JSON.parse(kindsKey) : [] }).catch(() => {});
-  }, [headOrch, kindsKey]);
-  useEffect(() => () => void invoke("orch_state", { project: cwd, orch: null, kinds: [] }).catch(() => {}), [cwd]);
+    void invoke("orch_state", { project: s.root, orch: headOrch, kinds: headOrch ? JSON.parse(kindsKey) : [], children: JSON.parse(childrenKey) }).catch(() => {});
+  }, [headOrch, kindsKey, childrenKey]);
+  useEffect(() => () => void invoke("orch_state", { project: cwd, orch: null, kinds: [], children: [] }).catch(() => {}), [cwd]);
   const treeCwd = activeTab?.cwd ?? cwd;
   const treeWorktree = activeTab?.worktree ?? null;
   useEffect(() => {

@@ -68,19 +68,29 @@ pub struct RequestRecord {
     pub kind_name: String,
     // 맡길 일
     pub task: String,
+    // 닫기 요청 (작업그룹 정리 4단계): action "close", 하위 탭 키, mode "tab"·"end". 열기 요청에는 없다 (예전 기록도)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RequestResult {
     pub id: String,
-    // opened · rejected · failed · cancelled
+    // opened · closed · ended · rejected · failed · cancelled
     pub result: String,
-    // failed의 까닭 (limit · timeout · setup · reload)
+    // failed의 까닭 (limit · timeout · setup · reload · closed · gone · blocked)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     // opened: 연 하위 탭 이름
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab: Option<String>,
+    // 자세한 까닭 (ended: 남긴 브랜치, blocked: 막은 것)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1046,7 +1056,7 @@ impl Chats {
                 text(lines.join("\n"), false)
             }
             // lead 도구: lead가 아닌 참여자는 이름을 알고 불러도 거절한다 (계획 확인 질문 1)
-            name @ ("list_groups" | "open_group") => match (lead, self.lead_tools.get()) {
+            name @ ("list_groups" | "open_group" | "group_status" | "close_group") => match (lead, self.lead_tools.get()) {
                 (Some(orch), Some(tools)) => {
                     let (t, error) = tools(&project, &me, &orch, name, &args);
                     text(t, error)
@@ -1303,7 +1313,7 @@ pub fn chat_members(state: tauri::State<'_, ChatsState>, project: String) -> Res
     Ok(chats_of(&state)?.members(&real(&project)))
 }
 
-// lead: 오케스트레이션 lead면 list_groups·open_group도 (orch.rs)
+// lead: 오케스트레이션 lead면 list_groups·open_group·group_status·close_group도 (orch.rs)
 fn tools(lead: bool) -> Value {
     let mut all = json!([
         {
@@ -1350,6 +1360,28 @@ fn tools(lead: bool) -> Value {
                     "task": { "type": "string", "description": "The task to hand to the new work group's sessions." }
                 },
                 "required": ["kind", "task"]
+            }
+        }));
+        list.push(json!({
+            "name": "group_status",
+            "description": "Check a work group open under your orchestration the way ending it would: per repository its branch, uncommitted changes, commits on no branch, commits not merged into the original, and what would stop ending it. Read-only.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "tab": { "type": "string", "description": "The work group name from list_groups (for example dev-1)." } },
+                "required": ["tab"]
+            }
+        }));
+        list.push(json!({
+            "name": "close_group",
+            "description": "Ask the user to close a work group open under your orchestration. mode \"tab\" closes its tab and keeps its worktree; mode \"end\" ends the work group (stops its sessions, removes its worktrees and the branches merged into the original). \
+                It is done only after the user approves in the chat; the result is posted to you. A work group opened in the project folder can only be closed with mode \"tab\".",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab": { "type": "string", "description": "The work group name from list_groups (for example dev-1)." },
+                    "mode": { "type": "string", "enum": ["tab", "end"], "description": "tab: close the tab only. end: end the work group." }
+                },
+                "required": ["tab", "mode"]
             }
         }));
     }
@@ -1952,7 +1984,7 @@ mod tests {
         chats.set_lead(&token, Some("O".into()));
         let (_, list) = rpc(json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }));
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["list_members", "post_message", "read_messages", "list_groups", "open_group"]);
+        assert_eq!(names, ["list_members", "post_message", "read_messages", "list_groups", "open_group", "group_status", "close_group"]);
         assert_eq!(call("list_groups", json!({})), "list_groups by origin/dev for O");
         chats.set_lead(&token, None);
 

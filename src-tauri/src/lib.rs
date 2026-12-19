@@ -277,6 +277,8 @@ pub fn run() {
             orch::orch_state,
             orch::orch_deliver,
             orch::orch_setup_failed,
+            orch::orch_close_start,
+            orch::orch_close_done,
             orch::chat_requests,
             orch::chat_request_answer,
             chat::chat_waiting,

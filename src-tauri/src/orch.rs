@@ -13,6 +13,11 @@
 //   실패·취소 기록으로 남긴다. 요청 상태는 메모리에만 둔다 (다시 켜면 옛 요청에는 답할 수 없다).
 // - 승인 뒤 프론트가 15초 안에 만들기를 시작하지 않으면 실패로 끝내고 예약을 돌려준다. 시작한 뒤에는 결과까지 기다린다.
 // - 맡길 일은 그 하위 탭의 세션이 모두 채팅에 들어온 뒤 한 번 보낸다 (orch_deliver).
+//
+// 작업그룹 정리 4단계 (docs/group-cleanup-plan.md): lead의 group_status(하위 탭의 끝내기 점검, 승인 없이)와 close_group(탭만 닫기·
+// 작업그룹 끝내기, 사용자 승인 뒤). 프론트가 orch_state로 하위 탭(키, 폴더, 새 worktree인지)도 알린다. 닫기 요청은 같은 요청 목록에
+// 두고, 승인하면 화면이 닫기·끝내기를 하고 결과를 알린다 (orch_close_start·orch_close_done). 프로젝트 폴더에서 연 하위는 끝낼
+// worktree가 없어 tab만 받는다 (원본 폴더를 점검·지우기에 넘기지 않는다)
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -44,10 +49,22 @@ pub struct Kind {
     pub description: Option<String>,
 }
 
+// 하위 탭 (프론트가 알린다, group_status·close_group). tab: 채팅 이름의 탭 키 (list_groups의 하위 이름), worktree: 새 worktree로 연 것
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Child {
+    pub tab: String,
+    pub cwd: String,
+    pub worktree: bool,
+    // 그 탭만의 표시 (화면마다 다른 값 + 탭 번호). 같은 이름을 다시 쓴 새 탭과 가른다: 닫기 요청은 만들 때의 이것으로만 한다 (리뷰 R1)
+    #[serde(default)]
+    pub uid: String,
+}
+
 // 프로젝트에 지금 열린 오케스트레이션
 struct Head {
     orch: String,
     kinds: Vec<Kind>,
+    children: Vec<Child>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -58,6 +75,8 @@ enum Stage {
     Busy(u64),
     // 하위 탭을 열었다 (탭 키)
     Opened(String),
+    // 닫기 요청을 승인해 화면이 하는 중 (started: 화면이 받았다. 받지 않으면 15초 뒤 실패)
+    Closing { started: bool },
     Done,
 }
 
@@ -72,6 +91,19 @@ struct Request {
     delivered: bool,
     // 준비 실패를 기록했다 (한 번만)
     setup_failed: bool,
+    // 닫기 요청이면 (하위 탭 키, "tab" 또는 "end", 그 탭의 uid). 아니면 열기 요청
+    close: Option<(String, String, String)>,
+}
+
+impl Request {
+    // 기록에 쓸 요청 내용 ("Request <id> to …")
+    fn subject(&self) -> String {
+        match &self.close {
+            Some((tab, mode, _)) if mode == "end" => format!("end the {tab} work group"),
+            Some((tab, _, _)) => format!("close the tab of {tab}"),
+            None => format!("open a {} work group", self.kind),
+        }
+    }
 }
 
 // 요청에 답한 결과
@@ -84,10 +116,12 @@ pub enum Answered {
     Full,
     // 자리를 예약했다: 프론트가 열게 한다
     Reserved { reservation: u64, orch: String, kind: String },
+    // 닫기 요청을 승인했다: 프론트가 그 하위 탭을 닫거나 끝낸다
+    Close { orch: String, tab: String, mode: String, cwd: String, uid: String },
 }
 
-// 요청이 끝난 것을 채팅에 기록할 내용: (프로젝트, 요청 번호, lead, 종류, 결과, 오류)
-pub type Finished = (PathBuf, String, String, String, &'static str, Option<String>);
+// 요청이 끝난 것을 채팅에 기록할 내용: (프로젝트, 요청 번호, lead, 요청 내용, 결과, 오류 또는 연 탭, 자세한 까닭)
+pub type Finished = (PathBuf, String, String, String, &'static str, Option<String>, Option<String>);
 
 #[derive(Default)]
 struct Inner {
@@ -115,9 +149,12 @@ impl Inner {
         self.requests.iter().find(|(_, q)| q.stage == Stage::Busy(reservation)).map(|(n, _)| n.clone())
     }
     fn finish(&mut self, n: &str, result: &'static str, error: Option<String>) -> Finished {
+        self.finish_with(n, result, error, None)
+    }
+    fn finish_with(&mut self, n: &str, result: &'static str, error: Option<String>, detail: Option<String>) -> Finished {
         let q = self.requests.get_mut(n).unwrap();
         q.stage = Stage::Done;
-        (q.project.clone(), n.to_string(), q.lead.clone(), q.kind.clone(), result, error)
+        (q.project.clone(), n.to_string(), q.lead.clone(), q.subject(), result, error, detail)
     }
     fn finish_busy(&mut self, reservation: u64, result: &'static str, error: Option<String>) -> Option<Finished> {
         let n = self.request_of(reservation)?;
@@ -182,7 +219,7 @@ impl Orchs {
                 Ok(inner.request_of(id).map(|n| {
                     let q = inner.requests.get_mut(&n).unwrap();
                     q.stage = Stage::Opened(tab.to_string());
-                    (q.project.clone(), n.clone(), q.lead.clone(), q.kind.clone(), "opened", Some(tab.to_string()))
+                    (q.project.clone(), n.clone(), q.lead.clone(), q.subject(), "opened", Some(tab.to_string()), None)
                 }))
             }
             Some(r) => {
@@ -223,16 +260,19 @@ impl Orchs {
         inner.reservations.clear();
         let mut done: Vec<Finished> = ids.into_iter().filter_map(|id| inner.finish_busy(id, "failed", Some("reload".into()))).collect();
         done.extend(inner.fail_undelivered(|_| true, "reload"));
+        // 닫기를 하던 화면도 없어졌다
+        let closing: Vec<String> = inner.requests.iter().filter(|(_, q)| matches!(q.stage, Stage::Closing { .. })).map(|(n, _)| n.clone()).collect();
+        done.extend(closing.into_iter().map(|n| inner.finish(&n, "failed", Some("reload".into()))));
         done
     }
 
     // 프로젝트에 지금 열린 오케스트레이션과 열 수 있는 종류 (없으면 None). 오케스트레이션이 바뀌거나 없어지면 그 전 오케스트레이션의
     // 답을 기다리는 요청을 취소로 끝낸다 (기록할 내용)
-    pub fn set_head(&self, project: &Path, head: Option<(String, Vec<Kind>)>) -> Vec<Finished> {
+    pub fn set_head(&self, project: &Path, head: Option<(String, Vec<Kind>, Vec<Child>)>) -> Vec<Finished> {
         let mut inner = self.0.lock().unwrap();
-        let orch = head.as_ref().map(|(o, _)| o.clone());
+        let orch = head.as_ref().map(|(o, _, _)| o.clone());
         match head {
-            Some((orch, kinds)) => inner.heads.insert(project.to_path_buf(), Head { orch, kinds }),
+            Some((orch, kinds, children)) => inner.heads.insert(project.to_path_buf(), Head { orch, kinds, children }),
             None => inner.heads.remove(project),
         };
         let gone: Vec<String> = inner.requests.iter().filter(|(_, q)| q.project == project && q.stage == Stage::Open && Some(&q.orch) != orch.as_ref()).map(|(n, _)| n.clone()).collect();
@@ -245,6 +285,69 @@ impl Orchs {
     // 프로젝트에 지금 열린 오케스트레이션과 종류
     pub fn head(&self, project: &Path) -> Option<(String, Vec<Kind>)> {
         self.0.lock().unwrap().heads.get(project).map(|h| (h.orch.clone(), h.kinds.clone()))
+    }
+
+    // 그 오케스트레이션의 하위 탭 (group_status·close_group)
+    pub fn child(&self, project: &Path, orch: &str, tab: &str) -> Option<Child> {
+        let inner = self.0.lock().unwrap();
+        inner.heads.get(project).filter(|h| h.orch == orch).and_then(|h| h.children.iter().find(|c| c.tab == tab).cloned())
+    }
+
+    // lead의 닫기 요청을 만든다 (열림): 요청 번호. mode는 "tab"(탭만 닫기, worktree는 남음) 또는 "end"(작업그룹 끝내기).
+    // 지금 열린 오케스트레이션의 하위 탭이 아니면, 프로젝트 폴더에서 연 하위에 end면 요청을 만들지 않고 오류
+    pub fn request_close(&self, project: &Path, orch: &str, lead: &str, tab: &str, mode: &str) -> Result<String, String> {
+        let mut inner = self.0.lock().unwrap();
+        let head = inner.heads.get(project).filter(|h| h.orch == orch).ok_or("This orchestration is no longer open.")?;
+        let child = head.children.iter().find(|c| c.tab == tab).ok_or_else(|| format!("\"{tab}\" is not a work group open under your orchestration. See list_groups."))?;
+        match mode {
+            "tab" => {}
+            "end" if !child.worktree => {
+                return Err(format!("{tab} opened in the project folder, so it has no worktree to end. Use mode \"tab\" to close its tab."));
+            }
+            "end" => {}
+            _ => return Err("mode must be \"tab\" or \"end\".".into()),
+        }
+        let n = loop {
+            let n = request_id();
+            if !inner.requests.contains_key(&n) {
+                break n;
+            }
+        };
+        let close = Some((tab.to_string(), mode.to_string(), child.uid.clone()));
+        inner.requests.insert(n.clone(), Request { project: project.to_path_buf(), orch: orch.into(), lead: lead.into(), kind: String::new(), task: String::new(), stage: Stage::Open, delivered: false, setup_failed: false, close });
+        Ok(n)
+    }
+
+    // 화면이 승인한 닫기를 받았다 (15초 안에. 받지 않았으면 실패로 끝난 뒤라 "closed")
+    pub fn close_start(&self, n: &str) -> Result<(), String> {
+        let mut inner = self.0.lock().unwrap();
+        match inner.requests.get_mut(n).map(|q| &mut q.stage) {
+            Some(Stage::Closing { started }) if !*started => {
+                *started = true;
+                Ok(())
+            }
+            _ => Err("closed".into()),
+        }
+    }
+
+    // 승인 뒤 15초가 지났다: 화면이 받지 않았으면 실패로 끝낸다
+    pub fn close_timeout(&self, n: &str) -> Option<Finished> {
+        let mut inner = self.0.lock().unwrap();
+        matches!(inner.requests.get(n).map(|q| &q.stage), Some(Stage::Closing { started: false })).then(|| inner.finish(n, "failed", Some("timeout".into())))
+    }
+
+    // 화면이 닫기·끝내기를 마쳤다: result는 closed·ended·failed, error는 failed의 까닭(gone·blocked), detail은 남긴 브랜치나 막은 까닭
+    pub fn close_done(&self, n: &str, result: &str, error: Option<String>, detail: Option<String>) -> Option<Finished> {
+        let mut inner = self.0.lock().unwrap();
+        if !matches!(inner.requests.get(n).map(|q| &q.stage), Some(Stage::Closing { .. })) {
+            return None;
+        }
+        let result = match result {
+            "closed" => "closed",
+            "ended" => "ended",
+            _ => "failed",
+        };
+        Some(inner.finish_with(n, result, error, detail))
     }
 
     // 열린 하위 탭 키 (list_groups)
@@ -265,7 +368,7 @@ impl Orchs {
                 break n;
             }
         };
-        inner.requests.insert(n.clone(), Request { project: project.to_path_buf(), orch: orch.into(), lead: lead.into(), kind: kind.into(), task: task.into(), stage: Stage::Open, delivered: false, setup_failed: false });
+        inner.requests.insert(n.clone(), Request { project: project.to_path_buf(), orch: orch.into(), lead: lead.into(), kind: kind.into(), task: task.into(), stage: Stage::Open, delivered: false, setup_failed: false, close: None });
         Ok((n, name))
     }
 
@@ -288,13 +391,22 @@ impl Orchs {
         let Some(q) = inner.requests.get(n).filter(|q| q.project == project && q.stage == Stage::Open) else {
             return Err("closed".into());
         };
-        let (orch, kind) = (q.orch.clone(), q.kind.clone());
+        let (orch, kind, close) = (q.orch.clone(), q.kind.clone(), q.close.clone());
         if !approve {
             return Ok((Answered::Rejected, Some(inner.finish(n, "rejected", None))));
         }
         // 요청한 오케스트레이션이 지금 열린 것이 아니면 취소 (리뷰 R4)
         if inner.heads.get(project).is_none_or(|h| h.orch != orch) {
             return Ok((Answered::Cancelled, Some(inner.finish(n, "cancelled", None))));
+        }
+        // 닫기: 그 하위 탭이 아직 있으면 화면이 한다 (자리는 쓰지 않는다)
+        // 그 하위 탭이 만들 때의 그 탭(uid)일 때만: 같은 이름을 다시 쓴 새 탭이면 없어진 것으로 본다 (리뷰 R1)
+        if let Some((tab, mode, uid)) = close {
+            let Some(child) = inner.heads.get(project).and_then(|h| h.children.iter().find(|c| c.tab == tab && c.uid == uid).cloned()) else {
+                return Ok((Answered::Cancelled, Some(inner.finish(n, "failed", Some("gone".into())))));
+            };
+            inner.requests.get_mut(n).unwrap().stage = Stage::Closing { started: false };
+            return Ok((Answered::Close { orch, tab, mode, cwd: child.cwd, uid }, None));
         }
         inner.expire(now);
         let key = (project.to_path_buf(), orch.clone());
@@ -343,7 +455,7 @@ impl Orchs {
         let mut inner = self.0.lock().unwrap();
         let q = inner.requests.get_mut(n).filter(|q| matches!(q.stage, Stage::Opened(_)) && !q.delivered && !q.setup_failed)?;
         q.setup_failed = true;
-        Some((q.project.clone(), n.to_string(), q.lead.clone(), q.kind.clone(), "failed", Some("setup".into())))
+        Some((q.project.clone(), n.to_string(), q.lead.clone(), q.subject(), "failed", Some("setup".into()), None))
     }
 
     // 채팅을 지웠다: 답을 기다리는 요청을 취소로 끝낸다
@@ -410,12 +522,17 @@ pub fn orch_failed(app: tauri::AppHandle, state: tauri::State<'_, Orchs>, reserv
 // 요청 결과를 채팅에 기록한다 (lead에게 알림). 바뀐 요청 목록을 화면·폰에 알린다
 pub fn finished(app: &tauri::AppHandle, done: Vec<Finished>, via: Option<&str>) {
     let Some(chats) = app.state::<crate::chat::ChatsState>().0.clone() else { return };
-    for (project, id, lead, kind, result, error) in done {
+    for (project, id, lead, subject, result, error, detail) in done {
         // opened면 error 자리에 연 탭 이름이 있다
         let (error, tab) = if result == "opened" { (None, error) } else { (error, None) };
-        let what = format!("Request {id} to open a {kind} work group");
+        let what = format!("Request {id} to {subject}");
+        let more = detail.as_deref().map(|d| format!(" {d}")).unwrap_or_default();
         let text = match (result, error.as_deref()) {
             ("opened", _) => format!("{what} was approved: opened {}. Your task is sent to its sessions when they join the chat.", tab.as_deref().unwrap_or("?")),
+            ("closed", _) => format!("{what} was approved: its tab was closed. Its worktree, if any, is kept."),
+            ("ended", _) => format!("{what} was approved: the work group was ended.{more}"),
+            ("failed", Some("gone")) => format!("{what} failed: that work group is no longer open."),
+            ("failed", Some("blocked")) => format!("{what} was approved but not done:{more}"),
             ("rejected", _) => format!("{what} was rejected by the user."),
             ("cancelled", _) => format!("{what} was cancelled: the orchestration was closed or the chat was cleared."),
             ("failed", Some("closed")) => format!("{what}: the orchestration or its project was closed before the task was sent, so it was not sent."),
@@ -423,9 +540,9 @@ pub fn finished(app: &tauri::AppHandle, done: Vec<Finished>, via: Option<&str>) 
             ("failed", Some("limit")) => format!("{what} failed: the orchestration already has the most work groups allowed."),
             ("failed", Some("timeout")) => format!("{what} failed: ddak did not start opening it in time."),
             ("failed", Some("setup")) => format!("{what}: its setup failed, so the task was not sent yet. It is sent if the user runs the setup again."),
-            _ => format!("{what} failed."),
+            _ => format!("{what} failed.{more}"),
         };
-        let record = RequestResult { id, result: result.into(), error, tab };
+        let record = RequestResult { id, result: result.into(), error, tab, detail };
         if let Err(e) = chats.post_note(&project, USER, &text, vec![lead], Record::RequestResult(record), via) {
             eprintln!("요청 결과를 기록하지 못함: {e}");
         }
@@ -440,12 +557,12 @@ fn changed(app: &tauri::AppHandle, project: &Path) {
 
 // 프론트가 알린다: 이 프로젝트에 지금 열린 오케스트레이션과 하위로 열 수 있는 종류 (없으면 orch가 null)
 #[tauri::command]
-pub fn orch_state(app: tauri::AppHandle, state: tauri::State<'_, Orchs>, project: String, orch: Option<String>, kinds: Vec<Kind>) {
-    let done = state.set_head(&real(&project), orch.map(|o| (o, kinds)));
+pub fn orch_state(app: tauri::AppHandle, state: tauri::State<'_, Orchs>, project: String, orch: Option<String>, kinds: Vec<Kind>, children: Option<Vec<Child>>) {
+    let done = state.set_head(&real(&project), orch.map(|o| (o, kinds, children.unwrap_or_default())));
     finished(&app, done, None);
 }
 
-// lead 도구 (chat.rs가 lead인 참여자의 호출만 넘긴다): list_groups · open_group
+// lead 도구 (chat.rs가 lead인 참여자의 호출만 넘긴다): list_groups · open_group · group_status · close_group
 pub fn lead_tools(app: tauri::AppHandle) -> crate::chat::LeadTools {
     Box::new(move |project, me, orch, tool, args| lead_tool(&app, project, me, orch, tool, args))
 }
@@ -491,8 +608,45 @@ fn lead_tool(app: &tauri::AppHandle, project: &Path, me: &str, orch: &str, tool:
                 orchs.drop_request(&n);
                 return ("The chat room is not available.".into(), true);
             };
-            let record = RequestRecord { id: n.clone(), member: me.into(), kind: kind.into(), kind_name: name.clone(), task: task.into() };
+            let record = RequestRecord { id: n.clone(), member: me.into(), kind: kind.into(), kind_name: name.clone(), task: task.into(), action: None, tab: None, mode: None };
             let text = format!("Request {n}: open a {name} work group under the orchestration for this task: {task}");
+            if let Err(e) = chats.post_note(project, me, &text, vec![USER.to_string()], Record::Request(record), None) {
+                orchs.drop_request(&n);
+                return (format!("Could not post the request: {e}"), true);
+            }
+            changed(app, project);
+            (format!("Asked the user to approve request {n}. The result is posted to you in the chat; do not ask again meanwhile."), false)
+        }
+        "group_status" => {
+            let tab = args.get("tab").and_then(serde_json::Value::as_str).unwrap_or("").trim();
+            let Some(child) = orchs.child(project, orch, tab) else {
+                return (format!("\"{tab}\" is not a work group open under your orchestration. See list_groups."), true);
+            };
+            if !child.worktree {
+                return (format!("{tab} opened in the project folder, so it has no worktree to end. close_group with mode \"tab\" closes its tab."), false);
+            }
+            match crate::worktrees::status_report(&project.to_string_lossy(), &child.cwd) {
+                Ok(report) => (format!("{tab}:\n{report}"), false),
+                Err(e) => (format!("Could not check {tab}: {}", e.detail), true),
+            }
+        }
+        "close_group" => {
+            let tab = args.get("tab").and_then(serde_json::Value::as_str).unwrap_or("").trim();
+            let mode = args.get("mode").and_then(serde_json::Value::as_str).unwrap_or("").trim();
+            let n = match orchs.request_close(project, orch, me, tab, mode) {
+                Ok(n) => n,
+                Err(e) => return (e, true),
+            };
+            let Some(chats) = app.state::<crate::chat::ChatsState>().0.clone() else {
+                orchs.drop_request(&n);
+                return ("The chat room is not available.".into(), true);
+            };
+            let record = RequestRecord { id: n.clone(), member: me.into(), kind: String::new(), kind_name: tab.into(), task: String::new(), action: Some("close".into()), tab: Some(tab.into()), mode: Some(mode.into()) };
+            let text = if mode == "end" {
+                format!("Request {n}: end the {tab} work group (stop its sessions, remove its worktrees and the branches merged into the original; keep the rest).")
+            } else {
+                format!("Request {n}: close the tab of {tab} (stop its sessions; its worktree, if any, is kept).")
+            };
             if let Err(e) = chats.post_note(project, me, &text, vec![USER.to_string()], Record::Request(record), None) {
                 orchs.drop_request(&n);
                 return (format!("Could not post the request: {e}"), true);
@@ -502,6 +656,18 @@ fn lead_tool(app: &tauri::AppHandle, project: &Path, me: &str, orch: &str, tool:
         }
         other => (format!("Unknown tool: {other}"), true),
     }
+}
+
+// 화면이 승인한 닫기를 받았다
+#[tauri::command]
+pub fn orch_close_start(state: tauri::State<'_, Orchs>, request: String) -> Result<(), String> {
+    state.close_start(&request)
+}
+
+// 화면이 닫기·끝내기를 마쳤다 (closed·ended·failed)
+#[tauri::command]
+pub fn orch_close_done(app: tauri::AppHandle, state: tauri::State<'_, Orchs>, request: String, result: String, error: Option<String>, detail: Option<String>) {
+    finished(&app, state.close_done(&request, &result, error, detail).into_iter().collect(), None);
 }
 
 // 답을 기다리는 요청 번호 (채팅 패널이 이것에만 버튼을 보인다)
@@ -521,6 +687,17 @@ pub fn answer_request(app: &tauri::AppHandle, project: &Path, request: &str, app
     let orchs = app.state::<Orchs>();
     let (answered, done) = orchs.answer(project, request, approve, max(app), Instant::now())?;
     finished(app, done.into_iter().collect(), via);
+    if let Answered::Close { orch, tab, mode, cwd, uid } = &answered {
+        changed(app, project);
+        let _ = app.emit("orch-close", json!({ "project": project, "request": request, "orch": orch, "tab": tab, "mode": mode, "cwd": cwd, "uid": uid }));
+        let (app, request) = (app.clone(), request.to_string());
+        std::thread::spawn(move || {
+            std::thread::sleep(WAIT);
+            let done = app.state::<Orchs>().close_timeout(&request);
+            finished(&app, done.into_iter().collect(), None);
+        });
+        return Ok(());
+    }
     if let Answered::Reserved { reservation, orch, kind } = answered {
         changed(app, project);
         let _ = app.emit("orch-open", json!({ "project": project, "request": request, "orch": orch, "kind": kind, "reservation": reservation }));
@@ -626,7 +803,7 @@ mod tests {
         let t0 = Instant::now();
         // 열린 오케스트레이션이 아니면, 모르는 종류면 요청을 만들지 않는다
         assert!(o.request(p, "O", "orch/lead", "dev", "x").is_err());
-        o.set_head(p, Some(("O".into(), kinds())));
+        o.set_head(p, Some(("O".into(), kinds(), Vec::new())));
         assert!(o.request(p, "X", "orch/lead", "dev", "x").is_err(), "다른 오케스트레이션");
         assert!(o.request(p, "O", "orch/lead", "nope", "x").is_err(), "모르는 종류");
         let (a, name) = o.request(p, "O", "orch/lead", "dev", "task a").unwrap();
@@ -668,15 +845,66 @@ mod tests {
         assert!(o.deliver(p, &a, |_| true).is_some(), "보내지 못했으면 되돌린다");
     }
 
+    // lead의 닫기 요청 (작업그룹 정리 4단계): 지금 오케스트레이션의 하위 탭만, 프로젝트 폴더에서 연 하위는 tab만. 승인하면 화면이
+    // 받아(close_start) 결과를 알린다(close_done). 15초 안에 받지 않으면 실패, 그새 탭이 없어졌으면 실패(gone), 거절·새로 고침도 끝낸다
+    #[test]
+    fn close_requests_follow_answers() {
+        let o = Orchs::default();
+        let p = Path::new("/p");
+        let t0 = Instant::now();
+        let children = vec![Child { tab: "wt-1".into(), cwd: "/w/wt-1".into(), worktree: true, uid: "P:9".into() }, Child { tab: "pg-1".into(), cwd: "/p".into(), worktree: false, uid: "P:3".into() }];
+        o.set_head(p, Some(("O".into(), kinds(), children.clone())));
+        assert!(o.request_close(p, "O", "orch/lead", "nope", "tab").is_err(), "하위가 아님");
+        assert!(o.request_close(p, "O", "orch/lead", "pg-1", "end").unwrap_err().contains("project folder"), "프로젝트 폴더 하위는 end 없음");
+        assert!(o.request_close(p, "O", "orch/lead", "wt-1", "delete").is_err(), "모르는 mode");
+        assert!(o.request_close(p, "X", "orch/lead", "wt-1", "tab").is_err(), "다른 오케스트레이션");
+        let a = o.request_close(p, "O", "orch/lead", "wt-1", "end").unwrap();
+        assert_eq!(o.open_requests(p), [a.clone()]);
+        let (r, done) = o.answer(p, &a, true, 1, t0).unwrap();
+        assert_eq!(r, Answered::Close { orch: "O".into(), tab: "wt-1".into(), mode: "end".into(), cwd: "/w/wt-1".into(), uid: "P:9".into() });
+        assert!(done.is_none() && o.open_requests(p).is_empty());
+        assert_eq!(o.count(p, "O", 1, t0).used, 0, "닫기는 자리를 쓰지 않음");
+        o.close_start(&a).unwrap();
+        assert!(o.close_start(&a).is_err(), "한 번만 받음");
+        assert!(o.close_timeout(&a).is_none(), "받았으면 시간으로 끝내지 않음");
+        let done = o.close_done(&a, "ended", None, Some("Kept branches: x.".into())).unwrap();
+        assert_eq!((done.3.as_str(), done.4, done.6.as_deref()), ("end the wt-1 work group", "ended", Some("Kept branches: x.")));
+        assert!(o.close_done(&a, "ended", None, None).is_none(), "끝난 요청");
+        // 거절
+        let b = o.request_close(p, "O", "orch/lead", "pg-1", "tab").unwrap();
+        let (r, done) = o.answer(p, &b, false, 1, t0).unwrap();
+        assert_eq!((r, done.unwrap().4), (Answered::Rejected, "rejected"));
+        // 화면이 받지 않음 → 실패
+        let c = o.request_close(p, "O", "orch/lead", "pg-1", "tab").unwrap();
+        o.answer(p, &c, true, 1, t0).unwrap();
+        assert_eq!(o.close_timeout(&c).unwrap().5.as_deref(), Some("timeout"));
+        assert!(o.close_start(&c).is_err());
+        // 승인할 때 그 하위가 없어졌으면 실패(gone)
+        let d = o.request_close(p, "O", "orch/lead", "wt-1", "tab").unwrap();
+        o.set_head(p, Some(("O".into(), kinds(), vec![children[1].clone()])));
+        let (r, done) = o.answer(p, &d, true, 1, t0).unwrap();
+        assert_eq!((r, done.unwrap().5.as_deref()), (Answered::Cancelled, Some("gone")));
+        // 요청한 뒤 그 탭을 닫고 같은 이름(pg-1)의 새 탭을 열었으면, 옛 요청을 승인해도 새 탭을 닫지 않는다 (리뷰 R1)
+        let f = o.request_close(p, "O", "orch/lead", "pg-1", "tab").unwrap();
+        o.set_head(p, Some(("O".into(), kinds(), vec![Child { tab: "pg-1".into(), cwd: "/p".into(), worktree: false, uid: "P:12".into() }])));
+        let (r, done) = o.answer(p, &f, true, 1, t0).unwrap();
+        assert_eq!((r, done.unwrap().5.as_deref()), (Answered::Cancelled, Some("gone")));
+        // 하던 닫기는 새로 고침으로 실패
+        let e = o.request_close(p, "O", "orch/lead", "pg-1", "tab").unwrap();
+        o.answer(p, &e, true, 1, t0).unwrap();
+        o.close_start(&e).unwrap();
+        assert!(o.new_page().iter().any(|f| f.1 == e && f.5.as_deref() == Some("reload")));
+    }
+
     #[test]
     fn requests_end_on_timeout_close_and_clear() {
         let o = Orchs::default();
         let p = Path::new("/p");
         let t0 = Instant::now();
-        o.set_head(p, Some(("O".into(), kinds())));
+        o.set_head(p, Some(("O".into(), kinds(), Vec::new())));
         // 앱을 다시 켜도(새 Orchs) 요청 id가 겹치지 않는다 (3단계 리뷰 R1: 1부터 다시 매겨 옛 카드가 새 요청에 답했다)
         let again = Orchs::default();
-        again.set_head(p, Some(("O".into(), kinds())));
+        again.set_head(p, Some(("O".into(), kinds(), Vec::new())));
         assert_ne!(o.request(p, "O", "l", "dev", "x").unwrap().0, again.request(p, "O", "l", "dev", "x").unwrap().0);
         o.cancel_project(p);
         // 승인 뒤 시작하지 않으면 시간 초과로 실패, 자리도 돌려준다
@@ -713,9 +941,9 @@ mod tests {
         assert_eq!(got, want);
         assert_eq!(o.answer(p, &c, true, 2, t0).unwrap_err(), "closed");
         // 같은 오케스트레이션을 다시 알리면 그대로
-        o.set_head(p, Some(("O".into(), kinds())));
+        o.set_head(p, Some(("O".into(), kinds(), Vec::new())));
         let (d, _) = o.request(p, "O", "l", "dev", "x").unwrap();
-        o.set_head(p, Some(("O".into(), kinds())));
+        o.set_head(p, Some(("O".into(), kinds(), Vec::new())));
         assert_eq!(o.open_requests(p), vec![d.clone()]);
         // 채팅을 지우면 취소
         assert_eq!(o.cancel_project(p).iter().map(|x| x.1.clone()).collect::<Vec<_>>(), vec![d]);

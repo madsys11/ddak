@@ -40,7 +40,7 @@ import { API_VERSION as PHONE_API, ApiError as PhoneApiError, api as phoneApi } 
 import type { Info, PushInfo } from "./mobile/api";
 import { en } from "./i18n/en";
 import { type PaneSession, type Tab, bundled, chatGroupOf, claimsGone, commandOf, followSession, fromSaved, groupRows, hideGroupRows, leadPane, markLine, newPaneSession, restartReleasedBy, switchedSession, tabState, toSaved, withModel } from "./workspaceState";
-import { RequestChoices } from "./orchRequest";
+import { RequestChoices, endDetail } from "./orchRequest";
 import { newest } from "./Sidebar";
 import { screenPixelRatio, setZoomFactor } from "./zoom";
 import { ORCH_BUNDLE, involved as chatInvolved, NO_FILTER, applyFilter, chipMembers, everyoneMention, groupOf, groupsIn, loadFilter, saveFilter } from "./chatFilter";
@@ -3089,6 +3089,16 @@ async function testGroupListUnit() {
 const EMPTY_STATE_FOR_CLAIMS = { loaded: true, active: 5, nextId: 20, tabs: [], sessions: {} };
 function testWorkspaceStateUnit() {
   const session = { name: "s", command: "", args: [], resume: null, readOnly: false, shiftEnter: null };
+  // lead의 끝내기 결과 글 (작업그룹 정리 4단계 리뷰 R2): 남긴 브랜치와 보관한 곳을 함께, 없으면 빈 글
+  {
+    const both = endDetail([{ label: "", branch: "ddak/g-1", reason: "unmerged" }], ["/archive/a", "/archive/b"]);
+    const onlySaved = endDetail([], ["/archive/kept-change"]);
+    check(
+      "작업 상태: lead의 끝내기 결과에 남긴 브랜치와 보관한 곳을 함께 (없으면 빈 글)",
+      both === "Kept branches: (project) ddak/g-1 (unmerged). Uncommitted changes were saved to: /archive/a, /archive/b." && onlySaved === "Uncommitted changes were saved to: /archive/kept-change." && endDetail([], []) === "",
+      `${both} | ${onlySaved}`,
+    );
+  }
   // 폴더 표시 풀기 (리뷰 R4 새 범위): 옛 탭(번호 11)을 닫은 상태의 풀기가 늦게 돌아 그 사이 같은 폴더를 다시 쓴 새 탭(번호 12)이
   // 생겼어도, 푸는 것은 옛 탭의 11뿐이다 (한 렌더로 합쳐져도, 따로 돌아도). 표시는 저장하지 않는다
   {
@@ -6845,6 +6855,56 @@ async function testOrchestration(root: string, first: Terminal) {
     wtRow()?.click();
     const secondPick = await waitFor("둘째 줄", () => ws().querySelector(".tab.active .tab-title")?.textContent === wtName, 3000).then(() => true, () => false);
     check("작업그룹 목록: 다른 줄을 잇달아 눌러도 매번 그 탭으로", firstPick && secondPick, `${firstPick} ${secondPick} ${ws().querySelector(".tab.active .tab-title")?.textContent}`);
+
+    // 작업그룹 정리 4단계 (docs/group-cleanup-plan.md): lead의 group_status(승인 없이 점검)와 close_group(승인 뒤 탭 닫기·끝내기).
+    // 프로젝트 폴더에서 연 pg는 끝낼 worktree가 없어 점검은 그 말만, end는 요청 없이 거절, tab은 승인하면 탭을 닫음.
+    // worktree로 연 wt는 끝내기 점검을 글로 받고, end를 승인하면 세션을 끝내고 worktree를 지운 뒤 탭을 닫음 (결과 ended)
+    const closeChildTitles = () => [...ws().querySelectorAll<HTMLElement>(".tab[data-orch=child] .tab-title")].map((el) => el.textContent ?? "");
+    const lead4 = (await members()).filter((n) => n.startsWith("orch/lead")).pop() ?? "orch/lead";
+    const wtCwd = ws().querySelector<HTMLElement>(`.tab[data-orch=child] .tab-title[title]`) ? [...ws().querySelectorAll<HTMLElement>(".tab[data-orch=child] .tab-title")].find((el) => el.textContent === wtName)?.title ?? "" : "";
+    const pgStatus = await call(lead4, "group_status", { tab: pgName });
+    const wtStatus = await call(lead4, "group_status", { tab: wtName });
+    const pgEnd = await call(lead4, "close_group", { tab: pgName, mode: "end" });
+    const openBefore = await invoke<string[]>("chat_requests", { project: root });
+    check(
+      "작업그룹 정리 4단계: lead의 group_status는 프로젝트 폴더 하위면 끝낼 것 없음, worktree 하위면 저장소별 상태와 막는 것, 프로젝트 폴더 하위의 end는 요청 없이 거절",
+      !pgStatus[1] && pgStatus[0].includes("project folder") && !wtStatus[1] && wtStatus[0].includes("uncommitted changes") && wtStatus[0].includes("Ending it is not blocked") && pgEnd[1] && pgEnd[0].includes("project folder") && openBefore.length === 0,
+      `${pgStatus[0]} | ${wtStatus[0]} | ${pgEnd.join(" ")} | ${openBefore}`,
+    );
+    const askClose = async (tab: string, mode: string) => /request ([0-9a-f]+)\./.exec((await call(lead4, "close_group", { tab, mode }))[0])?.[1] ?? "";
+    // 옛 닫기 요청은 같은 이름으로 다시 연 새 탭을 닫지 않는다 (리뷰 R1): pg 탭 닫기를 요청한 뒤 그 탭을 직접 닫고 pg를 다시 열면
+    // 같은 이름(pg-1)이 된다. 옛 요청을 승인하면 결과는 failed(gone)이고 새 탭은 남는다
+    const c0 = await askClose(pgName, "tab");
+    const pgTabEl = () => [...ws().querySelectorAll<HTMLElement>(".tab[data-orch=child]")].find((el) => el.querySelector(".tab-title")?.textContent === pgName);
+    pgTabEl()?.querySelector<HTMLElement>(".tab-close")?.click();
+    await waitFor("pg 탭 닫힘", () => !pgTabEl(), 3000).catch(() => null);
+    await openAdd();
+    menuItem("orch-add:pg")?.click();
+    const reopenedPg = await waitFor("pg 다시 엶", () => pgTabEl(), 5000).catch(() => null);
+    await sleep(500);
+    (await waitFor("옛 요청 버튼", () => reqEl(c0)?.querySelector<HTMLButtonElement>("[data-action=request-open]:not(:disabled)"), 5000).catch(() => null))?.click();
+    const c0Done = await waitAsync("옛 요청 결과", async () => ((r) => r?.result === "failed" && r)(await resultOf(c0)), 8000).catch(() => null);
+    check(
+      "작업그룹 정리 4단계: 닫기 요청 뒤 같은 이름으로 다시 연 새 탭은 옛 요청을 승인해도 닫지 않음 (결과 failed·gone)",
+      !!reopenedPg && c0Done?.error === "gone" && !!pgTabEl(),
+      `${!!reopenedPg} ${JSON.stringify(c0Done)} ${closeChildTitles()}`,
+    );
+    const c1 = await askClose(pgName, "tab");
+    const closeBtn = await waitFor("닫기 요청 버튼", () => reqEl(c1)?.querySelector<HTMLButtonElement>("[data-action=request-open]:not(:disabled)"), 5000).catch(() => null);
+    const closeCard = `${reqEl(c1)?.dataset.requestAction} ${closeBtn?.textContent}`;
+    closeBtn?.click();
+    const c1Done = await waitAsync("탭 닫기 결과", async () => ((r) => r?.result === "closed" && r)(await resultOf(c1)), 8000).catch(() => null);
+    const pgGone = !closeChildTitles().includes(pgName);
+    check("작업그룹 정리 4단계: close_group tab은 승인 카드(Close Tab)로 묻고, 승인하면 그 하위 탭을 닫음 (결과 closed)", closeCard === "close-tab Close Tab" && !!c1Done && pgGone, `${closeCard} ${JSON.stringify(c1Done)} ${closeChildTitles()}`);
+    const c2 = await askClose(wtName, "end");
+    (await waitFor("끝내기 요청 버튼", () => reqEl(c2)?.querySelector<HTMLButtonElement>("[data-action=request-open]:not(:disabled)"), 5000).catch(() => null))?.click();
+    const c2Done = await waitAsync("끝내기 결과", async () => ((r) => (r?.result === "ended" || r?.result === "failed") && r)(await resultOf(c2)), 20000).catch(() => null);
+    const wtFolder = wtCwd ? (await run(first, `test -e "${wtCwd}" && echo wt-there || echo wt-gone`)).map((l) => l.trim()) : [];
+    check(
+      "작업그룹 정리 4단계: close_group end를 승인하면 세션을 끝내고 worktree를 지운 뒤 탭을 닫음 (결과 ended)",
+      c2Done?.result === "ended" && !closeChildTitles().includes(wtName) && wtFolder.includes("wt-gone"),
+      `${JSON.stringify(c2Done)} ${closeChildTitles()} ${wtCwd} ${wtFolder}`,
+    );
 
     // 한 번도 고르지 않은 프로젝트를 펼치면 저장된 상태로 목록 (상태 점 없음, 터미널은 띄우지 않음, 리뷰 R2). 누르면 그 탭으로
     await run(first, `mkdir -p "${savedProj}"`);

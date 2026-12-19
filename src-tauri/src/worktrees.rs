@@ -257,6 +257,8 @@ fn plan(repos: &[Repo], commons: &[String], dest: &Path, name: &str) -> Vec<Step
 
 // home: ~/.ddak (테스트는 임시 폴더). in_use: 그 작업그룹 폴더를 지금 쓰는지 (프론트의 탭, ddak 터미널. 남은 것을 다시 쓸 때)
 // taken: 다른 탭이 쓰는 작업그룹 이름 (그 이름의 폴더는 다시 쓰지도 새로 만들지도 않는다, group_create)
+// 시험용: 끝내는 중인 폴더 없이 (앱은 create_claimed)
+#[cfg(test)]
 fn create(home: &Path, project: &str, prefix: &str, in_use: &dyn Fn(&Path) -> bool, taken: &[String]) -> Result<Created, CodeError> {
     create_with(home, project, prefix, in_use, taken, &|_| false)
 }
@@ -669,6 +671,40 @@ fn status_of(dest: &Path, root: &Path, made: &[Made], recorded: bool) -> Result<
     }
     unknown.sort();
     Ok(GroupStatus { repos, recorded, unknown })
+}
+
+// lead의 group_status (orch.rs, docs/group-cleanup-plan.md 4단계): 끝내기와 같은 점검을 글로. 저장소마다 브랜치·커밋 안 한 변경·
+// 브랜치에 없는 커밋·원본에 병합 안 된 커밋, 그리고 끝내기를 막는 것
+pub fn status_report(project: &str, group: &str) -> Result<String, CodeError> {
+    let st = status(&ddak_home()?, project, group)?;
+    let mut lines = Vec::new();
+    for r in &st.repos {
+        let label = if r.label.is_empty() { "(project)" } else { r.label.as_str() };
+        let state = if let Some(e) = &r.error {
+            format!("could not check: {e}")
+        } else if r.missing {
+            "worktree already removed".into()
+        } else if r.incomplete {
+            "not a complete worktree (.git missing)".into()
+        } else {
+            format!("{} uncommitted changes, {} commits on no branch, {} commits not merged into the original", r.changes, r.unsaved, r.unmerged)
+        };
+        lines.push(format!("- {label} ({}): {state}", r.branch.as_deref().unwrap_or("no branch")));
+    }
+    if !st.unknown.is_empty() {
+        lines.push(format!("Other items in the work group folder: {}", st.unknown.join(", ")));
+    }
+    if !st.recorded {
+        lines.push("Made by an older version: ending keeps all its branches.".into());
+    }
+    lines.push(match st.blocked() {
+        None => "Ending it is not blocked. Branches not merged into the original are kept.".into(),
+        Some(("dirty", items)) => format!("Ending is blocked by uncommitted changes in: {items}. Commit them, or the user can archive and end from the ddak window."),
+        Some(("unsaved", items)) => format!("Ending is blocked by commits on no branch in: {items}. Create a branch for them first."),
+        Some(("unknown", items)) => format!("Ending is blocked by other items in the work group folder: {items}. Move or delete them first."),
+        Some((code, items)) => format!("Ending is blocked ({code}): {items}"),
+    });
+    Ok(lines.join("\n"))
 }
 
 fn status(home: &Path, project: &str, group: &str) -> Result<GroupStatus, CodeError> {
