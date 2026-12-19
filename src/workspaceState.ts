@@ -28,6 +28,9 @@ export type Tab = {
   doc?: DocTab;
   orchId?: string;
   parent?: string;
+  // 이 탭을 만들 때 작업그룹 만들기가 준 폴더 표시의 세대 번호 (src-tauri/src/worktrees.rs Claims). 이번 실행에서만 뜻이 있어
+  // 저장하지 않는다 (toSaved)
+  claim?: number;
 };
 export type GitTab = { repo?: string };
 export type DocTab = { path: string };
@@ -178,7 +181,14 @@ export function toSaved(s: State): string {
       .filter(([pane]) => panes.has(Number(pane)))
       .map(([pane, { resumed: _, ...session }]) => [pane, session]),
   );
-  return JSON.stringify({ version: VERSION, active: s.active, tabs: s.tabs, sessions });
+  return JSON.stringify({ version: VERSION, active: s.active, tabs: s.tabs.map(({ claim: _, ...tab }) => tab), sessions });
+}
+
+// 풀 폴더 표시: 앞 상태에서 표시를 가진 탭 중 지금 없는 탭의 (폴더, 번호). 탭마다 그 탭을 만들 때 받은 번호를 쓴다: 폴더별로 마지막
+// 번호를 기억하면, 같은 폴더를 다시 쓰는 새 탭의 번호를 옛 탭의 늦은 풀기가 보냈다 (리뷰 R4 새 범위)
+export function claimsGone(before: Tab[], now: Tab[]): { path: string; claim: number }[] {
+  const kept = new Set(now.flatMap((t) => (t.claim === undefined ? [] : [`${t.id}:${t.claim}`])));
+  return before.flatMap((t) => (t.claim === undefined || kept.has(`${t.id}:${t.claim}`) ? [] : [{ path: t.cwd, claim: t.claim }]));
 }
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);

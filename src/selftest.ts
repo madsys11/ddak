@@ -39,7 +39,7 @@ import { DEFAULT_SETTINGS as DEFAULT_PHONE_SETTINGS, parseSettings as parsePhone
 import { API_VERSION as PHONE_API, ApiError as PhoneApiError, api as phoneApi } from "./mobile/api";
 import type { Info, PushInfo } from "./mobile/api";
 import { en } from "./i18n/en";
-import { type PaneSession, type Tab, bundled, chatGroupOf, commandOf, followSession, fromSaved, groupRows, hideGroupRows, leadPane, markLine, newPaneSession, restartReleasedBy, switchedSession, tabState, toSaved, withModel } from "./workspaceState";
+import { type PaneSession, type Tab, bundled, chatGroupOf, claimsGone, commandOf, followSession, fromSaved, groupRows, hideGroupRows, leadPane, markLine, newPaneSession, restartReleasedBy, switchedSession, tabState, toSaved, withModel } from "./workspaceState";
 import { RequestChoices } from "./orchRequest";
 import { newest } from "./Sidebar";
 import { screenPixelRatio, setZoomFactor } from "./zoom";
@@ -2731,7 +2731,7 @@ async function testCreate(root: string, term: Terminal) {
   await waitFor("Esc로 메뉴 닫기", () => !contextMenu());
   rightClick(projectRow(root)!);
   await waitFor("오른쪽 클릭 메뉴", contextMenu);
-  check("만들기: 프로젝트 오른쪽 클릭 메뉴", menuLabels().join(",") === "New File…,New Folder…,-,Add Repository…,-,Work Group Setup…,-,Remove from List", menuLabels().join(","));
+  check("만들기: 프로젝트 오른쪽 클릭 메뉴", menuLabels().join(",") === "New File…,New Folder…,-,Add Repository…,-,Work Group Setup…,Clean Up Leftover Work Groups…,-,Remove from List", menuLabels().join(","));
   document.querySelector<HTMLElement>(".panel")!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
   await waitFor("바깥 클릭으로 메뉴 닫기", () => !contextMenu());
   check("만들기: 바깥을 누르면 메뉴 닫힘", true);
@@ -3085,8 +3085,25 @@ async function testGroupListUnit() {
   check("작업그룹 목록 브랜치: 조회가 겹치면 늦게 시작한 결과만 (느린 앞 조회가 덮지 않음, 실패는 버림)", shown.join(",") === "B", shown.join(","));
 }
 
+// toSaved에 넘길 최소 상태 (탭만 본다)
+const EMPTY_STATE_FOR_CLAIMS = { loaded: true, active: 5, nextId: 20, tabs: [], sessions: {} };
 function testWorkspaceStateUnit() {
   const session = { name: "s", command: "", args: [], resume: null, readOnly: false, shiftEnter: null };
+  // 폴더 표시 풀기 (리뷰 R4 새 범위): 옛 탭(번호 11)을 닫은 상태의 풀기가 늦게 돌아 그 사이 같은 폴더를 다시 쓴 새 탭(번호 12)이
+  // 생겼어도, 푸는 것은 옛 탭의 11뿐이다 (한 렌더로 합쳐져도, 따로 돌아도). 표시는 저장하지 않는다
+  {
+    const tab = (id: number, claim?: number): Tab => ({ id, layout: { pane: id + 1 }, focus: id + 1, cwd: "/wt/g-1", worktree: "g-1", ...(claim === undefined ? {} : { claim }) });
+    const merged = claimsGone([tab(5, 11)], [tab(9, 12)]);
+    const closed = claimsGone([tab(5, 11)], []);
+    const reopened = claimsGone([], [tab(9, 12)]);
+    const kept = claimsGone([tab(5, 11), tab(7)], [tab(5, 11)]);
+    const saved = toSaved({ ...EMPTY_STATE_FOR_CLAIMS, tabs: [tab(5, 11)] } as never);
+    check(
+      "작업 상태: 폴더 표시는 없어진 탭 자신의 번호로만 풀고 (같은 폴더를 다시 쓴 새 탭의 번호는 남김) 저장하지 않음",
+      JSON.stringify(merged) === '[{"path":"/wt/g-1","claim":11}]' && JSON.stringify(closed) === JSON.stringify(merged) && reopened.length === 0 && kept.length === 0 && !saved.includes("claim"),
+      `${JSON.stringify(merged)} ${JSON.stringify(closed)} ${JSON.stringify(reopened)} ${JSON.stringify(kept)} ${saved}`,
+    );
+  }
   // 오케스트레이션 lead 창 (3단계 리뷰 R4): 표시가 있는 창 하나만. 같은 이름의 다른 세션은 아님. 표시가 없는 예전 머리 탭은 첫 세션
   // 이름인 창 중 가장 먼저 만든 것. 머리 탭이 아니면 없음
   {
@@ -5366,6 +5383,87 @@ async function testGroupEnd(root: string, first: Terminal) {
       keptRows === `cloned${madeBranch}created to keep commits`,
     `${confirmText} | ${archived} ${failedArchive} | ${saved.join(",")} | ${keptRows}`,
   );
+}
+
+// 남은 작업그룹 정리 (docs/group-cleanup-plan.md 3단계): groupWorktree가 탭만 닫아 남긴 작업그룹 폴더와 groupEnd가 남긴 병합 안 된
+// ddak/ 브랜치가 프로젝트 줄의 표시와 정리 창(프로젝트 메뉴)에 보이고, 브랜치는 보관 태그 달고 지우기, 폴더는 끝내기 창으로 정리한다.
+// 정리하면 새 작업그룹은 비어 있는 가장 작은 번호를 쓴다
+async function testGroupCleanup(root: string, first: Terminal) {
+  const sh = async (cmd: string) => (await run(first, cmd, 20000)).map((l) => l.trim()).filter(Boolean);
+  const dialog = () => document.querySelector<HTMLElement>(".cleanup-dialog");
+  const chip = () => projectRow(root)?.querySelector<HTMLElement>("[data-leftovers]");
+  await waitFor("남은 것 표시", () => chip(), 10000).catch(() => null);
+  const before = Number(chip()?.dataset.leftovers ?? 0);
+  rightClick(projectRow(root)!);
+  await waitFor("프로젝트 메뉴", contextMenu);
+  [...document.querySelectorAll<HTMLElement>(".context-item")].find((el) => el.textContent === "Clean Up Leftover Work Groups…")!.click();
+  await waitFor("정리 창", () => dialog()?.querySelector("[data-left-branch], [data-cleanup-empty]"), 15000);
+  const groupRow = () => dialog()?.querySelector<HTMLElement>("[data-left-group]");
+  const branchRow = (b: string) => dialog()?.querySelector<HTMLElement>(`[data-left-branch='${b}'][data-repo='server']`);
+  const left = groupRow();
+  const leftName = left?.dataset.leftGroup ?? "";
+  const leftPath = left?.dataset.path ?? "";
+  const unmerged = branchRow("ddak/test-1");
+  check(
+    "남은 작업그룹 정리: 프로젝트 줄에 남은 것 수, 창에 탭 없는 작업그룹 폴더와 폴더 없는 병합 안 된 브랜치",
+    before >= 2 && !!leftName && unmerged?.querySelector(".end-state")?.textContent === "1 commits not merged" && !!unmerged.querySelector("[data-action=archive-branch]"),
+    `${before} | ${leftName} | ${unmerged?.textContent}`,
+  );
+  unmerged!.querySelector<HTMLElement>("[data-action=archive-branch]")!.click();
+  await waitFor("보관 태그 달고 지움", () => dialog()?.querySelector("[data-cleanup-done]") && !branchRow("ddak/test-1"), 10000);
+  const doneText = dialog()!.querySelector("[data-cleanup-done]")!.textContent ?? "";
+  const tags = await sh(`git --no-pager -C "${root}/server" tag -l 'archive/ddak/test-1-*'; git -C "${root}/server" rev-parse --verify -q refs/heads/ddak/test-1 || echo no-branch`);
+  check(
+    "남은 작업그룹 정리: 보관 태그 달고 지우면 archive/ 태그가 남고 브랜치는 없어짐",
+    doneText.includes("archive/ddak/test-1-") && tags.some((l) => l.startsWith("archive/ddak/test-1-")) && tags.includes("no-branch"),
+    `${doneText} | ${tags.join(",")}`,
+  );
+  // 남은 폴더는 끝내기 창으로 끝낸다 (끝내면 정리 창으로 돌아와 다시 읽음)
+  groupRow()!.querySelector<HTMLElement>("[data-action=end-left-group]")!.click();
+  const endDialog = () => document.querySelector<HTMLElement>(".end-group-dialog");
+  await waitFor("끝내기 창", () => endDialog()?.querySelector("[data-repo]"), 10000);
+  endDialog()!.querySelector<HTMLElement>("[data-action=end-group]")!.click();
+  await waitFor("끝냄", () => !endDialog() || endDialog()!.querySelector(".end-row code"), 20000);
+  endDialog()?.querySelector<HTMLElement>("button")?.click();
+  await waitFor("정리 창으로", () => dialog() && !dialog()!.querySelector(`[data-left-group='${leftName}']`) && !dialog()!.textContent?.includes("Checking"), 15000);
+  const gone = await sh(`test -e "${leftPath}" && echo dir-there || echo dir-gone`);
+  check("남은 작업그룹 정리: 남은 폴더는 끝내기 창으로 끝내고 목록에서 빠짐", gone.includes("dir-gone"), gone.join(","));
+  dialog()!.querySelector<HTMLElement>(".modal-actions button")!.click();
+  await waitFor("창 닫기", () => !dialog(), 3000);
+  // 닫으면 수를 다시 센다: 다시 연 창의 줄 수와 같고, 정리한 것은 없다 (끝내며 남긴 브랜치는 새로 남은 것이 될 수 있다)
+  await sleep(1000);
+  const after = Number(chip()?.dataset.leftovers ?? 0);
+  rightClick(projectRow(root)!);
+  await waitFor("프로젝트 메뉴", contextMenu);
+  [...document.querySelectorAll<HTMLElement>(".context-item")].find((el) => el.textContent === "Clean Up Leftover Work Groups…")!.click();
+  await waitFor("정리 창 다시", () => dialog()?.querySelector("[data-left-branch], [data-left-group], [data-cleanup-empty]"), 15000);
+  const rows = dialog()!.querySelectorAll("[data-left-branch], [data-left-group]").length;
+  const stillThere = !!dialog()!.querySelector(`[data-left-group='${leftName}']`) || !!branchRow("ddak/test-1");
+  dialog()!.querySelector<HTMLElement>(".modal-actions button")!.click();
+  await waitFor("창 닫기", () => !dialog(), 3000);
+  check("남은 작업그룹 정리: 닫으면 프로젝트 줄의 수를 다시 세고 (다시 연 창의 줄 수와 같음) 정리한 것은 없음", after === rows && !stillThere, `${before} → ${after}, 줄 ${rows}, 남음 ${stillThere}`);
+
+  // 새 작업그룹은 비어 있는 가장 작은 번호 (폴더도 ddak/ 브랜치도 없는 번호)
+  const base = leftPath.replace(/\/[^/]+$/, "");
+  const free = (
+    await sh(
+      `n=1; while test -e "${base}/test-$n" || git -C "${root}/server" rev-parse -q --verify refs/heads/ddak/test-$n >/dev/null || git -C "${root}/cloned" rev-parse -q --verify refs/heads/ddak/test-$n >/dev/null; do n=$((n+1)); done; echo FREE-$n`,
+    )
+  ).find((l) => l.startsWith("FREE-"));
+  const tabsBefore = tabCount();
+  await clickMenu("Terminal", "New Work Group");
+  await waitFor("새 작업그룹", () => tabCount() === tabsBefore + 1, 60000);
+  const made = activeTabEl()!.querySelector(".tab-title")!.textContent!;
+  check("남은 작업그룹 정리: 정리한 뒤 새 작업그룹은 비어 있는 가장 작은 번호", `FREE-${made.replace(/^test-/, "")}` === free && Number(made.replace(/^test-/, "")) <= Number(leftName.replace(/^test-/, "")), `${made} | ${free} | ${leftName}`);
+  // 뒤 단계가 이 탭에 영향받지 않게 끝낸다
+  rightClick(activeTabEl()!);
+  await waitFor("탭 메뉴", contextMenu);
+  [...document.querySelectorAll<HTMLElement>(".context-item")].find((el) => el.textContent === "End Work Group…")!.click();
+  await waitFor("끝내기 창", () => document.querySelector(".end-group-dialog [data-repo]"), 10000);
+  document.querySelector<HTMLElement>(".end-group-dialog [data-action=end-group]")!.click();
+  await waitFor("끝냄", () => tabCount() === tabsBefore && !document.querySelector(".end-group-dialog [data-action=end-group]"), 20000);
+  document.querySelector<HTMLElement>(".end-group-dialog button")?.click();
+  await waitFor("창 닫기", () => !document.querySelector(".end-group-dialog"), 3000);
 }
 
 // 세션 추가 (Terminal 메뉴, 탭 오른쪽 클릭): 작업그룹 설정의 세션을 골라 지금 탭에 분할 창으로 띄운다. 쓰기 가능한 세션이
@@ -9397,6 +9495,9 @@ export async function runSelftest(root: string, scenario: string, only: string[]
     ["chatLinks", () => testChatLinks(root)],
     ["limitsDialog", () => testLimitsDialog(root)],
     ["groupsDialog", testGroupsDialog],
+    // 남은 작업그룹을 정리하고 새 작업그룹을 만들었다 끝낸다: 앞 단계들이 기대는 남은 브랜치(gitGraph)를 지우므로 뒤에 둔다.
+    // lastExit는 마지막 터미널을 닫아 이 단계가 쓸 터미널이 없어서 그 앞에
+    ["groupCleanup", () => testGroupCleanup(root, t())],
     ["lastExit", () => testLastExit(t())],
   ];
   const order = steps.map(([n]) => n);

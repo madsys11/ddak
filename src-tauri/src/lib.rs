@@ -156,6 +156,7 @@ pub fn run() {
         .manage(modes::Modes::default())
         .manage(restarts::Restarts::default())
         .manage(orch::Orchs::default())
+        .manage(worktrees::Claims::default())
         .setup(|app| {
             menu::install(app.handle());
             notify::init(app.handle());
@@ -247,6 +248,11 @@ pub fn run() {
             worktrees::group_status,
             worktrees::group_end,
             worktrees::group_keep_branch,
+            worktrees::group_leftovers,
+            worktrees::group_leftover_count,
+            worktrees::group_branch_cleanup,
+            worktrees::group_cleanup_empty,
+            worktrees::group_release,
             workspace::workspace_load,
             workspace::workspace_save,
             workspace::workspace_set_aside,

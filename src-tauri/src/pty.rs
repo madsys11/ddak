@@ -709,6 +709,11 @@ impl Drop for Ending<'_> {
     }
 }
 
+// dir(또는 그 안·그 위)을 지금 끝내는 중인지 (작업그룹 만들기가 끝내는 중인 폴더를 다시 쓰지 않게, worktrees.rs)
+pub fn ending_under(ptys: &Ptys, dir: &Path) -> bool {
+    ptys.ending.read().unwrap().iter().any(|d| d.starts_with(dir) || dir.starts_with(d))
+}
+
 pub fn hold<'a>(ptys: &'a Ptys, dir: &Path) -> Ending<'a> {
     ptys.ending.write().unwrap().push(dir.to_path_buf());
     Ending { ptys, dir: dir.to_path_buf() }
@@ -1480,6 +1485,15 @@ mod startup_tests {
         let last = s.seen.lock().unwrap().last;
         assert!(!s.ready(s.at + last + Duration::from_millis(100)), "방금 출력했는데 준비");
     }
+}
+
+// 다른 모듈의 시험: cwd에서 터미널 하나를 띄워 목록에 넣는다 (worktrees.rs: 남은 작업그룹 끝내기가 도는 터미널을 끝내지 않는지)
+#[cfg(all(test, unix))]
+pub(crate) fn test_open(ptys: &Ptys, id: u32, cwd: &Path, argv: &[&str]) {
+    let argv: Vec<String> = argv.iter().map(|a| a.to_string()).collect();
+    let size = PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 };
+    let session = spawn(&cwd.to_string_lossy(), Some(&argv), None, false, None, size, |_| true, |_| ()).unwrap();
+    ptys.sessions.lock().unwrap().insert(id, session);
 }
 
 #[cfg(all(test, unix))]

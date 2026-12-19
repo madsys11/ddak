@@ -322,6 +322,18 @@ button:hover {
 .project-chip.error {
   color: var(--error);
 }
+/* 남은 작업그룹·브랜치 (누르면 정리 창) */
+.project-chip.leftover {
+  flex-shrink: 0;
+  padding: 0 6px;
+  border-radius: 8px;
+  color: var(--fg-dim);
+  border: 1px solid currentColor;
+  cursor: pointer;
+}
+.project-chip.leftover:hover {
+  color: var(--fg);
+}
 .row-action {
   visibility: hidden;
   padding: 0 8px;
@@ -1326,6 +1338,13 @@ button.secondary {
 }
 .end-state.error {
   color: var(--error);
+}
+/* 남은 작업그룹 정리: 묶음 제목 */
+.cleanup-section {
+  margin-top: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-dim);
 }
 /* 브랜치 만들기 (브랜치에 없는 커밋이 있는 줄) */
 .end-row button {

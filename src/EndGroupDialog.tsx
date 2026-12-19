@@ -37,6 +37,7 @@ const BLOCKED = {
   incomplete: "endGroup.incompleteError",
   running: "endGroup.runningError",
   archive: "endGroup.archiveError",
+  inUse: "endGroup.inUseError",
 } as const;
 
 // 작업그룹 끝내기: 저장소마다 상태(커밋 안 한 변경, 브랜치에 없는 커밋, 원본에 병합 안 된 커밋)를 보이고, 끝내면 worktree를
@@ -49,7 +50,9 @@ const BLOCKED = {
 // 풀기 (docs/group-cleanup-plan.md 2단계): 커밋 안 한 변경만 막으면 "보관하고 끝내기"(확인 뒤 group_end archive: 변경을
 // ~/.ddak/archive에 보관하고 확인한 뒤 버리고 끝냄. 같은 잠금 안에서), 브랜치에 없는 커밋이 있는 줄에는 "브랜치 만들기"
 // (group_keep_branch: 그 HEAD에 ddak-keep/… 브랜치. 끝내면 남긴 목록에 보인다)
-export function EndGroupDialog({ project, group, name, onClose, onCloseTab, onStopping, onFailed, onEnded }: {
+// leftover: 남은 작업그룹 정리 창에서 연 창이면 지금 탭이 쓰는 폴더를 읽는 함수. 끝낼 때 넘겨 쓰는 그룹이면 세션을 끝내지 않고
+// 거절하게 한다 (worktrees.rs end_with, 리뷰 R3)
+export function EndGroupDialog({ project, group, name, onClose, onCloseTab, onStopping, onFailed, onEnded, leftover }: {
   project: string;
   group: string;
   name: string;
@@ -58,6 +61,7 @@ export function EndGroupDialog({ project, group, name, onClose, onCloseTab, onSt
   onStopping: () => void;
   onFailed: (stopped: boolean) => void;
   onEnded: () => void;
+  leftover?: () => Promise<string[]>;
 }) {
   const t = useT();
   const [status, setStatus] = useState<Status | null>(null);
@@ -123,7 +127,8 @@ export function EndGroupDialog({ project, group, name, onClose, onCloseTab, onSt
     };
     onStopping();
     try {
-      const done = await invoke<Ended>("group_end", { project, group, archive });
+      const open = leftover ? await leftover() : undefined;
+      const done = await invoke<Ended>("group_end", { project, group, archive, leftover: open });
       onEnded();
       if (done.kept.length || done.archived.length) setEnded(done);
       else onClose();

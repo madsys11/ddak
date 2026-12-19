@@ -30,6 +30,7 @@ import {
   bundled,
   chatGroupOf,
   childKey,
+  claimsGone,
   commandOf,
   followSession,
   fromSaved,
@@ -46,7 +47,8 @@ import {
 } from "./workspaceState";
 
 // 새로 만든 worktree 작업그룹 (src-tauri/src/worktrees.rs Created). setup: 준비 창에서 돌릴 명령 (복제 + 준비 스크립트)
-type Created = { name: string; path: string; setup: string[] | null };
+// claim: 폴더를 탭에 넘긴 표시의 세대 번호 (src-tauri/src/worktrees.rs Claims. 개발용 groupCreate 바꾸기에는 없음)
+type Created = { name: string; path: string; setup: string[] | null; claim?: number | null };
 
 // 복원 창을 띄우기 전에 정하는 것 (convo.rs의 답과 그 상태)
 type Candidate = { id: string; first: string; lastAt: number; chosen: boolean };
@@ -137,7 +139,7 @@ function addGroupTab(s: State, group: Group | null, cwd: string, made?: Created,
     added.push([setupPane, session]);
     setup = { pane: setupPane, run: 0, status: "running", code: null, started: false, session };
   }
-  const tab: Tab = { id, layout, focus: setup?.pane ?? panes[0], cwd, group: group?.name, groupId: group?.id, worktree: made?.name, instance, setup, ...orch };
+  const tab: Tab = { id, layout, focus: setup?.pane ?? panes[0], cwd, group: group?.name, groupId: group?.id, worktree: made?.name, instance, setup, ...orch, ...(made?.claim != null ? { claim: made.claim } : {}) };
   return { ...s, tabs: [...s.tabs, tab], active: id, sessions: { ...s.sessions, ...Object.fromEntries(added) }, nextId };
 }
 
@@ -583,6 +585,20 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
       pendingResult.current = {};
     };
   }, []);
+  // 작업그룹 만들기가 탭에 넘긴 폴더의 표시(worktrees.rs Claims)는 그 탭이 없어지면 그 탭의 번호로 푼다 (claimsGone). 남은 작업그룹
+  // 정리는 풀기 전까지 그 폴더를 끝내지 않는다 (정리 창이 읽은 탭 목록에 아직 없는 새 탭의 폴더를 지우지 않게, 리뷰 R3 재리뷰). 번호는
+  // 렌더한 상태의 탭에서 읽는다: 늦게 도는 effect가 같은 폴더를 다시 쓴 새 탭의 번호를 보내지 않게 (리뷰 R4 새 범위). 화면이
+  // 내려가면 모두 푼다
+  const claimedTabs = useRef<Tab[]>([]);
+  const releaseClaims = (items: { path: string; claim: number }[]) => {
+    if (items.length) void invoke("group_release", { items }).catch(() => {});
+  };
+  useEffect(() => {
+    const now = s.tabs.filter((tab) => tab.claim !== undefined);
+    releaseClaims(claimsGone(claimedTabs.current, now));
+    claimedTabs.current = now;
+  }, [s.tabs]);
+  useEffect(() => () => releaseClaims(claimsGone(claimedTabs.current, [])), []);
   // 잘 아는 CLI의 복원 창 (docs/session-cli-plan.md 1단계): 띄우기 전에 이을 대화와 그 모델을 정한다 (src-tauri/src/convo.rs).
   // claude는 기록의 마지막 모델·effort를, codex는 창 표시·cur로 대화를 고르고(설명되지 않는 기록이 있으면 사용자에게 묻는다)
   // 그 대화의 모델·effort를 이어서 하기 인자 뒤에 붙인다. 터미널 세대(key)마다 한 번. 정하는 동안·묻는 동안 터미널을 만들지 않는다.
@@ -1008,7 +1024,11 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
       if (child && !(await child.start())) return child.fail();
       const made = (await ((import.meta.env.DEV && devHooks.groupCreate) || ((a: typeof args) => invoke<Created>("group_create", a)))(args)) as Created;
       // 하위 그룹: 만드는 동안 머리가 닫혔거나 이 화면이 내려갔으면 탭을 붙이지 않는다 (코드 리뷰 R2. 만든 worktree는 남는다)
-      if (child && (!mounted.current || !latest.current.tabs.some((tab) => tab.orchId === child.parent))) return child.fail();
+      if (child && (!mounted.current || !latest.current.tabs.some((tab) => tab.orchId === child.parent))) {
+        // 탭을 붙이지 않으니 만들기가 적은 폴더 표시를 푼다 (남은 작업그룹으로 정리할 수 있게, worktrees.rs Claims)
+        if (made.claim != null) void invoke("group_release", { items: [{ path: made.path, claim: made.claim }] }).catch(() => {});
+        return child.fail();
+      }
       madeNames.current.add(made.name);
       dispatch({ type: "newGroupTab", group, cwd: made.path, made, parent: child?.parent, seat: child?.seat });
       // 만들었으면 앞서 실패한 오류는 지운다 (원인을 고친 뒤에도 남았다)

@@ -198,6 +198,8 @@ pub struct Created {
     path: String,
     // 준비 창에서 돌릴 명령 (setup.rs: 복제 + 준비 스크립트). 할 준비가 없으면 None
     setup: Option<Vec<String>>,
+    // 이 폴더를 탭에 넘긴 표시의 세대 번호 (Claims). 프론트는 그 탭이 없어질 때 이 번호로 푼다 (group_release)
+    claim: Option<u64>,
 }
 
 // 저장소 하나에 만들 것: 원본 저장소, worktree 폴더, 브랜치
@@ -256,6 +258,12 @@ fn plan(repos: &[Repo], commons: &[String], dest: &Path, name: &str) -> Vec<Step
 // home: ~/.ddak (테스트는 임시 폴더). in_use: 그 작업그룹 폴더를 지금 쓰는지 (프론트의 탭, ddak 터미널. 남은 것을 다시 쓸 때)
 // taken: 다른 탭이 쓰는 작업그룹 이름 (그 이름의 폴더는 다시 쓰지도 새로 만들지도 않는다, group_create)
 fn create(home: &Path, project: &str, prefix: &str, in_use: &dyn Fn(&Path) -> bool, taken: &[String]) -> Result<Created, CodeError> {
+    create_with(home, project, prefix, in_use, taken, &|_| false)
+}
+
+// ending: 그 번호의 폴더를 지금 끝내는 중인지 (남은 작업그룹 정리 등). 폴더가 이미 지워졌어도 (끝내기가 지운 뒤 잠금을 놓기 전)
+// 그 번호는 쓰지 않는다 (리뷰 R5: 폴더가 없으면 끝내는 중인지 보지 않고 같은 번호를 새로 만들었다)
+fn create_with(home: &Path, project: &str, prefix: &str, in_use: &dyn Fn(&Path) -> bool, taken: &[String], ending: &dyn Fn(&Path) -> bool) -> Result<Created, CodeError> {
     let root = crate::platform::canonical(project).map_err(|e| code_err("io", e))?;
     let base = home.join("worktrees").join(project_slug(&root));
 
@@ -278,6 +286,9 @@ fn create(home: &Path, project: &str, prefix: &str, in_use: &dyn Fn(&Path) -> bo
             continue;
         }
         let dest = base.join(&name);
+        if ending(&dest) {
+            continue;
+        }
         if dest.symlink_metadata().is_ok() {
             if let Some(made) = reuse_one(&base, &root, &name, &layout, &commons, &busy) {
                 return Ok(made);
@@ -342,7 +353,7 @@ fn create(home: &Path, project: &str, prefix: &str, in_use: &dyn Fn(&Path) -> bo
     }
     // 같은 이름의 예전 그룹이 남긴 보관 목록은 이 새 그룹의 것이 아니다
     let _ = std::fs::remove_file(archived_path(&base, &name));
-    Ok(Created { name, path: dest.to_string_lossy().into_owned(), setup: None })
+    Ok(Created { name, path: dest.to_string_lossy().into_owned(), setup: None, claim: None })
 }
 
 // 남은 작업그룹 다시 쓰기 (사용자 결정 2026-10-29): 탭을 닫으면 작업그룹 폴더·브랜치는 남아서, 새 작업그룹이 늘 다음 번호를
@@ -421,7 +432,7 @@ fn reuse_one(base: &Path, root: &Path, name: &str, layout: &Layout, commons: &[S
         let record = Record { repos: made.iter().zip(&targets).map(|(m, sha)| Made { start: sha.clone(), ..m.clone() }).collect(), left_out: layout.left_out.clone(), keeps: Vec::new() };
         let _ = write_record(&record_path(base, &name), &record);
         let _ = std::fs::remove_file(archived_path(base, &name));
-        Some(Created { name, path: dest.to_string_lossy().into_owned(), setup: None })
+        Some(Created { name, path: dest.to_string_lossy().into_owned(), setup: None, claim: None })
     }
 }
 
@@ -752,20 +763,68 @@ impl From<CodeError> for EndError {
 // 3. 다시 확인하고 지운다 (finish).
 // archive: 커밋 안 한 변경을 보관하고 버린 뒤 끝낸다 (보관하고 끝내기). 보관과 버리기를 이 잠금 안에서 해서, 그 사이 세션이
 // 바꾼 것이 보관 없이 지워지지 않는다 (계획 리뷰 R3)
+#[cfg(test)]
 fn end(home: &Path, project: &str, group: &str, ptys: &Ptys, archive: bool) -> Result<Ended, EndError> {
+    end_with(home, project, group, ptys, archive, None, &|_| false, &|| ())
+}
+
+// 작업그룹 만들기가 탭에 넘긴 폴더 (실제 경로). 프론트가 그 탭이 없어졌다고 알릴 때(group_release)까지 쓰는 것으로 본다:
+// 정리 창의 탭 목록은 새 탭이 생기기 전에 읽혔을 수 있어서, 남은 작업그룹 끝내기는 이 목록도 본다 (리뷰 R3 재리뷰). 만들기와
+// 끝내기는 이 잠금으로 겹치지 않는다: 만들기는 잠근 채 폴더를 고르고 적으며 끝내는 중(hold)인 폴더를 고르지 않고, 남은 작업그룹
+// 끝내기는 hold를 잡은 뒤 잠가서 본다. 알림을 놓치면 앱을 다시 켤 때까지 그 폴더는 정리하지 못한다 (지우는 쪽이 아니다)
+// 세대 번호: 같은 폴더를 다시 쓰는 새 탭의 표시를 옛 탭의 늦은 알림이 지우지 않게, 표시마다 새 번호를 매기고 같은 번호일 때만
+// 푼다 (리뷰 R4)
+#[derive(Default)]
+pub struct Claims(std::sync::Mutex<ClaimSet>);
+
+#[derive(Default)]
+pub struct ClaimSet {
+    by_path: std::collections::HashMap<PathBuf, u64>,
+    next: u64,
+}
+
+impl Claims {
+    fn has(&self, path: &Path) -> bool {
+        self.0.lock().unwrap().by_path.contains_key(path)
+    }
+}
+
+// 아직 없는 폴더도 끝내는 중 목록(실제 경로)과 같은 모양으로 비교한다: 부모를 실제 경로로 바꾸고 이름을 붙인다 (리뷰 R5)
+fn real_path(p: &Path) -> PathBuf {
+    crate::platform::canonical(p).unwrap_or_else(|_| match (p.parent().and_then(|d| crate::platform::canonical(d).ok()), p.file_name()) {
+        (Some(parent), Some(name)) => parent.join(name),
+        _ => p.to_path_buf(),
+    })
+}
+
+// leftover: 남은 작업그룹 정리 창에서 끝낸다 (docs/group-cleanup-plan.md 3단계). 그 목록은 지금 탭이 쓰는 폴더(프론트가 끝내기를
+// 누를 때 다시 읽은 것). 그 폴더나 그 안을 탭이 쓰거나, 잠근 뒤 그 안에서 터미널이 돌면 세션을 끝내지 않고 "inUse"로 거절한다
+// (리뷰 R3: 창을 연 뒤 다시 쓰게 된 그룹을 오래된 목록에서 끝내면 쓰는 세션을 끝내고 폴더를 지웠다)
+// claimed: 작업그룹 만들기가 탭에 넘겼고 아직 그 탭이 남은 폴더인지 (Claims. hold를 잡은 뒤 본다)
+// on_done: 끝낸 뒤 잠금(hold)을 놓기 전에 할 일 (그 폴더의 표시 지우기: 잠금 동안에는 새 만들기가 그 번호를 고르지 못한다, 리뷰 R4)
+fn end_with(home: &Path, project: &str, group: &str, ptys: &Ptys, archive: bool, leftover: Option<&[String]>, claimed: &dyn Fn(&Path) -> bool, on_done: &dyn Fn()) -> Result<Ended, EndError> {
+    let (base, name, _) = locate(home, project, group)?;
+    let dest = base.join(&name);
+    let real = crate::platform::canonical(&dest).unwrap_or_else(|_| dest.clone());
+    let used = |open: &[String]| open.iter().any(|o| crate::platform::canonical(o).unwrap_or_else(|_| PathBuf::from(o)).starts_with(&real));
+    if leftover.is_some_and(used) {
+        return Err(code_err("inUse", real.display()).into());
+    }
     if let Some((code, detail)) = status(home, project, group)?.blocked_unless(archive) {
         return Err(code_err(code, detail).into());
     }
-    let (base, name, _) = locate(home, project, group)?;
-    let dest = base.join(&name);
-    let real = crate::platform::canonical(&dest).unwrap_or(dest);
     let _ending = crate::pty::hold(ptys, &real);
-    let stopped = |e: CodeError, archived: Vec<String>| EndError { code: e.code, detail: e.detail, stopped: true, archived };
-    if !crate::pty::stop_under(ptys, &real) {
+    if leftover.is_some() && (crate::pty::running_under(ptys, &real) || claimed(&real)) {
+        return Err(code_err("inUse", real.display()).into());
+    }
+    let stopped = |e: CodeError, archived: Vec<String>| EndError { code: e.code, detail: e.detail, stopped: leftover.is_none(), archived };
+    if leftover.is_none() && !crate::pty::stop_under(ptys, &real) {
         return Err(stopped(code_err("running", real.display()), Vec::new()));
     }
     let mut archived = Vec::new();
-    finish(home, project, group, archive, &mut archived).map_err(|e| stopped(e, archived))
+    let ended = finish(home, project, group, archive, &mut archived).map_err(|e| stopped(e, archived))?;
+    on_done();
+    Ok(ended)
 }
 
 // archived: 이 작업그룹에서 보관한 폴더 (기록에 적힌 앞의 것과 이번 것). 실패해도 부른 쪽이 알린다
@@ -1040,12 +1099,272 @@ pub async fn group_status(project: String, group: String) -> Result<GroupStatus,
 }
 
 #[tauri::command]
-pub async fn group_end(app: AppHandle, project: String, group: String, archive: Option<bool>) -> Result<Ended, EndError> {
+// leftover: 남은 작업그룹 정리 창에서 부름 (지금 탭이 쓰는 폴더. end_with)
+pub async fn group_end(app: AppHandle, project: String, group: String, archive: Option<bool>, leftover: Option<Vec<String>>) -> Result<Ended, EndError> {
     let home = ddak_home()?;
     let archive = archive.unwrap_or(false);
-    tauri::async_runtime::spawn_blocking(move || end(&home, &project, &group, &app.state::<Ptys>(), archive))
+    tauri::async_runtime::spawn_blocking(move || end_claimed(&home, &project, &group, &app.state::<Ptys>(), &app.state::<Claims>(), archive, leftover.as_deref()))
         .await
         .map_err(|e| EndError::from(code_err("io", e)))?
+}
+
+// 남은 작업그룹 정리 (docs/group-cleanup-plan.md 3단계): 탭이 없는 작업그룹 폴더와, 그 이름의 작업그룹 폴더가 없는 ddak/* 브랜치.
+// 정리하면 그 번호가 비어 새 작업그룹이 다시 쓴다 (create는 남은 폴더나 브랜치가 있는 번호를 건너뛴다)
+#[derive(serde::Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct LeftGroup {
+    name: String,
+    path: String,
+    // 끝내기 창과 같은 점검 (읽지 못하면 error)
+    status: Option<GroupStatus>,
+    error: Option<String>,
+}
+
+#[derive(serde::Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct LeftBranch {
+    // 저장소 항목 이름 (프로젝트 자체가 저장소면 "")
+    label: String,
+    repo: String,
+    branch: String,
+    // 목록을 읽을 때의 커밋: 병합 판단·태그·지우기가 모두 이 커밋으로 한다 (계획 리뷰 R4)
+    sha: String,
+    // 원본 HEAD에 없는 커밋 수 (읽지 못하면 None: 병합으로 보지 않는다)
+    unmerged: Option<u32>,
+    // 같은 커밋이 ddak/* 말고 다른 로컬 브랜치에 있음 (지워도 커밋이 남는다)
+    elsewhere: bool,
+    // 쓰는 중이면 이유 ("inUse": 어느 checkout의 HEAD·rebase·bisect, "unchecked": 확인하지 못함)
+    in_use: Option<&'static str>,
+}
+
+#[derive(serde::Serialize, Debug)]
+pub struct Leftovers {
+    groups: Vec<LeftGroup>,
+    branches: Vec<LeftBranch>,
+}
+
+// 작업그룹 폴더 이름들 (ddak 폴더 바로 아래 폴더, 점으로 시작하지 않음). ddak 폴더가 없으면 빈 목록이고, 그 밖에 읽지 못하면
+// (폴더·항목·종류) 오류: 빈 목록으로 보면 "그 이름의 폴더 없음"으로 보호 검사를 건너뛴다 (리뷰 R2)
+fn group_dirs(base: &Path) -> Result<Vec<(String, PathBuf)>, CodeError> {
+    let io = |e: std::io::Error| code_err("io", format!("{}: {e}", base.display()));
+    let entries = match std::fs::read_dir(base) {
+        Ok(it) => it,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(io(e)),
+    };
+    let mut dirs = Vec::new();
+    for e in entries {
+        let e = e.map_err(io)?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.starts_with('.') && e.file_type().map_err(io)?.is_dir() {
+            dirs.push((name, e.path()));
+        }
+    }
+    dirs.sort();
+    Ok(dirs)
+}
+
+// 브랜치가 어느 작업그룹 폴더의 것인지: ddak/<이름> 또는 항목 이름이 붙은 ddak/<이름>-<항목> (plan)
+fn branch_of_group(branch: &str, group: &str) -> bool {
+    let own = format!("ddak/{group}");
+    branch == own || branch.strip_prefix(&own).is_some_and(|rest| rest.starts_with('-'))
+}
+
+// open: 탭이 쓰는 폴더 (프론트: 떠 있는 탭 또는 저장된 탭). busy: 터미널이 도는 폴더. full이 아니면 점검 없이 수만 센다
+fn leftovers(home: &Path, project: &str, open: &[String], busy: &dyn Fn(&Path) -> bool, full: bool) -> Result<Leftovers, CodeError> {
+    let root = crate::platform::canonical(project).map_err(|e| code_err("io", e))?;
+    let base = home.join("worktrees").join(project_slug(&root));
+    let open: Vec<PathBuf> = open.iter().map(|p| crate::platform::canonical(p).unwrap_or_else(|_| PathBuf::from(p))).collect();
+    let dirs = group_dirs(&base)?;
+    let mut groups = Vec::new();
+    for (name, path) in &dirs {
+        let real = crate::platform::canonical(path).unwrap_or_else(|_| path.clone());
+        if open.iter().any(|o| o == &real || o.starts_with(&real)) || busy(&real) {
+            continue;
+        }
+        let (status, error) = if full {
+            match status(home, project, &path.to_string_lossy()) {
+                Ok(s) => (Some(s), None),
+                Err(e) => (None, Some(e.detail)),
+            }
+        } else {
+            (None, None)
+        };
+        groups.push(LeftGroup { name: name.clone(), path: path.to_string_lossy().into_owned(), status, error });
+    }
+    let mut branches = Vec::new();
+    for repo in group_repos(&root)?.repos {
+        let label = repo.name.clone().unwrap_or_default();
+        // 읽지 못하면 오류 (브랜치가 없는 것으로 보이지 않게, 리뷰 R2)
+        let out = git_bytes(&repo.path, &["for-each-ref", "--format=%(refname)%00%(objectname)", "refs/heads/ddak/"])
+            .map_err(|e| code_err("git", format!("{}: {e}", if label.is_empty() { root.to_string_lossy().into_owned() } else { label.clone() })))?;
+        for line in String::from_utf8_lossy(&out).lines() {
+            let Some((refname, sha)) = line.split_once('\0') else { continue };
+            let Some(branch) = refname.strip_prefix("refs/heads/") else { continue };
+            if dirs.iter().any(|(g, _)| branch_of_group(branch, g)) {
+                continue;
+            }
+            let (unmerged, elsewhere, in_use) = if full {
+                let unmerged = git(&repo.path, &["rev-list", "--count", &format!("HEAD..{sha}")]).ok().and_then(|n| n.parse().ok());
+                let elsewhere = git(&repo.path, &["for-each-ref", "--contains", sha, "--format=%(refname)", "refs/heads/"])
+                    .is_ok_and(|refs| refs.lines().any(|r| !r.starts_with("refs/heads/ddak/")));
+                let in_use = match branch_in_use(&repo.path, branch) {
+                    Ok(false) => None,
+                    Ok(true) => Some("inUse"),
+                    Err(_) => Some("unchecked"),
+                };
+                (unmerged, elsewhere, in_use)
+            } else {
+                (None, false, None)
+            };
+            branches.push(LeftBranch { label: label.clone(), repo: repo.path.to_string_lossy().into_owned(), branch: branch.to_string(), sha: sha.to_string(), unmerged, elsewhere, in_use });
+        }
+    }
+    Ok(Leftovers { groups, branches })
+}
+
+// 남은 브랜치 지우기. archive면 archive/<브랜치>-<UTC 시각> 태그를 읽은 커밋(sha)에 단 뒤 지운다 (태그를 달지 못하면 지우지
+// 않는다). 아니면 그 커밋이 원본 HEAD에 있거나 ddak/* 말고 다른 로컬 브랜치에 있을 때만 지운다. 둘 다 쓰는 중이거나 확인하지
+// 못하면 지우지 않고 (계획 리뷰 R4), 지우기는 브랜치가 아직 그 커밋일 때만 (update-ref -d의 기대값). 그 이름의 작업그룹 폴더가
+// 그새 생겼으면 지우지 않는다. 돌려주는 것: 단 태그 (archive일 때)
+fn cleanup_branch(home: &Path, project: &str, repo: &str, branch: &str, sha: &str, archive: bool) -> Result<Option<String>, CodeError> {
+    let root = crate::platform::canonical(project).map_err(|e| code_err("io", e))?;
+    let base = home.join("worktrees").join(project_slug(&root));
+    let repo = group_repos(&root)?.repos.into_iter().find(|r| r.path == Path::new(repo)).ok_or_else(|| code_err("io", format!("{repo}: not a repository of this project")))?;
+    if !branch.starts_with("ddak/") {
+        return Err(code_err("io", format!("{branch}: not a work group branch")));
+    }
+    if group_dirs(&base)?.iter().any(|(g, _)| branch_of_group(branch, g)) {
+        return Err(code_err("inGroup", branch));
+    }
+    match branch_in_use(&repo.path, branch) {
+        Ok(false) => {}
+        Ok(true) => return Err(code_err("inUse", branch)),
+        Err(e) => return Err(code_err("unchecked", format!("{branch}: {}", e.detail))),
+    }
+    let r = &repo.path;
+    let mut tag = None;
+    if archive {
+        let stem = format!("archive/{branch}-{}", utc_stamp());
+        for k in 1..100 {
+            let name = if k == 1 { stem.clone() } else { format!("{stem}-{k}") };
+            if git(r, &["update-ref", "-m", "ddak: archive", &format!("refs/tags/{name}"), sha, ""]).is_ok() {
+                tag = Some(name);
+                break;
+            }
+        }
+        if tag.is_none() {
+            return Err(code_err("git", format!("{branch}: could not create an archive tag")));
+        }
+    } else {
+        let merged = git(r, &["merge-base", "--is-ancestor", sha, "HEAD"]).is_ok();
+        let elsewhere = git(r, &["for-each-ref", "--contains", sha, "--format=%(refname)", "refs/heads/"]).is_ok_and(|refs| refs.lines().any(|l| !l.starts_with("refs/heads/ddak/")));
+        if !merged && !elsewhere {
+            return Err(code_err("unmerged", branch));
+        }
+    }
+    git(r, &["update-ref", "-d", &format!("refs/heads/{branch}"), sha]).map_err(|e| code_err("changed", format!("{branch}: {e}")))?;
+    Ok(tag)
+}
+
+#[tauri::command]
+pub async fn group_leftovers(app: AppHandle, project: String, open: Vec<String>) -> Result<Leftovers, CodeError> {
+    let home = ddak_home()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let ptys = app.state::<Ptys>();
+        leftovers(&home, &project, &open, &|d| crate::pty::running_under(&ptys, d), true)
+    })
+    .await
+    .map_err(|e| code_err("io", e))?
+}
+
+// 프로젝트 줄의 표시: 남은 작업그룹 폴더와 브랜치 수 (점검 없이)
+#[tauri::command]
+pub async fn group_leftover_count(app: AppHandle, project: String, open: Vec<String>) -> Result<usize, CodeError> {
+    let home = ddak_home()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let ptys = app.state::<Ptys>();
+        leftovers(&home, &project, &open, &|d| crate::pty::running_under(&ptys, d), false).map(|l| l.groups.len() + l.branches.len())
+    })
+    .await
+    .map_err(|e| code_err("io", e))?
+}
+
+#[tauri::command]
+pub async fn group_branch_cleanup(project: String, repo: String, branch: String, sha: String, archive: bool) -> Result<Option<String>, CodeError> {
+    let home = ddak_home()?;
+    tauri::async_runtime::spawn_blocking(move || cleanup_branch(&home, &project, &repo, &branch, &sha, archive)).await.map_err(|e| code_err("io", e))?
+}
+
+// 정리 창을 닫을 때: 이 프로젝트의 작업공간 폴더가 비었으면 (.DS_Store만 있어도) 지운다
+#[tauri::command]
+pub fn group_cleanup_empty(project: String) -> Result<(), CodeError> {
+    let home = ddak_home()?;
+    let root = crate::platform::canonical(&project).map_err(|e| code_err("io", e))?;
+    remove_if_empty(&home.join("worktrees").join(project_slug(&root)));
+    Ok(())
+}
+
+fn remove_if_empty(base: &Path) {
+    let Ok(entries) = std::fs::read_dir(base) else { return };
+    let names: Vec<_> = entries.flatten().map(|e| e.file_name()).collect();
+    if names.iter().all(|n| n == ".DS_Store") {
+        let _ = std::fs::remove_file(base.join(".DS_Store"));
+        let _ = std::fs::remove_dir(base);
+    }
+}
+
+// group_end의 몸통 (시험이 Ptys·Claims로 부른다): 남은 작업그룹이면 Claims도 보고, 끝냈으면 그 폴더 표시를 뺀다
+fn end_claimed(home: &Path, project: &str, group: &str, ptys: &Ptys, claims: &Claims, archive: bool, leftover: Option<&[String]>) -> Result<Ended, EndError> {
+    let claimed = |d: &Path| claims.has(d);
+    // 끝내면 폴더가 없어 실제 경로를 읽지 못하므로 먼저
+    let real = real_path(Path::new(group));
+    // 잠금 안에서 지운다: 잠금 동안 새 만들기는 이 번호를 고르지 못하므로 (create_with의 ending) 지우는 것은 끝낸 그룹 자신의 표시뿐
+    let forget = || {
+        claims.0.lock().unwrap().by_path.remove(&real);
+    };
+    end_with(home, project, group, ptys, archive, leftover, &claimed, &forget)
+}
+
+// group_create의 고르기 (시험이 Ptys·Claims로 부른다): 탭이 쓰는 폴더(in_use), 터미널이 도는 폴더, 끝내는 중인 폴더는 다시 쓰지
+// 않는다. 고르고 적는 동안 Claims를 잠가 남은 작업그룹 끝내기의 확인과 겹치지 않게 한다 (리뷰 R3 재리뷰)
+fn create_claimed(home: &Path, project: &str, prefix: &str, in_use: &[String], taken: &[String], ptys: &Ptys, claims: &Claims) -> Result<Created, CodeError> {
+    let tabs: Vec<PathBuf> = in_use.iter().map(|p| real_path(Path::new(p))).collect();
+    let busy = |dir: &Path| {
+        let dir = real_path(dir);
+        tabs.iter().any(|t| t.starts_with(&dir)) || crate::pty::running_under(ptys, &dir) || crate::pty::ending_under(ptys, &dir)
+    };
+    // 폴더가 없어도 끝내는 중인 번호는 쓰지 않는다 (리뷰 R5)
+    let ending = |dir: &Path| crate::pty::ending_under(ptys, &real_path(dir));
+    let mut set = claims.0.lock().unwrap();
+    let made = create_with(home, project, prefix, &busy, taken, &ending)?;
+    set.next += 1;
+    let id = set.next;
+    set.by_path.insert(real_path(Path::new(&made.path)), id);
+    Ok(Created { claim: Some(id), ..made })
+}
+
+// 프론트: 작업그룹 탭이 없어진 폴더와 그 탭을 만들 때 받은 표시 번호. 번호가 같을 때만 뺀다 (같은 폴더를 다시 쓰는 새 탭의 표시는
+// 남긴다, 리뷰 R4)
+#[derive(serde::Deserialize)]
+pub struct Release {
+    path: String,
+    claim: u64,
+}
+
+fn release(claims: &Claims, items: &[Release]) {
+    let mut set = claims.0.lock().unwrap();
+    for r in items {
+        let real = real_path(Path::new(&r.path));
+        if set.by_path.get(&real) == Some(&r.claim) {
+            set.by_path.remove(&real);
+        }
+    }
+}
+
+#[tauri::command]
+pub fn group_release(app: AppHandle, items: Vec<Release>) {
+    release(&app.state::<Claims>(), &items);
 }
 
 #[tauri::command]
@@ -1066,15 +1385,8 @@ pub async fn group_create(app: AppHandle, project: String, prefix: String, in_us
     let plan = crate::setup::plan(&app, Path::new(&project))?;
     let origin = project.clone();
     let made = tauri::async_runtime::spawn_blocking(move || {
-        // 지금 쓰는 작업그룹 폴더: 프론트가 넘긴 이 프로젝트 탭들의 폴더, 또는 그 안에 ddak 터미널이 있는 것
-        let real = |p: &Path| crate::platform::canonical(p).unwrap_or_else(|_| p.to_path_buf());
-        let tabs: Vec<PathBuf> = in_use.iter().map(|p| real(Path::new(p))).collect();
-        let ptys = app.state::<Ptys>();
-        let busy = |dir: &Path| {
-            let dir = real(dir);
-            tabs.iter().any(|t| t.starts_with(&dir)) || crate::pty::running_under(&ptys, &dir)
-        };
-        let made = create(&home, &project, &prefix, &busy, &taken)?;
+        // 지금 쓰는 작업그룹 폴더: 프론트가 넘긴 이 프로젝트 탭들의 폴더, 그 안에 ddak 터미널이 있는 것, 끝내는 중인 것
+        let made = create_claimed(&home, &project, &prefix, &in_use, &taken, &app.state::<Ptys>(), &app.state::<Claims>())?;
         // 원본 프로젝트를 claude가 신뢰하면 작업그룹 폴더도 (첫 claude가 신뢰를 묻는 동안 깨우기의 Enter가 답을 고르지 않게)
         crate::claude_trust::inherit_for_group(Path::new(&project), Path::new(&made.path));
         Ok::<_, CodeError>(made)
@@ -1648,6 +1960,206 @@ mod tests {
         assert_eq!(err.code, "archive", "{}", err.detail.chars().take(200).collect::<String>());
         assert!(locked.join("file-with-a-fairly-long-name-to-fill-the-error-pipe-00000.txt").exists(), "버림");
         sh(&locked, "chmod 644 *");
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    // 남은 것 정리 (docs/group-cleanup-plan.md 3단계): 탭이 없는 작업그룹 폴더와 폴더 없는 ddak/* 브랜치를 보이고, 병합됐거나 다른
+    // 브랜치에 있는 것은 지우기, 병합 안 된 것은 보관 태그를 단 뒤 지우기. 쓰는 중·그새 움직임·폴더가 있는 브랜치는 지우지 않는다.
+    // 정리하면 그 번호를 새 작업그룹이 다시 쓴다
+    #[test]
+    fn leftovers_list_and_cleanup() {
+        let tmp = std::env::temp_dir().join(format!("ddak-wt-leftover-{}", std::process::id()));
+        let (proj, home, p) = end_project(&tmp);
+        let a = proj.join("a");
+        let none = |_: &Path| false;
+        let g1 = create(&home, &p, "g", &|_| true, &[]).unwrap();
+        let g2 = create(&home, &p, "g", &|_| true, &[]).unwrap();
+        sh(&PathBuf::from(&g2.path).join("a"), "echo x > f.txt");
+        sh(&PathBuf::from(&g2.path).join("a"), COMMIT);
+        let ended = end(&home, &p, &g2.path, &Ptys::default(), false).unwrap();
+        assert_eq!(ended.kept.len(), 1, "{:?}", ended.kept);
+        // g-1은 탭이 쓴다 (open). g-1의 브랜치는 폴더가 있어 빠진다
+        let l = leftovers(&home, &p, &[g1.path.clone()], &none, true).unwrap();
+        assert!(l.groups.is_empty(), "{:?}", l.groups);
+        let names: Vec<&str> = l.branches.iter().map(|b| b.branch.as_str()).collect();
+        assert_eq!(names, ["ddak/g-2"]);
+        let b = &l.branches[0];
+        assert_eq!((b.label.as_str(), b.unmerged, b.elsewhere, b.in_use), ("a", Some(1), false, None));
+        // 탭이 없으면 g-1도 남은 작업그룹으로, 끝내기와 같은 점검과 함께. 터미널이 돌면(busy) 빠진다
+        let l2 = leftovers(&home, &p, &[], &none, true).unwrap();
+        assert_eq!(l2.groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["g-1"]);
+        assert!(l2.groups[0].status.as_ref().is_some_and(|s| s.blocked().is_none()));
+        assert!(leftovers(&home, &p, &[], &|_| true, false).unwrap().groups.is_empty());
+        // 병합 안 된 것은 그냥 지우지 않는다. 보관 태그를 달고 지우면 태그가 그 커밋을 가리킨다
+        assert_eq!(cleanup_branch(&home, &p, &b.repo, &b.branch, &b.sha, false).unwrap_err().code, "unmerged");
+        let tag = cleanup_branch(&home, &p, &b.repo, &b.branch, &b.sha, true).unwrap().unwrap();
+        assert!(tag.starts_with("archive/ddak/g-2-"), "{tag}");
+        assert_eq!(git(&a, &["rev-parse", &format!("refs/tags/{tag}")]).unwrap(), b.sha);
+        assert!(git(&a, &["rev-parse", "--verify", "--quiet", "refs/heads/ddak/g-2"]).is_err());
+        // 번호가 비어 새 작업그룹은 다시 g-2 (g-1은 쓰는 중)
+        let busy1 = |d: &Path| d.ends_with("g-1");
+        assert_eq!(create(&home, &p, "g", &busy1, &[]).unwrap().name, "g-2");
+        // 병합된 것·다른 브랜치에 있는 것은 그냥 지운다
+        sh(&a, "git branch ddak/x-9 && git checkout -q -b side && echo y > y.txt && git add -A && git -c user.name=t -c user.email=t@example.com commit -qm side && git branch ddak/y-1 && git checkout -q -");
+        let l3 = leftovers(&home, &p, &[], &none, true).unwrap();
+        let find = |l: &Leftovers, n: &str| l.branches.iter().find(|b| b.branch == n).map(|b| (b.repo.clone(), b.sha.clone(), b.unmerged, b.elsewhere)).unwrap();
+        let (repo, sha, unmerged, _) = find(&l3, "ddak/x-9");
+        assert_eq!(unmerged, Some(0));
+        assert_eq!(cleanup_branch(&home, &p, &repo, "ddak/x-9", &sha, false).unwrap(), None);
+        let (repo, sha, unmerged, elsewhere) = find(&l3, "ddak/y-1");
+        assert_eq!((unmerged, elsewhere), (Some(1), true));
+        cleanup_branch(&home, &p, &repo, "ddak/y-1", &sha, false).unwrap();
+        // 그새 움직인 브랜치·쓰는 중인 브랜치·작업그룹 폴더가 있는 브랜치는 지우지 않는다
+        sh(&a, "git branch ddak/m-1");
+        let old = git(&a, &["rev-parse", "ddak/m-1"]).unwrap();
+        sh(&a, "git branch -f ddak/m-1 side");
+        assert_eq!(cleanup_branch(&home, &p, &repo, "ddak/m-1", &old, false).unwrap_err().code, "changed");
+        sh(&a, &format!("git branch ddak/u-1 && git worktree add -q '{}' ddak/u-1", tmp.join("elsewhere").display()));
+        let sha = git(&a, &["rev-parse", "ddak/u-1"]).unwrap();
+        assert_eq!(cleanup_branch(&home, &p, &repo, "ddak/u-1", &sha, true).unwrap_err().code, "inUse");
+        let sha = git(&a, &["rev-parse", "ddak/g-1"]).unwrap();
+        assert_eq!(cleanup_branch(&home, &p, &repo, "ddak/g-1", &sha, true).unwrap_err().code, "inGroup");
+        assert!(["ddak/m-1", "ddak/u-1", "ddak/g-1"].iter().all(|b| git(&a, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{b}")]).is_ok()));
+        // 프로젝트 밖 경로나 ddak/ 아닌 브랜치는 받지 않는다
+        assert!(cleanup_branch(&home, &p, &tmp.to_string_lossy(), "ddak/m-1", &old, true).is_err());
+        assert!(cleanup_branch(&home, &p, &repo, "side", &old, true).is_err());
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    // 정리 창에서 끝낼 때 (leftover): 지금 탭이 쓰는 폴더면, 잠근 뒤 그 안에서 터미널이 돌면 세션을 끝내지 않고 inUse로 거절한다
+    // (리뷰 R3). 쓰는 것이 없으면 끝낸다
+    #[test]
+    #[cfg(unix)]
+    fn leftover_end_refuses_groups_in_use() {
+        let tmp = std::env::temp_dir().join(format!("ddak-wt-leftuse-{}", std::process::id()));
+        let (_proj, home, p) = end_project(&tmp);
+        let g = create(&home, &p, "g", &|_| true, &[]).unwrap();
+        let dest = PathBuf::from(&g.path);
+        let real = crate::platform::canonical(&dest).unwrap();
+        let ptys = Ptys::default();
+        let err = end_with(&home, &p, &g.path, &ptys, false, Some(&[dest.join("a").to_string_lossy().into_owned()]), &|_| false, &|| ()).unwrap_err();
+        assert_eq!((err.code, err.stopped), ("inUse", false));
+        crate::pty::test_open(&ptys, 1, &dest, &["/bin/sh", "-c", "sleep 30"]);
+        let err = end_with(&home, &p, &g.path, &ptys, false, Some(&[]), &|_| false, &|| ()).unwrap_err();
+        assert_eq!((err.code, err.stopped), ("inUse", false));
+        assert!(crate::pty::running_under(&ptys, &real), "도는 터미널을 끝냄");
+        assert!(dest.join("a/.git").exists());
+        crate::pty::stop_under(&ptys, &real);
+        end_with(&home, &p, &g.path, &ptys, false, Some(&[]), &|_| false, &|| ()).unwrap();
+        assert!(!dest.exists());
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    // 정리 창이 탭 목록을 읽은 뒤 새 작업그룹이 그 남은 폴더를 다시 써도 (탭은 아직 터미널이 없음), 오래된 목록으로 끝내지 않는다:
+    // 만들기가 적은 폴더(Claims)라 inUse. 탭이 없어졌다고 알리면(release) 끝낸다 (리뷰 R3 재리뷰)
+    #[test]
+    fn leftover_end_respects_folders_handed_to_new_tabs() {
+        let tmp = std::env::temp_dir().join(format!("ddak-wt-claim-{}", std::process::id()));
+        let (_proj, home, p) = end_project(&tmp);
+        let (ptys, claims) = (Ptys::default(), Claims::default());
+        let g = create_claimed(&home, &p, "g", &[], &[], &ptys, &claims).unwrap();
+        let real = crate::platform::canonical(&g.path).unwrap();
+        release(&claims, &[Release { path: g.path.clone(), claim: g.claim.unwrap() }]); // 그 탭을 닫음 → 남은 작업그룹
+        let snapshot: Vec<String> = Vec::new(); // 정리 창이 읽은 탭 목록 (탭 없음)
+        // 그 뒤 새 작업그룹이 그 폴더를 다시 쓴다 (탭은 생겼지만 정리 창의 목록에는 없다)
+        let again = create_claimed(&home, &p, "g", &[], &[], &ptys, &claims).unwrap();
+        assert_eq!(again.name, g.name);
+        assert_ne!(again.claim, g.claim);
+        // 옛 탭의 늦은 알림(옛 번호)은 새 탭의 표시를 지우지 않는다 (리뷰 R4)
+        release(&claims, &[Release { path: g.path.clone(), claim: g.claim.unwrap() }]);
+        assert!(claims.has(&real), "늦은 알림이 새 표시를 지움");
+        let err = end_claimed(&home, &p, &g.path, &ptys, &claims, false, Some(&snapshot)).unwrap_err();
+        assert_eq!((err.code, err.stopped), ("inUse", false));
+        assert!(PathBuf::from(&g.path).join("a/.git").exists());
+        release(&claims, &[Release { path: again.path.clone(), claim: again.claim.unwrap() }]); // 그 탭도 닫음
+        end_claimed(&home, &p, &g.path, &ptys, &claims, false, Some(&snapshot)).unwrap();
+        assert!(!PathBuf::from(&g.path).exists());
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    // 끝내는 중(hold)인 남은 폴더는 새 작업그룹이 다시 쓰지 않고 다음 번호를 쓴다 (리뷰 R3 재리뷰)
+    #[test]
+    fn create_skips_folders_being_ended() {
+        let tmp = std::env::temp_dir().join(format!("ddak-wt-ending-{}", std::process::id()));
+        let (_proj, home, p) = end_project(&tmp);
+        let (ptys, claims) = (Ptys::default(), Claims::default());
+        let g = create_claimed(&home, &p, "g", &[], &[], &ptys, &claims).unwrap();
+        claims.0.lock().unwrap().by_path.clear();
+        let real = crate::platform::canonical(&g.path).unwrap();
+        {
+            let _ending = crate::pty::hold(&ptys, &real);
+            assert_eq!(create_claimed(&home, &p, "g", &[], &[], &ptys, &claims).unwrap().name, "g-2");
+        }
+        // 끝내기가 끝나면 (hold를 놓음) 다시 쓸 수 있다
+        claims.0.lock().unwrap().by_path.clear();
+        let busy2 = vec![PathBuf::from(&g.path).with_file_name("g-2").to_string_lossy().into_owned()];
+        assert_eq!(create_claimed(&home, &p, "g", &busy2, &[], &ptys, &claims).unwrap().name, "g-1");
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    // 끝내기는 그 폴더의 표시를 잠금(hold) 안에서 지우고, 잠금 동안에는 폴더·브랜치가 이미 지워졌어도 새 작업그룹이 그 번호를
+    // 고르지 않는다 (리뷰 R4·R5: 잠금을 놓은 뒤 지우면 그 사이 같은 번호로 새로 만든 그룹의 표시를 지웠고, 폴더가 없으면 끝내는
+    // 중인지 보지 않았다)
+    #[test]
+    fn end_forgets_claim_inside_hold_and_create_waits_for_it() {
+        let tmp = std::env::temp_dir().join(format!("ddak-wt-hold-{}", std::process::id()));
+        let (_proj, home, p) = end_project(&tmp);
+        let (ptys, claims) = (Ptys::default(), Claims::default());
+        let g = create_claimed(&home, &p, "g", &[], &[], &ptys, &claims).unwrap();
+        let real = real_path(Path::new(&g.path));
+        // 끝내기의 "끝낸 뒤·잠금을 놓기 전": 폴더와 브랜치는 이미 없다. 그때 새 작업그룹은 g-1을 고르지 않고, 표시를 지우는 것도
+        // 잠금 안이다
+        let inside = std::cell::RefCell::new(None);
+        let on_done = || {
+            assert!(!PathBuf::from(&g.path).exists(), "끝낸 뒤여야 함");
+            let made = create_claimed(&home, &p, "g", &[], &[], &ptys, &claims).unwrap();
+            *inside.borrow_mut() = Some((crate::pty::ending_under(&ptys, &real), made.name));
+            claims.0.lock().unwrap().by_path.remove(&real);
+        };
+        end_with(&home, &p, &g.path, &ptys, false, None, &|_| false, &on_done).unwrap();
+        assert_eq!(inside.into_inner(), Some((true, "g-2".to_string())));
+        // 잠금을 놓은 뒤에는 다시 g-1을 쓰고, 그 표시는 남는다
+        let again = create_claimed(&home, &p, "g", &[PathBuf::from(&g.path).with_file_name("g-2").to_string_lossy().into_owned()], &[], &ptys, &claims).unwrap();
+        assert_eq!(again.name, "g-1");
+        assert!(claims.has(&real));
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    // 작업공간 폴더를 읽지 못하면 남은 것을 빈 목록으로 보이지 않고, 브랜치도 "그 이름의 폴더 없음"으로 지우지 않는다 (리뷰 R2)
+    #[test]
+    #[cfg(unix)]
+    fn leftovers_stop_when_folders_cannot_be_read() {
+        let tmp = std::env::temp_dir().join(format!("ddak-wt-leftperm-{}", std::process::id()));
+        let (proj, home, p) = end_project(&tmp);
+        let g = create(&home, &p, "g", &|_| true, &[]).unwrap();
+        let base = PathBuf::from(&g.path).parent().unwrap().to_path_buf();
+        let a = proj.join("a");
+        // 그룹 폴더가 있는 ddak/g-1을 다른 브랜치로 바꿔 쓰는 중이 아니게
+        sh(&PathBuf::from(&g.path).join("a"), "git checkout -q -b other");
+        let sha = git(&a, &["rev-parse", "ddak/g-1"]).unwrap();
+        sh(&base, "chmod 000 .");
+        let listed = leftovers(&home, &p, &[], &|_| false, true);
+        let cleaned = cleanup_branch(&home, &p, &a.to_string_lossy(), "ddak/g-1", &sha, true);
+        sh(&tmp, &format!("chmod 755 '{}'", base.display()));
+        assert!(listed.is_err(), "읽지 못했는데 목록을 돌려줌");
+        assert!(cleaned.is_err(), "읽지 못했는데 지움");
+        assert!(git(&a, &["rev-parse", "--verify", "--quiet", "refs/heads/ddak/g-1"]).is_ok());
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    // 정리 창을 닫을 때 빈 작업공간 폴더만 지운다 (.DS_Store만 있어도 빈 것)
+    #[test]
+    fn removes_only_empty_workspace_folder() {
+        let tmp = std::env::temp_dir().join(format!("ddak-wt-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join(".DS_Store"), "").unwrap();
+        remove_if_empty(&tmp);
+        assert!(!tmp.exists());
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join(".ddak-group-g-1.json"), "{}").unwrap();
+        remove_if_empty(&tmp);
+        assert!(tmp.join(".ddak-group-g-1.json").exists());
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 

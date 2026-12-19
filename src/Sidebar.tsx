@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { AddRepoDialog } from "./AddRepoDialog";
 import { SetupDialog } from "./SetupDialog";
+import { CleanupDialog, tabFolders } from "./CleanupDialog";
 import { ContextMenu, type MenuItem, type MenuState } from "./ContextMenu";
 import { Children, ProjectContext, TreeContext, Twisty, indent, useFolderMenu, useOpenWhenCreating, useTree } from "./FileTree";
 import { ProjectIcon } from "./icons";
@@ -38,6 +39,9 @@ export function Sidebar({ projects, active, treeRoots, unread, status, groups, e
   const [addingTo, setAddingTo] = useState<string | null>(null);
   // 작업그룹 준비 창을 연 프로젝트
   const [settingUp, setSettingUp] = useState<string | null>(null);
+  // 남은 작업그룹 정리 창을 연 프로젝트 (CleanupDialog). 닫을 때마다 늘려 프로젝트 줄의 남은 것 수를 다시 읽게 한다
+  const [cleaning, setCleaning] = useState<string | null>(null);
+  const [cleanupTick, setCleanupTick] = useState(0);
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [creating, setCreating] = useState<{ dir: string; kind: "file" | "dir" } | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
@@ -99,6 +103,8 @@ export function Sidebar({ projects, active, treeRoots, unread, status, groups, e
               onRemove={() => onRemove(p.path)}
               onAddRepo={() => setAddingTo(p.path)}
               onSetup={() => setSettingUp(p.path)}
+              onCleanup={() => setCleaning(p.path)}
+              cleanupTick={cleanupTick}
             />
           ))}
         </div>
@@ -106,6 +112,16 @@ export function Sidebar({ projects, active, treeRoots, unread, status, groups, e
       {menu && <ContextMenu menu={menu} onClose={closeMenu} />}
       {addingTo && <AddRepoDialog project={addingTo} onClose={() => setAddingTo(null)} />}
       {settingUp && <SetupDialog project={settingUp} onClose={() => setSettingUp(null)} />}
+      {cleaning && (
+        <CleanupDialog
+          project={cleaning}
+          live={groups[cleaning]?.rows.map((r) => r.cwd)}
+          onClose={() => {
+            setCleaning(null);
+            setCleanupTick((n) => n + 1);
+          }}
+        />
+      )}
     </aside>
   );
 }
@@ -122,9 +138,13 @@ type NodeProps = {
   onRemove: () => void;
   onAddRepo: () => void;
   onSetup: () => void;
+  // 남은 작업그룹 정리 창 (docs/group-cleanup-plan.md 3단계)
+  onCleanup: () => void;
+  // 정리 창을 닫을 때마다 바뀐다 (남은 것 수를 다시 읽음)
+  cleanupTick: number;
 };
 
-function ProjectNode({ project, active, treeRoot, unread, status, groups, onSelectGroup, onActivate, onRemove, onAddRepo, onSetup }: NodeProps) {
+function ProjectNode({ project, active, treeRoot, unread, status, groups, onSelectGroup, onActivate, onRemove, onAddRepo, onSetup, onCleanup, cleanupTick }: NodeProps) {
   const t = useT();
   const tree = useTree();
   const folderMenu = useFolderMenu();
@@ -153,6 +173,25 @@ function ProjectNode({ project, active, treeRoot, unread, status, groups, onSele
   const removeItem: MenuItem = { label: t("sidebar.removeProject"), action: onRemove };
   // 새 작업그룹에 복제할 항목과 준비 스크립트 (SetupDialog, src-tauri/src/setup.rs)
   const setupItem: MenuItem = { label: t("sidebar.setup"), action: onSetup };
+  const cleanupItem: MenuItem = { label: t("sidebar.cleanup"), action: onCleanup };
+  // 남은 작업그룹 폴더·브랜치 수 (펼칠 때와 탭·정리가 바뀔 때 읽는다. 점검 없이 세기만). 있으면 줄에 표시를 두고 누르면 정리 창
+  const [leftovers, setLeftovers] = useState(0);
+  const liveFolders = groups?.rows.map((r) => r.cwd);
+  const liveKey = liveFolders?.join("\n");
+  useEffect(() => {
+    if (!open || missing) return;
+    let alive = true;
+    tabFolders(path, liveFolders)
+      .then((openFolders) => invoke<number>("group_leftover_count", { project: path, open: openFolders }))
+      .then(
+        (n) => alive && setLeftovers(n),
+        () => alive && setLeftovers(0),
+      );
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, missing, path, liveKey, cleanupTick]);
   // 가장 급한 상태 하나를 아이콘 위 점과 칩으로. 툴팁·스크린리더 이름에는 상태별 수 (리뷰 R2·R3)
   const top = topState(status);
   const summary = statusSummary(status, t);
@@ -167,7 +206,7 @@ function ProjectNode({ project, active, treeRoot, unread, status, groups, onSele
         data-status={top ?? undefined}
         title={missing ? t("sidebar.notFound", { path }) : summary ? `${path}\n${summary}` : path}
         onClick={() => !missing && onActivate()}
-        onContextMenu={(e) => tree.openMenu(e, missing ? [removeItem] : [...addItems, "separator", setupItem, "separator", removeItem])}
+        onContextMenu={(e) => tree.openMenu(e, missing ? [removeItem] : [...addItems, "separator", setupItem, cleanupItem, "separator", removeItem])}
       >
         {/* 화살표만 누르면 옮겨 가지 않고 접고 펼치기만 한다. */}
         <Twisty
@@ -206,6 +245,19 @@ function ProjectNode({ project, active, treeRoot, unread, status, groups, onSele
             </span>
           )}
         </button>
+        {open && !missing && leftovers > 0 && (
+          <span
+            className="project-chip leftover"
+            data-leftovers={leftovers}
+            title={t("sidebar.leftoversHint", { n: leftovers })}
+            onClick={(e) => {
+              e.stopPropagation();
+              onCleanup();
+            }}
+          >
+            {t("sidebar.leftovers", { n: leftovers })}
+          </span>
+        )}
         {!missing && (
           <span className="row-action" data-action="add" title={t("sidebar.addTo")} onClick={(e) => tree.openMenu(e, addItems)}>
             +
