@@ -310,6 +310,7 @@ export const en = {
   "endGroup.noRecord": "This work group was made by an older version, so all its branches are kept.",
   "endGroup.commitFirst": "Commit or discard the changes first.",
   "endGroup.unsaved": "{n} commits on no branch",
+  "endGroup.checkFailed": "could not check: {error}",
   "endGroup.incomplete": "not a complete worktree (.git missing)",
   "endGroup.branchFirst": "Some commits are on no branch and would be lost. Create a branch for them first.",
   "endGroup.unsavedError": "Commits on no branch in: {items}. Create a branch for them first.",

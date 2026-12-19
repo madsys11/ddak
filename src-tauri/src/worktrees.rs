@@ -412,6 +412,8 @@ pub struct RepoStatus {
     missing: bool,
     // 자리는 있는데 worktree가 아님 (.git이 없음)
     incomplete: bool,
+    // 상태를 확인하지 못한 git 오류 (끝내지 않는다. 위의 수는 0)
+    error: Option<String>,
 }
 
 #[derive(serde::Serialize, Debug)]
@@ -428,6 +430,10 @@ impl GroupStatus {
         let names = |f: fn(&RepoStatus) -> bool| self.repos.iter().filter(|r| f(r)).map(|r| r.label.clone()).collect::<Vec<_>>().join(", ");
         if !self.unknown.is_empty() {
             return Some(("unknown", self.unknown.join(", ")));
+        }
+        // 확인하지 못한 저장소는 git 오류 문구까지 알린다 (이름만으로는 무엇이 막는지 모른다)
+        if let Some(r) = self.repos.iter().find(|r| r.error.is_some()) {
+            return Some(("git", format!("{}: {}", r.label, r.error.as_deref().unwrap_or_default())));
         }
         for (code, f) in [("incomplete", (|r: &RepoStatus| r.incomplete) as fn(&RepoStatus) -> bool), ("dirty", |r| r.changes > 0), ("unsaved", |r| r.unsaved > 0)] {
             let list = names(f);
@@ -476,29 +482,54 @@ fn our_link(path: &Path, root: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) && std::fs::read_link(path).is_ok_and(|t| t == root.join(name))
 }
 
-// 상태·HEAD·커밋 수를 확인하지 못하면 0(안전)으로 보지 않고 오류로 멈춘다 (리뷰 P1: 원본 HEAD가 아직 커밋이 없는
-// 브랜치면 커밋 수 검사가 실패했는데 0으로 보고 worktree를 지웠다).
+// 원본 저장소에서 git을 돌릴 폴더. 기록한 원본 폴더가 없으면 (프로젝트 폴더의 보조 worktree를 사용자가 지우거나 옮김) 그룹
+// worktree가 속한 저장소의 주 checkout으로 본다 (사용자 리포트 2026-12-19: 원본 폴더가 없어 끝내기 점검이 통째로 멈췄다).
+// 원본 HEAD(병합 판단 기준)는 그때 주 checkout의 HEAD다. 찾지 못하면 기록한 경로를 그대로 둔다 (git이 그 오류를 낸다).
+fn source_dir(m: &Made) -> PathBuf {
+    if m.repo.is_dir() {
+        return m.repo.clone();
+    }
+    // -z: 필드를 NUL로 나눠 경로를 그대로 받는다 (경로에 줄바꿈이 있어도 자르지 않는다. 리뷰 R1). 묶음은 빈 필드로 끝난다
+    let main = git_bytes(&m.worktree, &["worktree", "list", "--porcelain", "-z"]).ok().and_then(|out| {
+        // 첫 묶음이 주 checkout. 맨 저장소(bare)면 HEAD를 볼 checkout이 없다
+        let first: Vec<&[u8]> = out.split(|b| *b == 0).take_while(|f| !f.is_empty()).collect();
+        let path = first.first()?.strip_prefix(b"worktree ")?;
+        (!first.contains(&&b"bare"[..])).then(|| nul_paths(path).pop()).flatten()
+    });
+    main.filter(|p| p.is_dir()).unwrap_or_else(|| m.repo.clone())
+}
+
+// 상태·HEAD·커밋 수를 확인하지 못하면 0(안전)으로 보지 않는다 (리뷰 P1: 원본 HEAD가 아직 커밋이 없는 브랜치면 커밋 수
+// 검사가 실패했는데 0으로 보고 worktree를 지웠다). 그 저장소 줄에 오류(error)로 남기고 끝내기를 막는다. 다른 저장소의 상태는
+// 계속 본다 (사용자 리포트 2026-12-19: 한 저장소의 오류가 점검 전체를 멈춰 다른 막는 항목이 가려졌다).
 fn status_of(dest: &Path, root: &Path, made: &[Made], recorded: bool) -> Result<GroupStatus, CodeError> {
     let mut repos = Vec::new();
     for m in made {
         let label = m.worktree.strip_prefix(dest).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        let fail = |e: String| code_err("git", format!("{}: {e}", if label.is_empty() { &m.branch } else { &label }));
-        let count = |dir: &Path, args: &[&str]| git(dir, args).map_err(fail).and_then(|n| n.parse::<u32>().map_err(|e| fail(e.to_string())));
+        let branch = (!m.branch.is_empty()).then(|| m.branch.clone());
         let exists = m.worktree.symlink_metadata().is_ok();
         let worktree = exists && m.worktree.join(".git").is_file() && git(&m.worktree, &["rev-parse", "--is-inside-work-tree"]).is_ok();
-        let changes = if worktree { git(&m.worktree, &["status", "--porcelain"]).map_err(fail)?.lines().count() as u32 } else { 0 };
-        // 기록한 브랜치를 사용자가 지웠으면 지울 것도 셀 것도 없다
-        let branch_ref = format!("refs/heads/{}", m.branch);
-        let has_branch = !m.branch.is_empty() && git(&m.repo, &["rev-parse", "--verify", "--quiet", &branch_ref]).is_ok();
-        let unmerged = if has_branch { count(&m.repo, &["rev-list", "--count", &format!("HEAD..{branch_ref}")])? } else { 0 };
-        let unsaved = if worktree {
-            let head = git(&m.worktree, &["rev-parse", "HEAD"]).map_err(fail)?;
-            count(&m.repo, &["rev-list", "--count", &head, "--not", "--branches", "HEAD"])?
-        } else {
-            0
+        let repo = source_dir(m);
+        let counts = || -> Result<(u32, u32, u32), String> {
+            let count = |dir: &Path, args: &[&str]| git(dir, args).and_then(|n| n.parse::<u32>().map_err(|e| e.to_string()));
+            let changes = if worktree { git(&m.worktree, &["status", "--porcelain"])?.lines().count() as u32 } else { 0 };
+            // 기록한 브랜치를 사용자가 지웠으면 지울 것도 셀 것도 없다
+            let branch_ref = format!("refs/heads/{}", m.branch);
+            let has_branch = !m.branch.is_empty() && git(&repo, &["rev-parse", "--verify", "--quiet", &branch_ref]).is_ok();
+            let unmerged = if has_branch { count(&repo, &["rev-list", "--count", &format!("HEAD..{branch_ref}")])? } else { 0 };
+            let unsaved = if worktree {
+                let head = git(&m.worktree, &["rev-parse", "HEAD"])?;
+                count(&repo, &["rev-list", "--count", &head, "--not", "--branches", "HEAD"])?
+            } else {
+                0
+            };
+            Ok((changes, unmerged, unsaved))
         };
-        let branch = (!m.branch.is_empty()).then(|| m.branch.clone());
-        repos.push(RepoStatus { label, branch, unmerged, unsaved, changes, missing: !exists, incomplete: exists && !worktree });
+        let (changes, unmerged, unsaved, error) = match counts() {
+            Ok((c, m, u)) => (c, m, u, None),
+            Err(e) => (0, 0, 0, Some(e)),
+        };
+        repos.push(RepoStatus { label, branch, unmerged, unsaved, changes, missing: !exists, incomplete: exists && !worktree, error });
     }
     // 프로젝트 자체가 저장소면 작업그룹 폴더가 곧 worktree라 git status가 본다
     let mut unknown = Vec::new();
@@ -626,28 +657,31 @@ fn finish(home: &Path, project: &str, group: &str) -> Result<Ended, CodeError> {
     if let Some((code, detail)) = now.blocked() {
         return Err(code_err(code, detail));
     }
-    for (m, s) in made.iter().zip(&now.repos) {
+    // 원본 폴더가 없으면 주 checkout에서 (source_dir. 점검과 같은 폴더)
+    let sources: Vec<PathBuf> = made.iter().map(source_dir).collect();
+    for ((m, s), repo) in made.iter().zip(&now.repos).zip(&sources) {
         if !s.missing {
-            git(&m.repo, &["worktree", "remove", &m.worktree.to_string_lossy()]).map_err(|e| code_err("git", format!("{}: {e}", s.label)))?;
+            git(repo, &["worktree", "remove", &m.worktree.to_string_lossy()]).map_err(|e| code_err("git", format!("{}: {e}", s.label)))?;
         }
     }
     // 브랜치: 지금 커밋을 읽고, 그 커밋이 원본 HEAD에 있고 브랜치를 쓰는 곳이 없으면, 브랜치가 아직 그 커밋일 때만 지운다
     // (update-ref의 기대값).
     // 검사와 지우기 사이에 누가 체크아웃하면 그 worktree는 없는 브랜치에 남지만, 지운 커밋은 원본 HEAD에 있다.
     let mut kept = Vec::new();
-    for (m, s) in made.iter().zip(&now.repos) {
+    for ((m, s), repo) in made.iter().zip(&now.repos).zip(&sources) {
+        let repo = repo.as_path();
         let branch_ref = format!("refs/heads/{}", m.branch);
-        let Some(sha) = (!m.branch.is_empty()).then(|| git(&m.repo, &["rev-parse", "--verify", "--quiet", &branch_ref]).ok()).flatten() else {
+        let Some(sha) = (!m.branch.is_empty()).then(|| git(repo, &["rev-parse", "--verify", "--quiet", &branch_ref]).ok()).flatten() else {
             continue;
         };
         let keep = |reason| Kept { label: s.label.clone(), branch: m.branch.clone(), reason };
         if !recorded {
             kept.push(keep("noRecord"));
-        } else if git(&m.repo, &["merge-base", "--is-ancestor", &sha, "HEAD"]).is_err() {
+        } else if git(repo, &["merge-base", "--is-ancestor", &sha, "HEAD"]).is_err() {
             kept.push(keep("unmerged"));
-        } else if let Some(reason) = branch_in_use(&m.repo, &m.branch).map_or(Some("unchecked"), |used| used.then_some("inUse")) {
+        } else if let Some(reason) = branch_in_use(repo, &m.branch).map_or(Some("unchecked"), |used| used.then_some("inUse")) {
             kept.push(keep(reason));
-        } else if git(&m.repo, &["update-ref", "-d", &branch_ref, &sha]).is_err() {
+        } else if git(repo, &["update-ref", "-d", &branch_ref, &sha]).is_err() {
             kept.push(keep("changed"));
         }
     }
@@ -1047,9 +1081,35 @@ mod tests {
         sh(&a, "git checkout -q --detach && echo x > f.txt");
         sh(&a, COMMIT);
         sh(&proj.join("a"), "git checkout -q --orphan empty");
-        assert_eq!(status(&home, &p, &g.path).unwrap_err().code, "git");
+        // 그 저장소 줄에만 오류를 남기고, 다른 저장소(b)의 상태는 계속 보인다 (사용자 리포트 2026-12-19)
+        std::fs::write(PathBuf::from(&g.path).join("b/new.txt"), "x").unwrap();
+        let st = status(&home, &p, &g.path).unwrap();
+        assert!(st.repos[0].error.is_some() && st.repos[1].error.is_none() && st.repos[1].changes == 1, "{st:?}");
+        assert_eq!(st.blocked().unwrap().0, "git");
         assert_eq!(end(&home, &p, &g.path, &Ptys::default()).unwrap_err().code, "git");
         assert!(a.join("f.txt").exists(), "worktree를 지움");
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    // 프로젝트 폴더의 보조 worktree(web: server의 worktree)를 지운 뒤에도 끝낼 수 있다 (사용자 리포트 2026-12-19: 기록한
+    // 원본 폴더로 git을 돌려 "cannot change to"로 점검이 멈췄다). 그 저장소는 주 checkout(server)에서 보고 지운다
+    #[test]
+    fn end_works_after_source_worktree_removed() {
+        let tmp = std::env::temp_dir().join(format!("ddak-wt-srcgone-{}", std::process::id()));
+        let proj = shared_repo_project(&tmp, &["web"]);
+        let server = proj.join("server");
+        let home = tmp.join("home");
+        let p = proj.to_string_lossy().into_owned();
+        let g = create(&home, &p, "dev", &|_| true, &[]).unwrap();
+        let dest = PathBuf::from(&g.path);
+        sh(&server, "git worktree remove ../web");
+        let st = status(&home, &p, &g.path).unwrap();
+        assert!(st.repos.iter().all(|r| r.error.is_none()) && st.blocked().is_none(), "{st:?}");
+        let ended = end(&home, &p, &g.path, &Ptys::default()).unwrap();
+        assert!(ended.kept.is_empty(), "{:?}", ended.kept);
+        assert!(!dest.exists());
+        assert!(git(&server, &["branch", "--list", "ddak/*"]).unwrap().is_empty(), "브랜치가 남음");
+        assert!(!git(&server, &["worktree", "list"]).unwrap().contains("dev-1"));
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 
@@ -1180,6 +1240,28 @@ mod tests {
             sh(&proj.join("server"), &format!("git worktree add -q -b w{i} '../{w}'"));
         }
         proj
+    }
+
+    // 주 checkout 경로에 줄바꿈이 있어도 원본을 찾는다 (리뷰 R1: --porcelain을 줄로 나눠 경로를 잘랐다). 윈도에는 그런 이름이 없다
+    #[test]
+    #[cfg(unix)]
+    fn end_finds_main_checkout_with_newline_in_path() {
+        let tmp = std::env::temp_dir().join(format!("ddak-wt-nlpath-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let proj = tmp.join("proj");
+        let main = proj.join("ser\nver");
+        std::fs::create_dir_all(&main).unwrap();
+        sh(&main, INIT);
+        sh(&main, "git worktree add -q -b w0 ../web");
+        let home = tmp.join("home");
+        let p = proj.to_string_lossy().into_owned();
+        let g = create(&home, &p, "dev", &|_| true, &[]).unwrap();
+        sh(&main, "git worktree remove ../web");
+        let st = status(&home, &p, &g.path).unwrap();
+        assert!(st.repos.iter().all(|r| r.error.is_none()), "{st:?}");
+        assert!(end(&home, &p, &g.path, &Ptys::default()).unwrap().kept.is_empty());
+        assert!(git(&main, &["branch", "--list", "ddak/*"]).unwrap().is_empty(), "브랜치가 남음");
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     // 리뷰 지적 1: git 명령이 실패해도 그 명령이 만든 브랜치·worktree 등록은 지운다 (훅 실패 등)

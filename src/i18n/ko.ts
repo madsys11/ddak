@@ -310,6 +310,7 @@ export const ko: Messages = {
   "endGroup.noRecord": "이전 버전에서 만든 작업그룹이라 브랜치는 모두 남깁니다.",
   "endGroup.commitFirst": "변경을 먼저 커밋하거나 버리세요.",
   "endGroup.unsaved": "브랜치에 없는 커밋 {n}개",
+  "endGroup.checkFailed": "확인하지 못함: {error}",
   "endGroup.incomplete": "온전한 worktree가 아님 (.git 없음)",
   "endGroup.branchFirst": "어느 브랜치에도 없는 커밋이 있어 끝내면 잃습니다. 먼저 브랜치를 만들어 두세요.",
   "endGroup.unsavedError": "브랜치에 없는 커밋이 있습니다: {items}. 먼저 브랜치를 만들어 두세요.",

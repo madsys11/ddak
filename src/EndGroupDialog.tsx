@@ -13,6 +13,8 @@ type RepoStatus = {
   changes: number;
   missing: boolean;
   incomplete: boolean;
+  // 상태를 확인하지 못한 git 오류 (끝내지 않는다)
+  error: string | null;
 };
 type Status = { repos: RepoStatus[]; recorded: boolean; unknown: string[] };
 type Kept = { label: string; branch: string; reason: "unmerged" | "inUse" | "unchecked" | "changed" | "noRecord" };
@@ -71,7 +73,7 @@ export function EndGroupDialog({ project, group, name, onClose, onCloseTab, onSt
     };
   }, [project, group]);
 
-  const blocked = !!status && (status.unknown.length > 0 || status.repos.some((r) => r.changes > 0 || r.unsaved > 0 || r.incomplete));
+  const blocked = !!status && (status.unknown.length > 0 || status.repos.some((r) => r.changes > 0 || r.unsaved > 0 || r.incomplete || !!r.error));
   const labelOf = (r: { label: string }) => r.label || baseName(project);
 
   async function end() {
@@ -99,6 +101,7 @@ export function EndGroupDialog({ project, group, name, onClose, onCloseTab, onSt
   }
 
   const row = (r: RepoStatus) => {
+    if (r.error) return { text: t("endGroup.checkFailed", { error: r.error }), error: true };
     if (r.missing) return { text: t("endGroup.missing"), error: false };
     if (r.incomplete) return { text: t("endGroup.incomplete"), error: true };
     if (r.changes > 0) return { text: t("endGroup.changes", { n: r.changes }), error: true };
