@@ -5805,6 +5805,65 @@ async function testGroupsDialog() {
     devHooks.groupsSaveGate = undefined;
     const busySaved = (await read()).groups[1].name;
     check("작업그룹 창: 저장하는 동안 칸이 막히고, 그동안의 입력은 받지 않음 (저장한 값 = 화면 값)", blocked && unchanged && !dialog() && busySaved === "Before", `${blocked} ${unchanged} ${busySaved}`);
+
+    // "＋ 그룹" 메뉴: 빈 그룹과 기본 설정의 그룹 (docs/groups-add-default-plan.md). 기본 설정의 그룹은 원문 그대로, 같은 id면
+    // design-2, 오케스트레이션은 하나만, 메뉴의 Esc는 메뉴만 닫음
+    const defaults = await invoke<{ value: { groups: Record<string, unknown>[] } }>("groups_defaults");
+    const defOf = (id: string) => defaults.value.groups.find((g) => g.id === id)!;
+    const base = { default: "test", groups: [JSON.parse(TEST_GROUPS).groups[0], { id: "design", name: "Mine", opens: "project", sessions: [{ name: "shell" }] }] };
+    await put(base);
+    await waitFor("메뉴 시험 설정", () => devHooks.groups?.groups.some((g) => g.id === "design" && g.name === "Mine"), 3000).catch(() => null);
+    await open();
+    const menuItem = (id: string) => document.querySelector<HTMLElement>(`.context-menu [data-menu="${id}"]`);
+    const openAdd = async () => {
+      act("add-group").click();
+      await waitFor("＋ 그룹 메뉴", () => menuItem("add-empty"), 3000).catch(() => null);
+    };
+    await openAdd();
+    const listed = ["add-empty", "add-default-dev-review", "add-default-design", "add-default-orchestration"].every((id) => !!menuItem(id));
+    asked = 0;
+    devHooks.confirm = async () => (asked++, false);
+    (document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await sleep(100);
+    const escOnlyMenu = !document.querySelector(".context-menu") && !!dialog() && asked === 0;
+    check("작업그룹 창 ＋ 그룹: 메뉴에 빈 그룹과 기본 설정의 그룹들, Esc는 메뉴만 닫음", listed && escOnlyMenu, `${listed} ${escOnlyMenu} ${asked}`);
+    // structuredClone이 없는 WebKit(최소 지원 macOS 11, Safari 14)에서도 더한다 (코드 리뷰 #812 R1)
+    const realClone = (globalThis as { structuredClone?: unknown }).structuredClone;
+    delete (globalThis as { structuredClone?: unknown }).structuredClone;
+    try {
+      await openAdd();
+      menuItem("add-default-design")!.click();
+      await sleep(50);
+    } finally {
+      (globalThis as { structuredClone?: unknown }).structuredClone = realClone;
+    }
+    await openAdd();
+    menuItem("add-default-orchestration")!.click();
+    await sleep(50);
+    await openAdd();
+    const orchItem = menuItem("add-default-orchestration");
+    const orchBlocked = orchItem?.getAttribute("aria-disabled") === "true";
+    orchItem?.click();
+    await sleep(50);
+    if (document.querySelector(".context-menu")) menuItem("add-empty")!.click();
+    else {
+      await openAdd();
+      menuItem("add-empty")!.click();
+    }
+    await sleep(50);
+    const names = [...dialog()!.querySelectorAll<HTMLElement>(".groups-item-name")].map((x) => x.innerText);
+    const savedAdd = await saveAndClose("더한 그룹 저장");
+    const fa = (await read()).groups as Record<string, unknown>[];
+    const { id: _di, name: _dn, ...designRest } = defOf("design");
+    const { id: _ai, name: _an, ...addedRest } = fa[2] ?? {};
+    check(
+      "작업그룹 창 ＋ 그룹: 기본 설정의 오케스트레이션은 원문 그대로, 같은 id의 디자인은 design-2·이름 \"Design 2\"(structuredClone 없이), 오케스트레이션이 있으면 흐리고 더하지 않음, 빈 그룹",
+      savedAdd && orchBlocked && fa.length === 5 && JSON.stringify(fa.slice(0, 2)) === JSON.stringify(base.groups) &&
+        fa[2].id === "design-2" && fa[2].name === `${defOf("design").name} 2` && JSON.stringify(addedRest.sessions) === JSON.stringify(designRest.sessions) &&
+        addedRest.rules === designRest.rules && addedRest.output === designRest.output && addedRest.opens === "project" &&
+        JSON.stringify(fa[3]) === JSON.stringify(defOf("orchestration")) && fa[4].id === "group-1",
+      `${savedAdd} ${orchBlocked} ${names.join(",")} ${fa.map((g) => g.id).join(",")}`,
+    );
   } finally {
     devHooks.confirm = realConfirm;
     devHooks.groupsSaveGate = undefined;

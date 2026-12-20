@@ -784,6 +784,11 @@ Tauri 2 + React(TypeScript) + Rust. Electron은 쓰지 않는다 (무거움). �
     (덮어쓰기는 `base` 없이). 같은 폴더의 임시 파일에 쓴 뒤 바꿔치워서 실패해도 원본은 그대로다. 해시 비교부터 바꿔치우기까지는
     프로세스 안 잠금 하나로 묶어 저장끼리 차례로 돈다. 앱 밖 편집기가 해시 비교와 바꿔치우기 사이에 쓴 것은 막지 못한다 (보장:
     창을 연 뒤 저장을 누른 때까지의 밖 변경을 알아챈다).
+  - "＋ 그룹"은 메뉴를 연다: "빈 그룹"(세션 dev 하나), 구분선 아래 "기본 설정에서" 머리글과 기본 설정의 그룹들(`groups_defaults`:
+    기본 설정의 원문과 유효값, 옆에 여는 곳). 기본 설정의 그룹은 원문 그대로 더해 고치지 않으면 원문 그대로 저장한다 (틀 인자가
+    바뀌어도 따른다). 같은 id가 있으면 `design-2`처럼 비어 있는 id와 이름 뒤 " 2"로 더하고 고친 그룹(유효값)으로 쓴다. 화면에
+    `orchestration: true`인 그룹이 있으면 오케스트레이션 항목은 흐리고 누를 수 없다. 메뉴가 떠 있으면 Esc는 메뉴만 닫는다.
+    `groups_defaults`를 읽지 못하면 메뉴에 빈 그룹만.
   - 파일이 깨졌거나 검증에 실패하면 창은 그 오류와 "파일로 열기"만 보인다.
 - CLI 틀 (`groups.rs` cli_template·expand): 세션에 `cli`(`claude` | `codex`)가 있으면 명령·처음 인자·이어서 하기 인자를 틀로
   만들고, 파일의 `args`는 두 인자 뒤에 붙는 추가 인자다. `shiftEnter`가 없으면 ESC CR. 틀은 아래 기본 설정의 인자와 같다
@@ -830,7 +835,9 @@ Tauri 2 + React(TypeScript) + Rust. Electron은 쓰지 않는다 (무거움). �
   맡기지 않음, main에 합치기 전 reviewer의 통합 리뷰, 합치기는 사용자 승인), 역할은 `LEAD_ROLE`·`ORCH_REVIEWER_ROLE`. 이미 있는
   파일에 `orchestration: true`인 그룹이 없으면 읽을 때 이 기본 그룹을 끝에 더한다 (`with_orchestration`, 파일은 고치지 않음.
   id가 `orchestration`인 일반 그룹이 있으면 `orchestration-2`처럼 비어 있는 id로 더한다). 설정 창은 파일 원문을 보이므로 더한 그룹은 거기에 없다.
-  이미 있는 `groups.json`과 저장된 탭은 바뀌지 않는다 (저장된 탭은 저장할 때의 인자와 프롬프트로 복원된다).
+  이미 있는 `groups.json`과 저장된 탭은 바뀌지 않는다 (저장된 탭은 저장할 때의 인자와 프롬프트로 복원된다). 기본 설정에 나중에
+  생긴 그룹(예: 디자인)은 설정 창의 "＋ 그룹" → "기본 설정에서"로 더한다 (읽을 때 자동으로 더하지 않는다: 일부러 지운 것과
+  구분할 수 없다).
   - 대화 ID 훅: `SessionStart`(matcher 없음, 모든 source)가 훅 입력을 `curl --data-binary @- {sessionStart}`로 보낸다. async가
     아니다 (연달아 온 두 알림의 순서가 바뀌지 않게. 로컬 요청이라 짧고, ddak이 없으면 연결 거부로 바로 끝난다).
   - 차례 훅: `UserPromptSubmit`·`Stop`·`StopFailure`가 훅 입력을 `curl --data-binary @- {turn}`로 보낸다 (표준 출력은 버린다:

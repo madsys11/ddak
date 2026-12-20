@@ -231,6 +231,7 @@ pub fn run() {
             groups::groups_dir,
             groups::groups_edit_load,
             groups::groups_templates,
+            groups::groups_defaults,
             groups::groups_save,
             groups::groups_open_file,
             watch::fs_watch,

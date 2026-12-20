@@ -4,6 +4,7 @@ import { useT } from "./prefs";
 import type { MessageKey } from "./i18n";
 import { devHooks } from "./devHooks";
 import type { Cli } from "./useGroups";
+import { ContextMenu, type MenuItem, type MenuState } from "./ContextMenu";
 
 // Rust(groups.rs)가 돌려주는 오류 코드 → 문구. "io" 등 나머지는 원문을 그대로 보인다 (App의 설정 오류 줄과 이 창이 같이 쓴다)
 export const GROUP_ERRORS: Record<string, MessageKey> = {
@@ -129,51 +130,57 @@ let nextKey = 1;
 const str = (v: unknown) => (typeof v === "string" ? v : "");
 const strs = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
 
+// 원문 그룹과 그 유효값 → 화면의 그룹 (고치지 않은 것: 저장하면 원문 그대로)
+function groupOf(g: Raw, view: GroupView): EGroup {
+  const rawSessions = Array.isArray(g.sessions) ? (g.sessions as Raw[]) : [];
+  return {
+    key: nextKey++,
+    raw: g,
+    touched: false,
+    id: str(g.id),
+    name: str(g.name),
+    opens: view.opens,
+    output: view.output ?? "",
+    description: str(g.description),
+    rulesOpen: false,
+    rules: view.rules ?? "",
+    sessions: rawSessions.map((s, j): ESession => {
+      const sv = view.sessions[j];
+      const resume = Array.isArray(s.resume) ? strs(s.resume) : [];
+      return {
+        key: nextKey++,
+        raw: s,
+        touched: false,
+        name: str(s.name),
+        kind: sv.cli ?? "custom",
+        readOnly: s.readOnly === true,
+        roleOpen: false,
+        role: sv.role ?? "",
+        extra: joinArgs(sv.extra),
+        extraOrig: sv.extra,
+        command: str(s.command),
+        args: joinArgs(strs(s.args)),
+        argsOrig: strs(s.args),
+        resumeOn: Array.isArray(s.resume),
+        resumeOnOrig: Array.isArray(s.resume),
+        resumeFromRaw: !sv.cli,
+        resume: joinArgs(resume),
+        resumeOrig: resume,
+        roCleared: false,
+      };
+    }),
+  };
+}
+
+// 원문 그룹 배열 (groups_edit_load·groups_defaults)
+function groupsOf(doc: EditDoc): Raw[] {
+  return doc.value && Array.isArray(doc.value.groups) ? (doc.value.groups as Raw[]) : [];
+}
+
 function toModel(doc: EditDoc): Model | null {
   const value = doc.value;
   if (!value || !doc.view) return null;
-  const rawGroups = Array.isArray(value.groups) ? (value.groups as Raw[]) : [];
-  const groups = rawGroups.map((g, i): EGroup => {
-    const view = doc.view![i];
-    const rawSessions = Array.isArray(g.sessions) ? (g.sessions as Raw[]) : [];
-    return {
-      key: nextKey++,
-      raw: g,
-      touched: false,
-      id: str(g.id),
-      name: str(g.name),
-      opens: view.opens,
-      output: view.output ?? "",
-      description: str(g.description),
-      rulesOpen: false,
-      rules: view.rules ?? "",
-      sessions: rawSessions.map((s, j): ESession => {
-        const sv = view.sessions[j];
-        const resume = Array.isArray(s.resume) ? strs(s.resume) : [];
-        return {
-          key: nextKey++,
-          raw: s,
-          touched: false,
-          name: str(s.name),
-          kind: sv.cli ?? "custom",
-          readOnly: s.readOnly === true,
-          roleOpen: false,
-          role: sv.role ?? "",
-          extra: joinArgs(sv.extra),
-          extraOrig: sv.extra,
-          command: str(s.command),
-          args: joinArgs(strs(s.args)),
-          argsOrig: strs(s.args),
-          resumeOn: Array.isArray(s.resume),
-          resumeOnOrig: Array.isArray(s.resume),
-          resumeFromRaw: !sv.cli,
-          resume: joinArgs(resume),
-          resumeOrig: resume,
-          roCleared: false,
-        };
-      }),
-    };
-  });
+  const groups = groupsOf(doc).map((g, i) => groupOf(g, doc.view![i]));
   const def = str(value.default);
   return { top: value, groups, defaultKey: groups.find((g) => g.id === def)?.key ?? null, hash: doc.hash };
 }
@@ -285,6 +292,9 @@ export function GroupsDialog({ onClose }: { onClose: () => void }) {
   const [invalid, setInvalid] = useState<Invalid | null>(null);
   const [changed, setChanged] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
+  // "＋ 그룹" 메뉴와 거기서 고르는 기본 설정의 그룹들 (groups_defaults, 읽지 못하면 빈 그룹만)
+  const [addMenu, setAddMenu] = useState<MenuState | null>(null);
+  const [defaults, setDefaults] = useState<EditDoc | null>(null);
   const drag = useRef<number | null>(null);
   // 저장하는 동안에는 고치지 못하게 한다 (코드 리뷰 R3: 저장 중에 고친 것이 저장되지 않은 채 창이 닫혔다). 칸은 fieldset으로 막고,
   // 끌어 옮기기처럼 칸이 아닌 편집은 여기서 막는다
@@ -314,6 +324,7 @@ export function GroupsDialog({ onClose }: { onClose: () => void }) {
   useEffect(() => {
     load();
     invoke<Templates>("groups_templates").then(setTpl);
+    invoke<EditDoc>("groups_defaults").then(setDefaults, () => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -482,6 +493,55 @@ export function GroupsDialog({ onClose }: { onClose: () => void }) {
     </div>
   );
 
+  // "＋ 그룹" 메뉴: 빈 그룹, 그리고 기본 설정의 그룹 (docs/groups-add-default-plan.md). 기본 설정의 그룹은 고치지 않으면 원문
+  // 그대로 저장한다. 같은 id가 있으면 비어 있는 id(design-2)와 이름 " 2"로 더하고 고친 그룹(유효값)으로 쓴다. 오케스트레이션은
+  // 하나만이라 (duplicateOrchestration) 이미 있으면 흐린다
+  const addEmpty = () => {
+    edit((m) => {
+      const ids = new Set(m.groups.map((g) => g.id));
+      let n = 1;
+      while (ids.has(`group-${n}`)) n++;
+      m.groups.push({ key: nextKey++, raw: null, touched: true, id: `group-${n}`, name: t("groupsEdit.newGroup"), opens: "worktree", output: "", description: "", rulesOpen: false, rules: "", sessions: [newSession("dev")] });
+    });
+    setSel(model?.groups.length ?? 0);
+  };
+  const addDefault = (raw: Raw, view: GroupView) => {
+    edit((m) => {
+      // JSON으로 복사한다: structuredClone은 Safari 15.4부터라 최소 지원 macOS 11(Safari 14)에 없다 (코드 리뷰 #812 R1)
+      const g = groupOf(JSON.parse(JSON.stringify(raw)) as Raw, view);
+      const ids = new Set(m.groups.map((x) => x.id));
+      if (ids.has(g.id)) {
+        let n = 2;
+        while (ids.has(`${g.id}-${n}`)) n++;
+        g.id = `${g.id}-${n}`;
+        g.name = `${g.name} ${n}`;
+        g.touched = true;
+      }
+      m.groups.push(g);
+    });
+    setSel(model?.groups.length ?? 0);
+  };
+  const addItems = (): MenuItem[] => {
+    const items: MenuItem[] = [{ id: "add-empty", label: t("groupsEdit.addEmpty"), action: addEmpty }];
+    const raws = defaults ? groupsOf(defaults) : [];
+    if (!defaults?.view || raws.length === 0) return items;
+    const hasOrch = !!model?.groups.some((g) => g.raw?.orchestration === true);
+    items.push("separator", { header: t("groupsEdit.fromDefaults") });
+    raws.forEach((raw, i) => {
+      const view = defaults.view![i];
+      const blocked = raw.orchestration === true && hasOrch;
+      items.push({
+        id: `add-default-${str(raw.id)}`,
+        label: str(raw.name) || str(raw.id),
+        note: view.opens === "project" ? t("groupsEdit.opensProject") : t("groupsEdit.opensWorktree"),
+        disabled: blocked,
+        title: blocked ? t("groupsEdit.orchestrationExists") : undefined,
+        action: () => addDefault(raw, view),
+      });
+    });
+    return items;
+  };
+
   return (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && close()}>
       <div
@@ -491,9 +551,11 @@ export function GroupsDialog({ onClose }: { onClose: () => void }) {
         tabIndex={-1}
         onKeyDown={(e) => {
           if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-          if (e.key === "Escape") close();
+          // 메뉴가 떠 있으면 Esc는 메뉴만 닫는다 (메뉴가 창 캡처로 닫고 전파는 멈추지 않는다, 계획 리뷰 #809)
+          if (e.key === "Escape" && !addMenu) close();
         }}
       >
+        {addMenu && <ContextMenu menu={addMenu} onClose={() => setAddMenu(null)} />}
         <div className="groups-title">
           <span className="modal-title">{t("groupsEdit.title")}</span>
           <span className="groups-file">groups.json</span>
@@ -554,14 +616,9 @@ export function GroupsDialog({ onClose }: { onClose: () => void }) {
                 <button
                   type="button"
                   data-action="add-group"
-                  onClick={() => {
-                    edit((m) => {
-                      const ids = new Set(m.groups.map((g) => g.id));
-                      let n = 1;
-                      while (ids.has(`group-${n}`)) n++;
-                      m.groups.push({ key: nextKey++, raw: null, touched: true, id: `group-${n}`, name: t("groupsEdit.newGroup"), opens: "worktree", output: "", description: "", rulesOpen: false, rules: "", sessions: [newSession("dev")] });
-                    });
-                    setSel(model.groups.length);
+                  onClick={(e) => {
+                    const r = e.currentTarget.getBoundingClientRect();
+                    setAddMenu({ x: r.left, y: r.bottom + 2, items: addItems() });
                   }}
                 >
                   {t("groupsEdit.addGroup")}

@@ -660,6 +660,13 @@ pub fn groups_edit_load(app: AppHandle) -> Result<EditDoc, CodeError> {
     Ok(edit_doc(&std::fs::read(&path).map_err(|e| code_err("io", e))?))
 }
 
+// 기본 설정의 그룹들 (원문과 유효값). 설정 창의 "＋ 그룹" 메뉴가 이미 있는 설정에 더할 때 쓴다: 기본 설정에 새로 생긴 그룹은
+// 이미 있는 groups.json에 들어가지 않아서 (docs/groups-add-default-plan.md)
+#[tauri::command]
+pub fn groups_defaults() -> EditDoc {
+    edit_doc(default_config().as_bytes())
+}
+
 // 틀 인자 (args, resume)와 cli 세션의 ⇧↩ 기본값. 화면이 cli가 없던 예전 세션을 명령 형식으로 다시 쓸 때 쓴다 (리뷰 R1)
 #[tauri::command]
 pub fn groups_templates() -> serde_json::Value {
@@ -1066,6 +1073,18 @@ mod tests {
         assert_eq!(cli_of("codex", &t_args, Some(&t_resume), false), None, "읽기 전용이 다르면 다른 틀");
         assert_eq!(cli_of("codex", &t_args, None, true), None);
         assert_eq!(cli_of("bash", &t_args, Some(&t_resume), true), None);
+    }
+
+    // 설정 창 "＋ 그룹"의 기본 설정 그룹: 원문이 기본 설정의 그룹 그대로이고 유효값이 그 수만큼 (docs/groups-add-default-plan.md)
+    #[test]
+    fn defaults_for_the_add_menu() {
+        let d = groups_defaults();
+        let want: serde_json::Value = serde_json::from_str(&default_config()).unwrap();
+        assert_eq!(d.value.as_ref(), Some(&want));
+        let n = want["groups"].as_array().unwrap().len();
+        assert!(d.error.is_none() && d.view.as_ref().map(|v| v.len()) == Some(n));
+        let ids: Vec<_> = want["groups"].as_array().unwrap().iter().map(|g| g["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["dev-review", "design", "orchestration"]);
     }
 
     // 설정 화면: 오류 자리, 예전 세션·그룹의 유효값, 저장의 해시 비교·차례·실패 뒤 원본 (docs/session-cli-plan.md 2단계)
