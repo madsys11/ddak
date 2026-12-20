@@ -1422,10 +1422,11 @@ export function Workspace({ cwd, visible, group, firstGroup, groups, shiftEnterF
   const leadName = (tab: Tab) => groups?.find((g) => g.id === tab.groupId)?.sessions[0]?.name;
   const choicesRef = useRef(choices);
   choicesRef.current = choices;
-  // lead 도구가 보는 것 (3단계): 이 프로젝트에 지금 열린 오케스트레이션과 하위로 열 수 있는 그룹 종류. 바뀔 때마다, 화면이 내려가면
+  // lead 도구가 보는 것 (3단계): 이 프로젝트에 지금 열린 오케스트레이션과 하위로 열 수 있는 그룹 종류(결과물 폴더 틀 포함,
+  // docs/orch-output-rule-plan.md). 바뀔 때마다, 화면이 내려가면
   // 없음으로 알린다 (Rust가 그 전 오케스트레이션의 답을 기다리는 요청을 취소한다)
   const headOrch = s.loaded ? (s.tabs.find((tab) => tab.orchId)?.orchId ?? null) : undefined;
-  const kindsKey = JSON.stringify(choices.filter((g) => !g.orchestration).map((g) => ({ id: g.id, name: g.name, opens: g.opens ?? "worktree", description: g.description ?? null })));
+  const kindsKey = JSON.stringify(choices.filter((g) => !g.orchestration).map((g) => ({ id: g.id, name: g.name, opens: g.opens ?? "worktree", description: g.description ?? null, output: g.output ?? null })));
   // 하위 탭도 알린다 (작업그룹 정리 4단계, lead의 group_status·close_group): 채팅 이름의 탭 키, 폴더, 새 worktree인지
   const childrenKey = JSON.stringify(headOrch ? s.tabs.filter((tab) => tab.parent === headOrch).map((tab) => ({ tab: childKey(tab), cwd: tab.cwd, worktree: !!tab.worktree, uid: tabUid(tab) })) : []);
   useEffect(() => {

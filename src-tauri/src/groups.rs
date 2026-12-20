@@ -206,14 +206,16 @@ For a plan or design document, check it against the code and the user's request:
 
 // 오케스트레이션 (docs/orchestration-plan.md, 사용자 결정 1): lead(claude)가 계획·spec·README 같은 공용 문서를 맡고 일을 나눠
 // 하위 작업그룹에 맡긴다. reviewer(codex 읽기 전용)가 그 문서와, 하위 브랜치를 main에 합치기 전의 통합 결과를 리뷰한다.
-// 코드와 그 리뷰 기록은 하위 그룹이 맡는다. 규약은 공통 규약 뒤에 오케스트레이션 몫을 더한 것 (재리뷰 횟수 {reReviews} 그대로)
+// 코드와 그 리뷰 기록은 하위 그룹이 맡는다. 규약은 공통 규약 뒤에 오케스트레이션 몫을 더한 것 (재리뷰 횟수 {reReviews} 그대로).
+// (11): 하위 그룹의 파일은 그 그룹이 여는 폴더 안에 (docs/orch-output-rule-plan.md: 밖의 폴더는 codex가 쓸 때마다 사용자 승인을 받는다)
 fn orch_rules() -> String {
     format!("{RULES}\n{ORCH_RULES_TAIL}")
 }
 const ORCH_RULES_TAIL: &str = "Orchestration rules.\n\
 (8) The lead owns the shared documents in the project folder: plans, the spec, the README. Code changes and their review records belong to the work groups opened under this orchestration. Their chat names start with orch. (for example orch.dev-1/dev); see list_members.\n\
 (9) Hand each task to one work group by mentioning its members by their full chat names, with the goal, the scope and what is already decided. Do not give two work groups the same files at the same time.\n\
-(10) Before a work group's branch is merged into main, the orchestration reviewer reviews the combined result against the plan. Merging still needs the user's approval.";
+(10) Before a work group's branch is merged into main, the orchestration reviewer reviews the combined result against the plan. Merging still needs the user's approval.\n\
+(11) Keep each work group's files inside the folder it opens in (the project folder or its new worktree); never point a work group to a place outside it. Its sessions cannot write outside their folder without asking the user each time. A work group with an output folder (list_groups shows it) keeps its results there, unless the project already has its own place for them inside that folder. Reference files may stay anywhere, since reading is allowed.";
 
 const LEAD_ROLE: &str = "You are the lead of this orchestration. You plan the work with the user, keep the shared documents up to date, split the work into tasks and hand each task to a work group under this orchestration through the chat. \
 The work groups change the code; you do not, unless the user asks you to. A read-only reviewer works in the same folder: request a review of every plan or document change, and an integration review before a work group's branch is merged. \
@@ -771,6 +773,8 @@ mod tests {
         assert!(orch.orchestration && orch.opens.as_deref() == Some("project") && orch.output.is_none());
         let rules = orch.rules.as_deref().unwrap();
         assert!(rules.starts_with(RULES) && rules.contains("{reReviews}") && rules.contains("orch.dev-1/dev"));
+        // (11) 하위 그룹의 파일은 여는 폴더 안에 (docs/orch-output-rule-plan.md)
+        assert!(rules.contains("(11) Keep each work group's files inside the folder it opens in") && rules.contains("list_groups shows it"));
         assert_eq!((orch.sessions[0].role.as_deref(), orch.sessions[1].role.as_deref()), (Some(LEAD_ROLE), Some(ORCH_REVIEWER_ROLE)));
         assert_eq!(g.groups[0].sessions[0].shift_enter.as_deref(), Some("\x1b\r"));
         // 규약·역할은 필드에, 인자에는 자리표시자 ({prompt}, codex는 {prompt:toml}). 처음과 복원 인자가 같은 자리표시자를 쓴다

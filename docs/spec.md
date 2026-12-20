@@ -547,7 +547,8 @@ Tauri 2 + React(TypeScript) + Rust. Electron은 쓰지 않는다 (무거움). �
     `chat.lead`에 orchId. 다른 참여자가 이름을 알고 불러도 거절). lead 창은 머리 탭을 열 때 그 그룹의 첫 세션으로 만든 창이다
     (세션에 `lead` 표시. 표시가 없는 예전 머리 탭은 첫 세션 이름인 창 중 가장 먼저 만든 것, `leadPane`).
     - 프론트가 프로젝트마다 지금 열린 오케스트레이션과 하위로 열 수 있는 그룹 종류를 알린다 (`orch_state`, 화면이 내려가면 없음).
-      `list_groups`는 종류(id·이름·여는 곳·맡는 일), 열린 하위 탭과 상태(사용자를 기다림·작업 중·쉼), 한도(쓴 수 / 최대).
+      `list_groups`는 종류(id·이름·여는 곳·결과물 폴더 틀·맡는 일), 열린 하위 탭과 상태(사용자를 기다림·작업 중·쉼), 한도(쓴 수 / 최대).
+      결과물 폴더는 그룹 설정의 `output`이 있을 때만 `results go to design/<work group name>`처럼 `{name}`을 풀어 보인다.
     - `open_group(kind, task)`는 요청을 만들어 채팅에 `@user`로 올린다 (`request` 기록: id·lead·종류·맡길 일). id는 무작위
       문자열이라 앱을 다시 켜도 옛 기록의 id와 겹치지 않는다. 채팅 패널에
       [열기] [거절] (답을 기다리는 요청 `chat_requests`에만 누를 수 있다). 폰은 같은 카드에서
@@ -831,8 +832,10 @@ Tauri 2 + React(TypeScript) + Rust. Electron은 쓰지 않는다 (무거움). �
   아니다. 그 밖의 인자와 복원은 reviewer와 같다). 규약·역할은 `DESIGN_RULES`, `DIRECTOR_ROLE`, `ARTIST_ROLE` (아래 "디자인
   그룹 규약"). `claude_upgrade`가 첫 그룹의 첫 세션을 dev로 뽑으므로 `dev-review` 뒤에 둔다.
   `orchestration` = lead(claude, dev와 같은 인자) + reviewer(codex 읽기 전용). 규약은 공통 규약 뒤에 오케스트레이션 몫
-  (8~10: lead가 공용 문서, 하위 그룹이 코드와 그 리뷰 기록, 일은 하위 그룹 이름 전체로 멘션해 맡김, 같은 파일을 두 그룹에 동시에
-  맡기지 않음, main에 합치기 전 reviewer의 통합 리뷰, 합치기는 사용자 승인), 역할은 `LEAD_ROLE`·`ORCH_REVIEWER_ROLE`. 이미 있는
+  (8~11: lead가 공용 문서, 하위 그룹이 코드와 그 리뷰 기록, 일은 하위 그룹 이름 전체로 멘션해 맡김, 같은 파일을 두 그룹에 동시에
+  맡기지 않음, main에 합치기 전 reviewer의 통합 리뷰, 합치기는 사용자 승인, 하위 그룹의 파일은 그 그룹이 여는 폴더 안에 두고
+  밖을 가리키지 않음(세션은 밖에 쓸 때마다 사용자 승인을 받는다), 결과물 폴더가 있으면 거기에 두되 그 폴더 안의 프로젝트 자체
+  규칙이 먼저, 참고 파일은 어디든), 역할은 `LEAD_ROLE`·`ORCH_REVIEWER_ROLE`. 이미 있는
   파일에 `orchestration: true`인 그룹이 없으면 읽을 때 이 기본 그룹을 끝에 더한다 (`with_orchestration`, 파일은 고치지 않음.
   id가 `orchestration`인 일반 그룹이 있으면 `orchestration-2`처럼 비어 있는 id로 더한다). 설정 창은 파일 원문을 보이므로 더한 그룹은 거기에 없다.
   이미 있는 `groups.json`과 저장된 탭은 바뀌지 않는다 (저장된 탭은 저장할 때의 인자와 프롬프트로 복원된다). 기본 설정에 나중에

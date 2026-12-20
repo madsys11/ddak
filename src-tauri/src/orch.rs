@@ -47,6 +47,24 @@ pub struct Kind {
     // 맡는 일 (그룹 설정의 description)
     #[serde(default)]
     pub description: Option<String>,
+    // 결과물 폴더 틀 (그룹 설정의 output, 예 design/{name}). lead가 하위 그룹의 결과물을 둘 곳 (docs/orch-output-rule-plan.md)
+    #[serde(default)]
+    pub output: Option<String>,
+}
+
+// list_groups의 종류 한 줄: id (이름): 여는 곳[; 결과물 폴더]. 맡는 일.
+// 결과물 폴더는 세션 프롬프트({output}, useGroups.ts outputOf)와 같은 원문을 보인다. 공백만이면 없는 것으로 보고, 앞뒤에 공백이
+// 있으면 그것도 경로이므로 따옴표로 감싸 드러낸다 (코드 리뷰 #822 R1)
+fn kind_line(k: &Kind) -> String {
+    let place = if k.opens == "project" { "opens in the project folder" } else { "opens in a new git worktree" };
+    let output = match k.output.as_deref() {
+        Some(o) if !o.trim().is_empty() => {
+            let shown = o.replace("{name}", "<work group name>");
+            format!("; results go to {}", if o.trim() == o { shown } else { format!("\"{shown}\"") })
+        }
+        _ => String::new(),
+    };
+    format!("- {} ({}): {place}{output}.{}", k.id, k.name, k.description.as_deref().map(|d| format!(" {d}")).unwrap_or_default())
 }
 
 // 하위 탭 (프론트가 알린다, group_status·close_group). tab: 채팅 이름의 탭 키 (list_groups의 하위 이름), worktree: 새 worktree로 연 것
@@ -576,8 +594,7 @@ fn lead_tool(app: &tauri::AppHandle, project: &Path, me: &str, orch: &str, tool:
         "list_groups" => {
             let mut lines = vec!["Kinds you can open (open_group kind):".to_string()];
             for k in &kinds {
-                let place = if k.opens == "project" { "opens in the project folder" } else { "opens in a new git worktree" };
-                lines.push(format!("- {} ({}): {place}.{}", k.id, k.name, k.description.as_deref().map(|d| format!(" {d}")).unwrap_or_default()));
+                lines.push(kind_line(k));
             }
             let children = orchs.children(project, &now);
             // 하위 그룹의 상태: 그 그룹 세션 중 하나라도 사용자를 기다리면 waiting, 작업 중이면 working, 아니면 idle
@@ -792,7 +809,22 @@ mod tests {
     }
 
     fn kinds() -> Vec<Kind> {
-        vec![Kind { id: "dev".into(), name: "Dev".into(), opens: "worktree".into(), description: None }]
+        vec![Kind { id: "dev".into(), name: "Dev".into(), opens: "worktree".into(), description: None, output: None }]
+    }
+
+    // list_groups 종류 줄: 결과물 폴더가 있으면 그 틀을 보이고, output이 없는 옛 모양도 읽는다 (docs/orch-output-rule-plan.md)
+    #[test]
+    fn kind_lines_show_the_output_folder() {
+        let old: Kind = serde_json::from_str(r#"{"id":"dev-review","name":"Dev + Review","opens":"worktree"}"#).unwrap();
+        assert_eq!(old.output, None);
+        assert_eq!(kind_line(&old), "- dev-review (Dev + Review): opens in a new git worktree.");
+        let design: Kind = serde_json::from_str(r#"{"id":"design","name":"Design","opens":"project","description":"Drafts.","output":"design/{name}"}"#).unwrap();
+        assert_eq!(kind_line(&design), "- design (Design): opens in the project folder; results go to design/<work group name>. Drafts.");
+        let blank = Kind { output: Some("  ".into()), ..design.clone() };
+        assert_eq!(kind_line(&blank), "- design (Design): opens in the project folder. Drafts.");
+        // 앞뒤 공백도 실제 경로의 일부다 (프롬프트의 {output}과 같은 원문): 따옴표로 드러낸다 (코드 리뷰 #822 R1)
+        let spaced = Kind { output: Some(" drafts/{name} ".into()), ..design.clone() };
+        assert_eq!(kind_line(&spaced), "- design (Design): opens in the project folder; results go to \" drafts/<work group name> \". Drafts.");
     }
 
     // 3단계: lead 요청 → 답 → 자리 → 결과 (docs/orchestration-plan.md 3단계)

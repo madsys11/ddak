@@ -6466,7 +6466,7 @@ async function testOrchestration(root: string, first: Terminal) {
   const cat = (name: string) => `{"name":"${name}","command":"cat"}`;
   const content = TEST_GROUPS.replace(
     /]}$/,
-    `,{"id":"pg","name":"PG","opens":"project","sessions":[${cat("s")}]},{"id":"once","name":"ONCE","opens":"project","rules":"x","sessions":[${cat("o")}]},{"id":"wt","name":"WT","sessions":[${cat("w")}]},{"id":"orchestration","name":"Orch","opens":"project","orchestration":true,"sessions":[${cat("lead")},${cat("reviewer")}]}]}`,
+    `,{"id":"pg","name":"PG","opens":"project","sessions":[${cat("s")}]},{"id":"once","name":"ONCE","opens":"project","rules":"x","sessions":[${cat("o")}]},{"id":"wt","name":"WT","output":"out/{name}","sessions":[${cat("w")}]},{"id":"orchestration","name":"Orch","opens":"project","orchestration":true,"sessions":[${cat("lead")},${cat("reviewer")}]}]}`,
   );
   const ws = () => document.querySelector<HTMLElement>(`.project-workspace[data-project="${CSS.escape(root)}"]`)!;
   const menuItem = (id: string) => document.querySelector<HTMLElement>(`.context-menu [data-menu="${id}"]`);
@@ -6756,6 +6756,12 @@ async function testOrchestration(root: string, first: Terminal) {
       "오케스트레이션 3단계: lead에게만 lead 도구(다른 참여자는 거절), list_groups는 종류·하위·한도",
       !!leadList[2] && !leadList[1] && leadList[0].includes("- pg (PG): opens in the project folder") && !leadList[0].includes("- orchestration") && leadList[0].includes("Limit: 0 of 4") && refused[1] && refused[0].startsWith("Only the lead") && refused[2] === null,
       `${leadList.join(" | ")} / ${refused.join(" | ")}`,
+    );
+    // 결과물 폴더 틀이 그룹 설정 → 화면(kindsKey) → orch_state → list_groups까지 온다 (docs/orch-output-rule-plan.md)
+    check(
+      "오케스트레이션: list_groups가 결과물 폴더가 있는 종류에 그 틀을 보임 (없는 종류는 안 보임)",
+      leadList[0].includes("- wt (WT): opens in a new git worktree; results go to out/<work group name>.") && /- pg \(PG\): opens in the project folder\.(\n|$)/.test(leadList[0]),
+      leadList[0],
     );
     const chatPanel = () => ws().querySelector<HTMLElement>(".chat-panel");
     if (!chatPanel() || chatPanel()!.style.display === "none") ws().querySelector<HTMLElement>("[data-action=chat]")?.click();
