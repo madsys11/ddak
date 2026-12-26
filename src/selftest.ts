@@ -9459,11 +9459,12 @@ async function testCorrupt(root: string) {
     !!g.groups[0].rules && !!dev.role && !!reviewer.role && dev.args.includes("{prompt}") && reviewer.args.includes("developer_instructions={prompt:toml}"),
     JSON.stringify([g.groups[0].rules?.slice(0, 20), dev.role?.slice(0, 20), dev.args.slice(-1), reviewer.args.slice(-1)]),
   );
-  const [director, artist] = g.groups[1].sessions;
+  // 디자인 그룹은 claude artist 하나 (docs/design-artist-only-plan.md: lead → director → artist 3단계를 줄인다)
+  const design = g.groups[1].sessions;
   check(
-    "작업그룹: 디자인 그룹은 claude director + 쓰기 가능 codex artist",
-    director.command === "claude" && artist.command === "codex" && !director.readOnly && !artist.readOnly && artist.args.includes("workspace-write") && !!g.groups[1].rules,
-    JSON.stringify(g.groups[1].sessions.map((x) => [x.name, x.command, x.readOnly])),
+    "작업그룹: 디자인 그룹은 claude artist 하나",
+    design.length === 1 && design[0].name === "artist" && design[0].command === "claude" && !design[0].readOnly && design[0].args.includes("{prompt}") && !!design[0].role && !!g.groups[1].rules,
+    JSON.stringify(design.map((x) => [x.name, x.command, x.readOnly])),
   );
   // 협업 제한 창: 기본 설정에는 "고친 규약" 안내가 없다 (디자인 규약은 groups.rs DESIGN_RULES의 첫 줄로 뺀다)
   check("작업그룹: 기본 설정은 협업 제한의 고친 규약 안내 대상이 없음", fixedRuleGroups(g.groups).length === 0, fixedRuleGroups(g.groups).join(","));

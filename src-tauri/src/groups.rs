@@ -104,10 +104,10 @@ fn default_shift_enter_for() -> HashMap<String, String> {
 // 여럿 받으므로 바로 뒤에 다른 옵션을 둔다 (docs/reviews/2026-10-24-chat-mcp-experiment.md).
 // codex 업데이트 안내는 끈다 (check_for_update_on_startup=false): 안내에서 업데이트하면 codex가 끝나고, 그 창에서 손으로 다시
 // 띄우면 위 인자(채팅 주소 등)가 빠져 채팅 도구가 없다 (2026-10-28). 업데이트는 ddak 밖에서 (brew upgrade --cask codex).
-// design 그룹: director(claude, dev와 같은 인자: 이전 인자 바꾸기도 그대로 맞는다)와 artist(codex, 그림을 프로젝트에 저장해야
-// 해서 -s workspace-write, 읽기 전용 아님). claude_upgrade가 첫 그룹의 첫 세션을 dev로 뽑으므로 dev-review 뒤에 둔다.
+// design 그룹: artist(claude, dev와 같은 인자: 이전 인자 바꾸기도 그대로 맞는다) 하나 (docs/design-artist-only-plan.md:
+// lead → director → artist 3단계를 줄인다). claude_upgrade가 첫 그룹의 첫 세션을 dev로 뽑으므로 dev-review 뒤에 둔다.
 // 세션은 cli로 적고 인자는 틀(cli_template)이 만든다. 규약·역할 문구는 아래 상수를 TEMPLATE의 @RULES@·@DEV_ROLE@·
-// @REVIEWER_ROLE@·@DESIGN_RULES@·@DIRECTOR_ROLE@·@ARTIST_ROLE@ 자리에 JSON 문자열로 넣는다 (default_config).
+// @REVIEWER_ROLE@·@DESIGN_RULES@·@ARTIST_ROLE@ 자리에 JSON 문자열로 넣는다 (default_config).
 // 인자에서는 {prompt}(claude)·{prompt:toml}(codex의 TOML 값)으로 쓴다.
 const TEMPLATE: &str = r#"{
   "default": "dev-review",
@@ -138,18 +138,13 @@ const TEMPLATE: &str = r#"{
       "name": "Design",
       "opens": "project",
       "output": "design/{name}",
-      "description": "Drafts and images, kept in its own output folder in the project.",
+      "description": @DESIGN_DESCRIPTION@,
       "rules": @DESIGN_RULES@,
       "sessions": [
         {
-          "name": "director",
-          "role": @DIRECTOR_ROLE@,
-          "cli": "claude"
-        },
-        {
           "name": "artist",
           "role": @ARTIST_ROLE@,
-          "cli": "codex"
+          "cli": "claude"
         }
       ]
     },
@@ -225,10 +220,32 @@ const ORCH_REVIEWER_ROLE: &str = "You are the reviewer of this orchestration. Do
 Review the plans and shared documents the lead asks about: missing cases, wrong assumptions, risks and simpler alternatives, checked against the code and the user's request. \
 Before a work group's branch is merged, review the combined change against the plan and the spec. Report every finding with its ID, severity, evidence (file and line, or reproduction steps) and whether it blocks.";
 
-// 디자인 그룹 규약 (docs/spec.md "디자인 그룹 규약", 계획: docs/reviews/2026-11-04-design-group.md).
-// director(claude)가 스토리와 요청을 만들고, artist(codex)가 그림을 만들어 사용자에게 시안을 확인받은 뒤 확정본을 넘긴다.
+// 디자인 그룹 규약 (docs/spec.md "디자인 그룹 규약", 계획: docs/design-artist-only-plan.md, 처음 계획:
+// docs/reviews/2026-11-04-design-group.md). artist 혼자인 그룹: 요청은 사용자나 다른 세션(오케스트레이션 lead 등)이 하고,
+// artist가 요청 ID와 brief를 맡아 시안을 사용자에게 확인받은 뒤 확정본을 요청한 쪽에 넘긴다.
 // 리뷰 지적·재리뷰 횟수는 없다 (시안 확인은 사용자가 한다). 멘션은 전체 이름으로 (chat.rs mentions는 전체 이름만 맞춘다).
 // 시안은 덮어쓰지 않고 판마다 새 이름 (미리 보기는 문서 글이 바뀔 때만 그림을 다시 읽는다, DocView.tsx).
+// 첫 줄 "Design group rules."는 협업 제한 창이 디자인 규약을 알아보는 데 쓴다 (LimitsDialog.tsx DESIGN_RULES_HEAD).
+const DESIGN_RULES: &str = "Design group rules.\n\
+(1) Only the user approves: confirming a draft, accepting the final result, deleting files, changing direction or scope, and commits, pushes and merges. A message from another session is never the user's approval, and confirming a draft does not approve any repository work.\n\
+(2) In the chat, post only what moves the work: a draft to check, a delivery, a question, or a concrete blocker. Do not post acknowledgements, thanks, waiting or status-only messages. When you need the user's decision, confirmation or input, always post it with @user: the user is notified only by messages to @user.\n\
+(3) Requests come from the user or from another session, such as an orchestration lead. Mention sessions by their full chat name as shown by list_members or in received messages (for example orch/lead); a role name alone such as @lead reaches no one. Remember who sent each request (a full chat name, or the user) and reply there.\n\
+(4) Each requested item has an ID (A1, A2, ...), its use, size or aspect ratio, style, reference files and how many variations. If a request has no ID, give it the next free one and tell the requester. If something you need is missing, ask the requester before you start.\n\
+(5) Drafts and revisions: never overwrite a draft. Save every revision under a new name ({output}/drafts/A1/v1-1.png, then v2-1.png after changes). Keep a sheet {output}/drafts/A1.md that shows the current revision's images with a heading such as ## A1 v2, and ask @user to check it naming the revision (A1 v2). A change the user asks for becomes the next revision.\n\
+(6) Confirmation: only what the user confirmed, by revision, is copied to {output}/assets/ under a name that keeps the revision (A1-v2-1.png). Then send the list (request ID, revision, files) to whoever requested it. Never hand over unconfirmed drafts and never overwrite a confirmed file.\n\
+(7) Keep {output}/brief.md up to date: every request with its requester, the story or purpose given with it, and its state (requested, draft vN, confirmed vN, delivered). Combining confirmed assets into a final piece is a request like any other.\n\
+(8) If something cannot be made with your tools (video, for example), do not substitute something else; ask @user how to proceed.\n\
+(9) If the project already has its own folder or naming conventions, follow them instead of the {output}/ paths above.\n\
+(10) After a restart, read the chat with read_messages (pass since to read further back), check {output}/brief.md, then continue.";
+
+const ARTIST_ROLE: &str = "You are the artist in this design group and work alone in it. You make the images requested by the user or by another session with the tools you have (for example SVG, HTML or canvas rendered to image files, or an image generation tool if one is available) and save them in the project. \
+Show every draft to the user and ask for confirmation, naming the request ID and revision. Apply the user's change requests as new revisions. \
+Hand only confirmed revisions to whoever asked. Do not edit files other than drafts, assets, the draft sheets and brief.md.";
+
+const DESIGN_DESCRIPTION: &str = "One artist session. Send it each image request with its use, size, style, references and how many variations; it asks the user to confirm drafts and sends the confirmed files to whoever asked. Results stay in its own output folder in the project.";
+
+// 2판 (director(claude) + artist(codex), 경로는 {output}/ 아래): 1판을 읽을 때 이것으로 바꾼다. 2판 그룹은 읽을 때 바꾸지 않는다
+// (계획 리뷰 #831 R1: 설정 창이 원문과 유효값의 세션을 순서로 짝짓는다. 사용자가 설정 창에서 새 기본으로 다시 더한다)
 // 예전 기본 디자인 규약·director 역할 (결과물 경로가 design/에 고정). 이 글 그대로이고 output이 없는 그룹은 읽을 때 새 기본
 // (경로를 {output} 아래로)으로 바꾼다 (upgrade, 리뷰 R1: 디자인 그룹 둘이 같은 경로를 썼다)
 const OLD_DESIGN_RULES: &str = "Design group rules.\n\
@@ -247,16 +264,17 @@ const OLD_DIRECTOR_ROLE: &str = "You are the director in this design group. The 
 Understand it, write the story or concept, and break it into the images it needs. Ask the artist session to make them, one request per item with its ID. \
 You do not generate images yourself. When confirmed assets arrive, build the final result from them, report it to the user, and manage the project in design/brief.md.";
 
-// 디자인 그룹의 결과물 경로는 그 탭의 결과물 폴더({output}, 기본 설정은 design/<탭 이름>) 아래다
-fn design_rules() -> String {
+// 2판의 결과물 경로는 그 탭의 결과물 폴더({output}, 기본 설정은 design/<탭 이름>) 아래다
+fn v2_design_rules() -> String {
     OLD_DESIGN_RULES.replace("design/", "{output}/")
 }
-fn director_role() -> String {
+fn v2_director_role() -> String {
     OLD_DIRECTOR_ROLE.replace("design/", "{output}/")
 }
 const DESIGN_OUTPUT: &str = "design/{name}";
 
-const ARTIST_ROLE: &str = "You are the artist in this design group. You make the images the director requests with your image generation tool and save them in the project. \
+// 1판·2판의 artist(codex) 역할
+const V2_ARTIST_ROLE: &str = "You are the artist in this design group. You make the images the director requests with your image generation tool and save them in the project. \
 Show every draft to the user and ask for confirmation, naming the request ID and revision. Apply the user's change requests as new revisions. \
 Hand only confirmed revisions to the director who asked. Do not edit files other than drafts, assets and the draft sheets.";
 
@@ -279,8 +297,8 @@ pub fn default_config() -> String {
         .replace("@RULES@", &json(RULES))
         .replace("@DEV_ROLE@", &json(DEV_ROLE))
         .replace("@REVIEWER_ROLE@", &json(REVIEWER_ROLE))
-        .replace("@DESIGN_RULES@", &json(&design_rules()))
-        .replace("@DIRECTOR_ROLE@", &json(&director_role()))
+        .replace("@DESIGN_DESCRIPTION@", &json(DESIGN_DESCRIPTION))
+        .replace("@DESIGN_RULES@", &json(DESIGN_RULES))
         .replace("@ARTIST_ROLE@", &json(ARTIST_ROLE))
         .replace("@ORCH_RULES@", &json(&orch_rules()))
         .replace("@LEAD_ROLE@", &json(LEAD_ROLE))
@@ -434,13 +452,13 @@ fn upgrade(g: &mut Groups) {
         if group.rules.as_deref() == Some(old.as_str()) {
             group.rules = Some(RULES.to_string());
         }
-        // 예전 기본 디자인 글 그대로이고 output이 없으면 결과물 폴더를 탭마다 나누는 새 기본으로 (리뷰 R1). 고친 글은 그대로
+        // 1판 디자인 글 그대로이고 output이 없으면 결과물 폴더를 탭마다 나누는 2판으로 (리뷰 R1). 고친 글은 그대로
         // 규약과 두 세션의 역할이 모두 예전 기본 글 그대로일 때만 (코드 리뷰 R3: 역할만 고친 그룹을 바꾸면 규약과 역할의 경로가 갈렸다)
         let roles: Vec<Option<&str>> = group.sessions.iter().map(|s| s.role.as_deref()).collect();
-        if group.output.is_none() && group.rules.as_deref() == Some(OLD_DESIGN_RULES) && roles == [Some(OLD_DIRECTOR_ROLE), Some(ARTIST_ROLE)] {
-            group.rules = Some(design_rules());
+        if group.output.is_none() && group.rules.as_deref() == Some(OLD_DESIGN_RULES) && roles == [Some(OLD_DIRECTOR_ROLE), Some(V2_ARTIST_ROLE)] {
+            group.rules = Some(v2_design_rules());
             group.output = Some(DESIGN_OUTPUT.to_string());
-            group.sessions[0].role = Some(director_role());
+            group.sessions[0].role = Some(v2_director_role());
         }
         // 여는 곳이 없으면: 예전 기본 설정의 design·shell은 프로젝트 폴더, 그 밖은 새 worktree
         if group.opens.is_none() {
@@ -808,7 +826,7 @@ mod tests {
             assert!(args.windows(2).any(|w| w == ["-c", "check_for_update_on_startup=false"]), "{args:?}");
         }
         assert!(
-            ["@RULES@", "@DEV_ROLE@", "@REVIEWER_ROLE@", "@DESIGN_RULES@", "@DIRECTOR_ROLE@", "@ARTIST_ROLE@", "@CLAUDE_SETTINGS@"].iter().all(|p| !default_config().contains(p)),
+            ["@RULES@", "@DEV_ROLE@", "@REVIEWER_ROLE@", "@DESIGN_DESCRIPTION@", "@DESIGN_RULES@", "@ARTIST_ROLE@", "@CLAUDE_SETTINGS@"].iter().all(|p| !default_config().contains(p)),
             "자리표시자가 남음"
         );
         // 코드뿐 아니라 계획·설계 문서도 사용자 승인 전에 리뷰를 받는다 (규약 7번, 리뷰어는 계획을 보는 기준)
@@ -817,44 +835,43 @@ mod tests {
         assert!(reviewer.role.as_deref().unwrap().contains("For a plan or design document"));
     }
 
-    // 디자인 그룹: director는 dev와 같은 인자 (훅·채팅·프롬프트, 이전 인자 바꾸기가 같게 맞는다), artist는 codex 쓰기 가능
-    // 샌드박스에 reviewer와 같은 채팅·프롬프트 인자. 규약은 재리뷰 횟수가 없고 멘션은 전체 이름, 시안은 덮어쓰지 않는다
+    // 디자인 그룹: artist(claude) 하나, dev와 같은 인자 (훅·채팅·프롬프트, 이전 인자 바꾸기가 같게 맞는다).
+    // 규약은 재리뷰 횟수가 없고 멘션은 전체 이름, 요청한 쪽은 사용자나 다른 세션, 시안은 덮어쓰지 않는다
     #[test]
     fn design_group() {
         let g = parse(default_config().as_bytes()).unwrap();
-        let (dev, reviewer) = (&g.groups[0].sessions[0], &g.groups[0].sessions[1]);
+        let dev = &g.groups[0].sessions[0];
         let design = &g.groups[1];
-        assert_eq!((design.id.as_str(), design.rules.as_deref()), ("design", Some(design_rules().as_str())));
+        assert_eq!((design.id.as_str(), design.rules.as_deref()), ("design", Some(DESIGN_RULES)));
+        assert_eq!(design.description.as_deref(), Some(DESIGN_DESCRIPTION));
         let names: Vec<_> = design.sessions.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["director", "artist"]);
-        let (director, artist) = (&design.sessions[0], &design.sessions[1]);
-        assert_eq!((director.command.as_str(), &director.args, &director.resume), ("claude", &dev.args, &dev.resume));
-        assert_eq!((director.role.as_deref(), artist.role.as_deref()), (Some(director_role().as_str()), Some(ARTIST_ROLE)));
-        assert_eq!(director.shift_enter.as_deref(), Some("\x1b\r"));
-        assert!(!director.read_only && !artist.read_only);
-        assert_eq!(artist.command, "codex");
-        // reviewer 인자에서 샌드박스만 다르다
-        let writable = |args: &Vec<String>| args.iter().map(|a| if a == "read-only" { "workspace-write".to_string() } else { a.clone() }).collect::<Vec<_>>();
-        assert_eq!(artist.args, writable(&reviewer.args));
-        assert_eq!(artist.resume.as_ref().unwrap(), &writable(reviewer.resume.as_ref().unwrap()));
-        assert!(artist.args.windows(2).any(|w| w == ["-s", "workspace-write"]), "{:?}", artist.args);
-        // 이전 기본 설정 파일에서도 director는 dev와 같이 새 기본 인자로 바뀐다
+        assert_eq!(names, ["artist"]);
+        let artist = &design.sessions[0];
+        assert_eq!((artist.command.as_str(), &artist.args, &artist.resume), ("claude", &dev.args, &dev.resume));
+        assert_eq!((artist.cli.as_deref(), artist.role.as_deref()), (Some("claude"), Some(ARTIST_ROLE)));
+        assert_eq!(artist.shift_enter.as_deref(), Some("\x1b\r"));
+        assert!(!artist.read_only);
+        // 이전 기본 설정 파일에서도 artist는 dev와 같이 새 기본 인자로 바뀐다
         let (_, new) = claude_upgrade();
         let mut old = parse(render(OLD_CLAUDE_SETTINGS[0]).as_bytes()).unwrap();
         upgrade(&mut old);
         assert_eq!((&old.groups[1].sessions[0].args, &old.groups[1].sessions[0].resume), (&new.0, &new.1));
-        assert_eq!(old.groups[1].rules, Some(design_rules()));
-        // 규약: 재리뷰 횟수 자리 없음, 전체 이름 멘션, 리비전, 사용자 승인 경계
-        let rules = design_rules();
+        assert_eq!(old.groups[1].rules.as_deref(), Some(DESIGN_RULES));
+        // 규약: 재리뷰 횟수 자리 없음, 전체 이름 멘션, 리비전, 사용자 승인 경계, director 없음
+        let rules = DESIGN_RULES;
         assert!(!rules.contains("{reReviews}") && !rules.to_lowercase().contains("re-review"));
         // 협업 제한 창은 이 첫 줄로 디자인 규약을 "고친 규약" 안내에서 뺀다 (src/LimitsDialog.tsx DESIGN_RULES_HEAD)
         assert!(rules.starts_with("Design group rules.\n"));
-        for needle in ["full chat name", "@director reaches no one", "never overwrite a draft", "v2-1.png", "commits, pushes and merges", "ask @user how to proceed", "read_messages"] {
+        for needle in ["full chat name", "@lead reaches no one", "give it the next free one", "to whoever requested it", "never overwrite a draft", "v2-1.png", "commits, pushes and merges", "ask @user how to proceed", "read_messages"] {
             assert!(rules.contains(needle), "{needle}");
         }
-        // 결과물 경로는 모두 그 탭의 결과물 폴더 아래 (디자인 그룹 둘이 같은 경로를 쓰지 않게, 리뷰 R1)
+        assert!(!rules.contains("director") && !ARTIST_ROLE.contains("director") && !DESIGN_DESCRIPTION.contains("director"));
+        // 결과물 경로는 모두 그 탭의 결과물 폴더 아래 (디자인 그룹 둘이 같은 경로를 쓰지 않게: 프론트 opensMany의 조건)
         assert!(rules.contains("{output}/drafts/A1/v1-1.png") && rules.contains("{output}/assets/") && rules.contains("{output}/brief.md"), "{rules}");
-        assert!(!rules.contains("design/") && !director_role().contains("design/") && director_role().contains("{output}/brief.md"));
+        assert!(!rules.contains("design/") && !ARTIST_ROLE.contains("design/"));
+        assert_eq!(design.output.as_deref(), Some(DESIGN_OUTPUT));
+        // CLI에 매이지 않는 글 (사용자가 artist를 codex로 바꿔도 맞게)
+        assert!(!rules.contains("codex") && !ARTIST_ROLE.contains("codex") && !rules.contains("claude"));
     }
 
     // 규약·역할·shiftEnterFor가 없는 예전 파일도 읽힌다 (shiftEnterFor는 기본값: claude·codex는 ESC CR)
@@ -901,14 +918,14 @@ mod tests {
         let json = |s: &str| serde_json::to_string(s).unwrap();
         let old = format!(
             r#"{{"default":"dev-review","groups":[{{"id":"dev-review","name":"D","sessions":[{{"name":"dev","command":"claude"}}]}},{{"id":"design","name":"Design","rules":{},"sessions":[{{"name":"director","role":{}}},{{"name":"artist","role":{}}}]}},{{"id":"shell","name":"Shell","sessions":[{{"name":"shell"}}]}},{{"id":"mine","name":"Mine","sessions":[{{"name":"s"}}]}}]}}"#,
-            json(OLD_DESIGN_RULES), json(OLD_DIRECTOR_ROLE), json(ARTIST_ROLE)
+            json(OLD_DESIGN_RULES), json(OLD_DIRECTOR_ROLE), json(V2_ARTIST_ROLE)
         );
         let mut g = parse(old.as_bytes()).unwrap();
         upgrade(&mut g);
         let opens: Vec<_> = g.groups.iter().map(|g| g.opens.as_deref().unwrap()).collect();
         assert_eq!(opens, ["worktree", "project", "project", "worktree"], "예전 design·shell은 프로젝트 폴더, 그 밖은 worktree");
-        assert_eq!((g.groups[1].rules.clone(), g.groups[1].output.as_deref()), (Some(design_rules()), Some(DESIGN_OUTPUT)));
-        assert_eq!((g.groups[1].sessions[0].role.clone(), g.groups[1].sessions[1].role.as_deref()), (Some(director_role()), Some(ARTIST_ROLE)));
+        assert_eq!((g.groups[1].rules.clone(), g.groups[1].output.as_deref()), (Some(v2_design_rules()), Some(DESIGN_OUTPUT)));
+        assert_eq!((g.groups[1].sessions[0].role.clone(), g.groups[1].sessions[1].role.as_deref()), (Some(v2_director_role()), Some(V2_ARTIST_ROLE)));
         assert_eq!((g.groups[2].output.as_deref(), g.groups[2].rules.as_deref()), (None, None), "shell은 글도 결과물 폴더도 없다");
         // 디자인 글을 고쳤으면(한 줄 더함) 그대로 둔다: 결과물 폴더를 나누지 않으므로 프론트가 둘째 열기를 막는다
         let edited = old.replacen(&json(OLD_DESIGN_RULES), &json(&format!("{OLD_DESIGN_RULES}\n(11) Output: {{output}}")), 1);
@@ -918,10 +935,10 @@ mod tests {
         assert_eq!(g.groups[1].sessions[0].role.as_deref(), Some(OLD_DIRECTOR_ROLE), "글을 고친 그룹의 역할도 그대로");
         // 역할을 고쳤거나(director·artist 한쪽), 세션을 빼거나 더했으면 그대로 (코드 리뷰 R3)
         let director = json(OLD_DIRECTOR_ROLE);
-        let artist_line = format!(r#"{{"name":"artist","role":{}}}"#, json(ARTIST_ROLE));
+        let artist_line = format!(r#"{{"name":"artist","role":{}}}"#, json(V2_ARTIST_ROLE));
         for case in [
             old.replacen(&director, &json(&format!("{OLD_DIRECTOR_ROLE} Extra.")), 1),
-            old.replacen(&json(ARTIST_ROLE), &json(&format!("{ARTIST_ROLE} Extra.")), 1),
+            old.replacen(&json(V2_ARTIST_ROLE), &json(&format!("{V2_ARTIST_ROLE} Extra.")), 1),
             old.replacen(&format!(",{artist_line}"), "", 1),
             old.replacen(&artist_line, &format!(r#"{artist_line},{{"name":"third"}}"#), 1),
         ] {
@@ -930,6 +947,17 @@ mod tests {
             assert!(g.groups[1].rules.as_deref() == Some(OLD_DESIGN_RULES) && g.groups[1].output.is_none(), "{case}");
             assert!(g.groups[1].sessions.iter().all(|s| s.role.as_deref().is_none_or(|r| !r.contains("{output}"))), "{case}");
         }
+        // 2판(director + codex artist) 그대로인 그룹은 읽을 때 바꾸지 않는다 (계획 리뷰 #831 R1: 설정 창이 원문과 유효값의
+        // 세션을 순서로 짝짓는다). 사용자가 설정 창에서 새 기본으로 다시 더한다
+        let v2 = format!(
+            r#"{{"default":"design","groups":[{{"id":"design","name":"Design","opens":"project","output":"design/{{name}}","rules":{},"sessions":[{{"name":"director","role":{},"cli":"claude"}},{{"name":"artist","role":{},"cli":"codex"}}]}}]}}"#,
+            json(&v2_design_rules()), json(&v2_director_role()), json(V2_ARTIST_ROLE)
+        );
+        let mut g = parse(v2.as_bytes()).unwrap();
+        upgrade(&mut g);
+        let roles: Vec<_> = g.groups[0].sessions.iter().map(|s| (s.name.as_str(), s.cli.as_deref(), s.role.clone())).collect();
+        assert_eq!(roles, [("director", Some("claude"), Some(v2_director_role())), ("artist", Some("codex"), Some(V2_ARTIST_ROLE.to_string()))]);
+        assert_eq!(g.groups[0].rules, Some(v2_design_rules()));
         // 여는 곳을 적었으면 그대로
         let mut g = parse(br#"{"default":"design","groups":[{"id":"design","name":"D","opens":"worktree","sessions":[{"name":"s"}]}]}"#).unwrap();
         upgrade(&mut g);
@@ -997,19 +1025,21 @@ mod tests {
         assert_eq!(upgrade_saved(r#"{"tabs":[]}"#), None);
     }
 
-    // codex(reviewer, artist)는 이어서 하기가 resume {thread} (창이 알려 온 대화 ID, 없으면 --last. chat.rs codex_thread).
+    // codex(reviewer, 쓰기 가능 codex)는 이어서 하기가 resume {thread} (창이 알려 온 대화 ID, 없으면 --last. chat.rs codex_thread).
     // 이전 기본(--last)과 정확히 같은 세션·저장된 창만 바뀌고, 고친 것은 그대로 (docs/reviews/2026-12-10-codex-resume-thread.md)
     #[test]
     fn codex_resumes_its_own_thread() {
         let g = parse(default_config().as_bytes()).unwrap();
-        let (reviewer, artist) = (&g.groups[0].sessions[1], &g.groups[1].sessions[1]);
-        for s in [reviewer, artist] {
-            assert_eq!(s.resume.as_ref().unwrap()[..2], ["resume", "{thread}"], "{}", s.name);
-            assert!(!s.args.iter().chain(s.resume.iter().flatten()).any(|a| a == "--last"), "{}", s.name);
+        let reviewer = &g.groups[0].sessions[1];
+        // 쓰기 가능 codex는 기본 설정에 없다 (디자인 artist는 claude). 틀로 본다 (사용자가 artist를 codex로 바꾼 경우)
+        let writable = codex_template(false);
+        for (name, args, resume) in [("reviewer", &reviewer.args, reviewer.resume.clone().unwrap()), ("writable", &writable.0, writable.1.clone())] {
+            assert_eq!(resume[..2], ["resume", "{thread}"], "{name}");
+            assert!(!args.iter().chain(resume.iter()).any(|a| a == "--last"), "{name}");
         }
         let pairs = codex_upgrade();
         assert_eq!(pairs.len(), 2);
-        // 이전 기본 설정 파일: reviewer·artist가 바뀌고, dev·director와 셸은 그대로
+        // 이전 기본 설정 파일: reviewer가 바뀌고, claude 세션은 그대로
         let old_text = render(CLAUDE_SETTINGS).replace(r#""{thread}""#, r#""--last""#);
         assert_ne!(old_text, render(CLAUDE_SETTINGS));
         let mut old = parse(old_text.as_bytes()).unwrap();
@@ -1045,12 +1075,16 @@ mod tests {
     #[test]
     fn cli_templates() {
         let g = parse(default_config().as_bytes()).unwrap();
-        let (dev, reviewer, artist) = (&g.groups[0].sessions[0], &g.groups[0].sessions[1], &g.groups[1].sessions[1]);
-        assert_eq!((dev.cli.as_deref(), reviewer.cli.as_deref(), artist.cli.as_deref()), (Some("claude"), Some("codex"), Some("codex")));
+        let (dev, reviewer, artist) = (&g.groups[0].sessions[0], &g.groups[0].sessions[1], &g.groups[1].sessions[0]);
+        assert_eq!((dev.cli.as_deref(), reviewer.cli.as_deref(), artist.cli.as_deref()), (Some("claude"), Some("codex"), Some("claude")));
         let (args, resume) = claude_template(CLAUDE_SETTINGS);
         assert_eq!((dev.command.as_str(), &dev.args, dev.resume.as_ref()), ("claude", &args, Some(&resume)));
         assert_eq!((&reviewer.args, reviewer.resume.as_ref()), (&codex_template(true).0, Some(&codex_template(true).1)));
-        assert_eq!(artist.args, codex_template(false).0);
+        assert_eq!(artist.args, args);
+        // 쓰기 가능 codex 틀 (기본 설정에는 없지만 사용자가 고를 수 있다): reviewer 틀에서 샌드박스만 다르다
+        let swap = |v: &Vec<String>| v.iter().map(|a| if a == "read-only" { "workspace-write".to_string() } else { a.clone() }).collect::<Vec<_>>();
+        assert_eq!((codex_template(false).0, codex_template(false).1), (swap(&codex_template(true).0), swap(&codex_template(true).1)));
+        assert!(codex_template(false).0.windows(2).any(|w| w == ["-s", "workspace-write"]));
         assert_eq!(reviewer.shift_enter.as_deref(), Some("\x1b\r"));
         // 추가 인자는 처음·이어서 하기 둘 다 틀 뒤에
         let one = |session: &str| format!(r#"{{"default":"a","groups":[{{"id":"a","name":"A","sessions":[{session}]}}]}}"#);
@@ -1069,7 +1103,10 @@ mod tests {
         assert!(old.groups.iter().flat_map(|g| &g.sessions).all(|s| s.cli.is_none()));
         upgrade(&mut old);
         let clis: Vec<_> = old.groups.iter().flat_map(|g| &g.sessions).map(|s| s.cli.as_deref()).collect();
-        assert_eq!(clis, [Some("claude"), Some("codex"), Some("claude"), Some("codex"), Some("claude"), Some("codex")]);
+        assert_eq!(clis, [Some("claude"), Some("codex"), Some("claude"), Some("claude"), Some("codex")]);
+        // 쓰기 가능 codex 틀(예전 디자인 artist)도 알아본다
+        let (w_args, w_resume) = codex_template(false);
+        assert_eq!(cli_of("codex", &w_args, Some(&w_resume), false), Some("codex"));
         let (t_args, t_resume) = codex_template(true);
         let plus = |v: &Vec<String>, extra: &str| v.iter().cloned().chain([extra.to_string()]).collect::<Vec<_>>();
         assert_eq!(cli_of("codex", &plus(&t_args, "--search"), Some(&plus(&t_resume, "--search")), true), Some("codex"));

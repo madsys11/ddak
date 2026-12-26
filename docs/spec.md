@@ -793,7 +793,7 @@ Tauri 2 + React(TypeScript) + Rust. Electron은 쓰지 않는다 (무거움). �
   - 파일이 깨졌거나 검증에 실패하면 창은 그 오류와 "파일로 열기"만 보인다.
 - CLI 틀 (`groups.rs` cli_template·expand): 세션에 `cli`(`claude` | `codex`)가 있으면 명령·처음 인자·이어서 하기 인자를 틀로
   만들고, 파일의 `args`는 두 인자 뒤에 붙는 추가 인자다. `shiftEnter`가 없으면 ESC CR. 틀은 아래 기본 설정의 인자와 같다
-  (claude: dev, codex: 읽기 전용이면 reviewer, 아니면 artist). `cli`와 `command`·`resume`을 함께 적었거나, 모르는 `cli`이거나,
+  (claude: dev, codex: 읽기 전용이면 reviewer, 아니면 같은 인자에 `-s workspace-write`). `cli`와 `command`·`resume`을 함께 적었거나, 모르는 `cli`이거나,
   읽기 전용 claude(지킬 수 없는 조합)면 오류(`badCli`). 이미 있는 파일과 저장된 창에서 틀과 같은 세션(처음·이어서 하기에 같은
   추가 인자가 붙은 것 포함)은 읽을 때 그 `cli`로 알아본다 (`cli_of`, 메모리에서만). 직접 적은 세션은 그대로다.
 - ⇧↩: 세션의 `shiftEnter`가 있으면 그것을 보낸다. 없는 터미널(그냥 셸 탭 등)은 누를 때 터미널 앞에서 도는 프로그램 이름
@@ -816,9 +816,11 @@ Tauri 2 + React(TypeScript) + Rust. Electron은 쓰지 않는다 (무거움). �
   `orchestration`(`opens: project`, `orchestration: true`). 세션은 `cli`로 적는다. 셸 탭은 ＋ 메뉴의
   새 탭이라 shell 그룹은 두지 않는다 (예전 파일의 shell 그룹은 그대로 읽힌다). 이미 있는 파일에 `opens`가 없으면 읽을 때 id가
   `design`·`shell`이면 `project`, 그 밖은 `worktree`. 오케스트레이션 그룹은 기본 그룹이 될 수 없다 (`orchestrationDefault`,
-  설정 창의 "★ 기본"도 흐림. 첫 탭·⇧⌘T는 머리 탭 없이 열어 묶음이 되지 않는다). 디자인 규약과 두 세션의 역할(director·artist)이 모두 예전 기본 글(경로가
-  `design/`에 고정) 그대로이고 `output`이 없으면 읽을 때 새 기본 글(경로가 `{output}/` 아래)과 `output: design/{name}`으로 바꾼다
-  (파일은 고치지 않음). 규약이든 역할이든 하나라도 고쳤거나 세션을 빼거나 더했으면 그대로다. 검증: `opens`는 worktree·project만(`badOpens`), `orchestration: true`는 하나만(`duplicateOrchestration`).
+  설정 창의 "★ 기본"도 흐림. 첫 탭·⇧⌘T는 머리 탭 없이 열어 묶음이 되지 않는다). 예전 디자인 그룹(director + codex artist)
+  가운데 규약과 두 역할이 모두 1판 기본 글(경로가 `design/`에 고정) 그대로이고 `output`이 없으면 읽을 때 2판 글(경로가 `{output}/`
+  아래)과 `output: design/{name}`으로 바꾼다 (파일은 고치지 않음). 규약이든 역할이든 하나라도 고쳤거나 세션을 빼거나 더했으면
+  그대로다. 2판(director + codex artist)은 읽을 때 아티스트 혼자로 바꾸지 않는다: 설정 창이 원문과 유효값의 세션을 순서로
+  짝지어서 세션 수가 달라지면 맞지 않는다. 새 디자인 그룹은 설정 창에서 예전 것을 지우고 "기본 설정에서"로 다시 더한다. 검증: `opens`는 worktree·project만(`badOpens`), `orchestration: true`는 하나만(`duplicateOrchestration`).
   `dev-review` = claude(`--session-id {session}`, `--append-system-prompt {prompt}`, `--settings`의 권한 확인 훅,
   대화 ID 훅과 차례 훅, 복원은 `--resume {session}`)
   + codex(`-s read-only`, `-c developer_instructions={prompt:toml}`, `-c check_for_update_on_startup=false`, readOnly, 복원은
@@ -828,9 +830,8 @@ Tauri 2 + React(TypeScript) + Rust. Electron은 쓰지 않는다 (무거움). �
   (아래 "세션 다시 시작").
   `dev-review`의 `rules`는 작업그룹 협업 규약 (아래), 세션의 `role`은 역할별 설명. 문구는 `groups.rs`의 상수(`RULES`,
   `DEV_ROLE`, `REVIEWER_ROLE`)를 기본 설정을 만들 때 넣는다.
-  `design` = director(claude, dev와 같은 인자) + artist(codex, `-s workspace-write`: 그림을 프로젝트에 저장해야 해서 읽기 전용이
-  아니다. 그 밖의 인자와 복원은 reviewer와 같다). 규약·역할은 `DESIGN_RULES`, `DIRECTOR_ROLE`, `ARTIST_ROLE` (아래 "디자인
-  그룹 규약"). `claude_upgrade`가 첫 그룹의 첫 세션을 dev로 뽑으므로 `dev-review` 뒤에 둔다.
+  `design` = artist(claude, dev와 같은 인자) 하나. 규약·역할·설명은 `DESIGN_RULES`, `ARTIST_ROLE`, `DESIGN_DESCRIPTION` (아래
+  "디자인 그룹 규약"). `claude_upgrade`가 첫 그룹의 첫 세션을 dev로 뽑으므로 `dev-review` 뒤에 둔다.
   `orchestration` = lead(claude, dev와 같은 인자) + reviewer(codex 읽기 전용). 규약은 공통 규약 뒤에 오케스트레이션 몫
   (8~11: lead가 공용 문서, 하위 그룹이 코드와 그 리뷰 기록, 일은 하위 그룹 이름 전체로 멘션해 맡김, 같은 파일을 두 그룹에 동시에
   맡기지 않음, main에 합치기 전 reviewer의 통합 리뷰, 합치기는 사용자 승인, 하위 그룹의 파일은 그 그룹이 여는 폴더 안에 두고
@@ -916,29 +917,33 @@ Tauri 2 + React(TypeScript) + Rust. Electron은 쓰지 않는다 (무거움). �
 
 #### 디자인 그룹 규약
 
-기본 설정의 `design` 그룹 (계획·리뷰: `docs/reviews/2026-11-04-design-group.md`). 사용자가 director(claude)에게 만들 그림을
-설명하면, director가 스토리를 짜고 artist(codex, 이미지 생성 도구)에게 요청한다. artist는 시안을 사용자에게 확인받고, 확정된
-것만 director에게 넘긴다. director가 그것으로 최종 결과물을 만들어 사용자에게 보고하고 프로젝트를 관리한다. 리뷰 지적·재리뷰는
-없다 (시안 확인은 사용자가 한다). 영상은 만들지 않는다 (codex에 영상 도구가 없다: 만들 수 없는 것은 사용자에게 묻는다).
+기본 설정의 `design` 그룹 (계획: `docs/design-artist-only-plan.md`, 처음 계획·리뷰: `docs/reviews/2026-11-04-design-group.md`).
+artist(claude) 혼자인 그룹이다. 요청은 사용자(그 창에 직접)나 다른 세션(오케스트레이션 lead 등, 채팅으로)이 한다. artist가
+요청 ID와 brief를 맡아 시안을 사용자에게 확인받고, 확정된 것만 요청한 쪽에 넘긴다. 스토리와 최종 결과의 쓰임은 요청한 쪽이
+정하고, 확정본을 엮어 최종 결과를 만드는 것도 요청의 하나다. 아티스트가 여럿 필요하면 디자인 그룹을 여럿 연다 (그룹마다 결과물
+폴더가 따로). 리뷰 지적·재리뷰는 없다 (시안 확인은 사용자가 한다). 그림은 쓸 수 있는 도구로 만든다 (claude: SVG·HTML·canvas를
+이미지로, 연결된 이미지 도구). 만들 수 없는 것(영상 등)은 사용자에게 묻는다. 규약·역할 글은 CLI에 매이지 않아, 사용자가 artist를
+codex로 바꿔도 맞는다.
 
 1. 승인은 사용자만: 시안 확정, 최종 결과물, 파일 삭제, 방향·범위 변경, 커밋·푸시·병합. 시안 확정은 저장소 작업의 승인이 아니다.
-2. 채팅에는 진척시키는 것만, 사용자의 결정·확인은 `@user`로 (개발 규약 2와 같은 기준).
-3. 멘션은 전체 이름(`origin/director`)으로. 역할 이름만으로는 아무도 받지 못한다 (멘션은 전체 이름만 맞춘다). 요청한 쪽의
-   전체 이름을 기억해 그 이름으로 답한다.
-4. 요청: 항목마다 ID(A1, A2…)와 쓰임·크기·스타일·참고·장수.
+2. 채팅에는 진척시키는 것만(시안 확인, 전달, 질문, 막힘), 사용자의 결정·확인은 `@user`로 (개발 규약 2와 같은 기준).
+3. 요청한 쪽(채팅의 전체 이름 `orch/lead` 등, 또는 사용자)을 기억해 거기로 답한다. 역할 이름만으로는 아무도 받지 못한다
+   (멘션은 전체 이름만 맞춘다).
+4. 요청: 항목마다 ID(A1, A2…)와 쓰임·크기·스타일·참고·장수. ID가 없으면 artist가 다음 번호를 붙여 알리고, 빠진 정보는 시작
+   전에 요청한 쪽에 묻는다.
 경로의 `{output}`은 그 탭의 결과물 폴더(`design/<탭 이름>`, 예 `design/design-1`)다. 디자인 그룹을 여럿 열어도 서로 다른 폴더에 쓴다.
 
 5. 시안은 덮어쓰지 않고 판마다 새 이름(`{output}/drafts/A1/v2-1.png`). 시트 `{output}/drafts/A1.md`에 지금 판을 리비전 제목과
    함께 넣고, 확인 요청에 리비전을 적는다. 미리 보기 탭은 문서 글이 바뀔 때만 그림을 다시 읽어서, 같은 이름을 덮어쓰면 이전
    그림이 보인다.
 6. 사용자가 리비전을 짚어 확정한 것만 `{output}/assets/`에 리비전이 든 이름으로 복사하고 (요청 ID, 리비전, 파일) 목록을 요청한
-   director에게 보낸다. 확정 파일은 덮어쓰지 않는다.
-7. director는 확정 리소스로만 최종 결과물을 만들고, `{output}/brief.md`에 스토리·요청·상태를 적는다.
-8. 프로젝트에 다른 폴더·이름 약속이 있으면 그것을 따른다. 다시 띄운 뒤에는 채팅·brief·참여자 이름을 다시 확인한다 (artist가
-   채팅 도구를 부르기 전이면 `--last`라 같은 폴더의 다른 codex 대화를 이어 갈 수 있다).
+   쪽에 보낸다. 확정 파일은 덮어쓰지 않는다.
+7. artist가 `{output}/brief.md`에 요청마다 요청한 쪽, 함께 받은 스토리·목적, 상태(requested, draft vN, confirmed vN, delivered)를 적는다.
+8. 프로젝트에 다른 폴더·이름 약속이 있으면 그것을 따른다. 다시 띄운 뒤에는 채팅과 brief를 다시 확인한다.
 
 - 프로젝트 폴더에서 연다 (`opens: project`). worktree 작업그룹에서는 저장소 아닌 맨 위 항목(`design/` 등)이 원본으로 링크되어
-  artist가 쓰는 실제 위치가 작업 폴더 밖이 된다. codex 샌드박스가 막을 수 있다 (권한은 넓히지 않는다).
+  artist가 쓰는 실제 위치가 작업 폴더 밖이 된다 (artist를 codex로 바꾸면 샌드박스가 막는다).
+- 오케스트레이션 lead는 이 그룹의 설명(`list_groups`에 보인다)으로 요청 형식을 안다. lead 규약에는 디자인 그룹 이야기를 넣지 않는다.
 
 #### 자동 깨우기 제한 (`chat.rs` wake_limit)
 
